@@ -216,12 +216,20 @@ func tig_deep_param_seal(slot: i64, pty: i64) -> i64 {
 // ★ 必须沿用既有纪律：**瞬态值（调用 tag 7 / 表字面量 tag 12）所有权直接转移，
 //   不 retain**（否则出口 release 只 -1，净剩 1 ⇒ 泄漏）。判据同表字面量元素路径。
 
-// 类型是否（递归）含表/映射字段。
+// 类型是否（递归）含**需要保守引用计数的字段**：表 / 映射 / 切片。
+// 切片必须计入：切片聚合第三字段是「已保留的源表句柄」，语义与表句柄同一契约
+// （持有即必有一份 retain、丢弃时 release 一次）。此前只判 table/map，含切片
+// 字段的 struct 在绑定/返回/回边/出口四处全被跳过 ⇒ 源表随局部消亡、字段悬垂
+//（RCA 2026-11-22：`s20.tie` 里 struct 的 slice 字段在源表释放后读到回收复用的
+// 噪声表内容）。
 func ty_has_table(t: i64) -> bool {
     if t < 0 {
         return false
     }
     if types.is_table(t) || types.is_map(t) {
+        return true
+    }
+    if types.kind(t) == K_SLICE {
         return true
     }
     if types.kind(t) != K_STRUCT {
@@ -266,10 +274,35 @@ func tig_agg_retain_fields(slot: i64, ty: i64) -> i64 {
         } else if types.kind(ft) == K_STRUCT {
             var fa2 = s21_gep(slot, struct_field_off(ty, k), true)
             tig_agg_retain_fields(fa2, ft)
+        } else if types.kind(ft) == K_SLICE {
+            var fa3 = s21_gep(slot, struct_field_off(ty, k), true)
+            tig_agg_field_slice_retain(fa3, ft)
         }
         k = k + 1
     }
     return 0
+}
+
+// 聚合内**切片字段**的 retain：读出 24B 聚合值（{ptr,len,src}）后对第三字段
+// （源表句柄）retain——与表字段的 gep+load+retain 同一契约。
+func tig_agg_field_slice_retain(fa: i64, ft: i64) -> i64 {
+    var cur = s21_load(fa, ft)
+    return tig_slice_retain_call(cur)
+}
+
+// 聚合内切片字段的 release（无守卫版）：出口析构用。
+func tig_agg_field_slice_release(fa: i64, ft: i64) -> i64 {
+    var cur = s21_load(fa, ft)
+    return tig_slice_release_call(cur)
+}
+
+// 聚合内切片字段的**带守卫** release：condv 为假时把源表句柄 select 成 null
+//（空句柄由 tbl_release 守卫跳过）——回边释放用，不分裂控制流块。
+func tig_agg_field_slice_release_guarded(fa: i64, ft: i64, condv: i64) -> i64 {
+    var cur = s21_load(fa, ft)
+    var srcp = tig_slice_src_ptr(cur)
+    var safe = tig_select_i(condv, srcp, tig_null_ptr(), types.named(TK_STR))
+    return tig_tbl_release_call(safe)
 }
 
 // ============ 值语义：写前分离（COW） ============
@@ -355,6 +388,9 @@ func tig_agg_release_guarded(slot: i64, ty: i64, condv: i64) -> i64 {
         } else if types.kind(ft) == K_STRUCT {
             var fa2 = s21_gep(slot, struct_field_off(ty, k), true)
             tig_agg_release_guarded(fa2, ft, condv)
+        } else if types.kind(ft) == K_SLICE {
+            var fa3 = s21_gep(slot, struct_field_off(ty, k), true)
+            tig_agg_field_slice_release_guarded(fa3, ft, condv)
         }
         k = k + 1
     }
@@ -408,6 +444,9 @@ func tig_agg_retain_bound(slot: i64, ty: i64, init: i64) -> i64 {
             } else if types.kind(ft) == K_STRUCT {
                 var fa2 = s21_gep(slot, struct_field_off(ty, k), true)
                 tig_agg_retain_fields(fa2, ft)
+            } else if types.kind(ft) == K_SLICE {
+                var fa3 = s21_gep(slot, struct_field_off(ty, k), true)
+                tig_agg_field_slice_retain(fa3, ft)
             }
         }
         k = k + 1
@@ -439,6 +478,9 @@ func tig_agg_release_fields(slot: i64, ty: i64) -> i64 {
         } else if types.kind(ft) == K_STRUCT {
             var fa2 = s21_gep(slot, struct_field_off(ty, k), true)
             tig_agg_release_fields(fa2, ft)
+        } else if types.kind(ft) == K_SLICE {
+            var fa3 = s21_gep(slot, struct_field_off(ty, k), true)
+            tig_agg_field_slice_release(fa3, ft)
         }
         k = k + 1
     }

@@ -517,6 +517,22 @@ func tig_field_assign(id: i64) -> i64 {
         if fld_is_tbl && !fld_new_tbl {
             tig_tbl_retain_call(vv)
         }
+        // 切片字段同契约（RCA 2026-11-22）：字段持有一份源表引用，否则源局部
+        // 出口/回边 release 后字段悬垂（`s20.tie` 读到回收复用的噪声表内容）。
+        // RHS 为 `slice_of(...)`（tag 7）时构造点已 retain，所有权随存储转移 ⇒ 免。
+        // 与表字段一致**不 release(旧)**：struct 值语义、副本共享源表，提前释放
+        // 会提前失效。
+        var fld_is_slc: bool = false
+        var fld_new_slc: bool = false
+        if fty >= 0 && types.kind(fty) == K_SLICE {
+            fld_is_slc = true
+            if ast.s_tag(val) == 7 && sstate.name_str(val) == "slice_of" {
+                fld_new_slc = true
+            }
+        }
+        if fld_is_slc && !fld_new_slc {
+            tig_slice_retain_call(vv)
+        }
         var st2 = ir.new_inst(g_cur_block, 22, -1)  // store
         ir.add_operand(st2, fty, 2)
         ir.add_operand(st2, vv, 0)
