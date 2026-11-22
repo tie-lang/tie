@@ -234,6 +234,19 @@ pub func tig_stmt_b_100_VarDecl(id: i64) -> i64 {
                     }
                 }
             }
+            // 切片别名声明的源表 retain——`var b = a`（a 为 slice<T>）：两个槽各自
+            // 持有同一份源表引用，出口析构各 -1，故这里必须 +1。与表路径同判据：
+            // 瞬态新值（slice_of(...) 等调用，tag 7；表字面量 tag 12）在构造点已
+            // retain 并向槽转移所有权，免；`share(x)` 虽是调用但语义是别名，仍 retain。
+            // 根因（RCA 2026-11-22）：此前 K_SLICE 无此分支 ⇒ 循环内 `var b = a`
+            // 使 a 的引用被 b 的回边/出口释放吃掉 → 悬垂切片（`s11.tie` 崩
+            // 0xC0000374）。
+            if init >= 0 && types.kind(ty) == K_SLICE {
+                var is_shr_s = ast.s_tag(init) == 7 && ast.s_name(init) == interner.intern("share")
+                if is_shr_s || (ast.s_tag(init) != 7 && ast.s_tag(init) != 12) {
+                    tig_slice_retain_call(iv)
+                }
+            }
             // any 装箱：声明类型 any 且初始化值是具体类型 → box 为 {tag,payload}
             if ty == types.named(TK_ANY) {
                 var it5 = ast.node_type(init)
@@ -531,6 +544,16 @@ pub func tig_stmt_b_104_Return(id: i64) -> i64 {
             }
             if rty >= 0 && types.is_table(rty) && ret_needs_retain {
                 tig_tbl_retain_call(rv)
+            }
+            // 返回切片值 → retain 源表——与紧随的 tig_tbl_exit_release() 对
+            // g_slc_allocas 的释放相抵（net 0），调用方拿到的是活引用。
+            // 判据同表路径 ret_needs_retain：tag 6 变量读 / tag 15 struct 基
+            // 才 retain；表达式返回（tag 7 调用，被调方 return 已转移所有权）免。
+            // 根因（RCA 2026-11-22）：此前 K_SLICE 返回值不 retain，而出口析构
+            // 无条件释放该局部切片槽的源表 ⇒ `return s` 把悬垂切片交给调用方
+            //（`s12.tie` 崩 0xC0000374）。
+            if rty >= 0 && types.kind(rty) == K_SLICE && ret_needs_retain {
+                tig_slice_retain_call(rv)
             }
             // ★★ 返回**含表字段的 struct** 时同样要 retain 各表字段（同一缺口）：
             //   紧跟其后的 tig_tbl_exit_release() 会释放本函数 struct 局部的表字段

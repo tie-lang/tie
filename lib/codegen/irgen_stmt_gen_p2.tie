@@ -388,6 +388,31 @@ pub func tig_stmt_b_103_Assign(id: i64) -> i64 {
         if assign_is_tbl && !assign_new_tbl {
             tig_tbl_retain_call(vv)
         }
+        // 切片变量赋值引用计数插桩——`slice<T>` 聚合值（{ptr,len,src}）的第三字段
+        // 是**构造时已 retain 过的源表句柄**，槽持有它就持有一份引用。契约与表路径
+        // 完全同构（load旧 → retain新 → store新 → release旧），但判据不能用
+        // types.is_table（K_SLICE=8 不等于 table）：
+        //  retain(新)：RHS 是变量/别名读（tag 6）时槽要自立一份引用；RHS 为
+        //   slice_of(...) 等调用（tag 7）时构造点已 retain、所有权转移给槽，免 retain；
+        //  release(旧)：覆盖前槽内旧聚合值的源表 -1（**旧值必须在 store 之前 load**，
+        //   否则读到的是新值）。空 src（字符串切片、未初始化槽）由 tbl_release 的
+        //   空句柄守卫跳过。
+        // 根因（RCA 2026-11-22）：此前 slice 目标全程无分支 ⇒ 循环内 `o = s` 只
+        // store 聚合值，o 与 s 槽共享同一份构造期引用；下一轮 s 的 loopvar 哨兵回边
+        // 释放吃掉它 → o 成悬垂切片 → 末尾 slice_len/slice_index 读已释放源表 →
+        // 堆损坏 0xC0000374（`sl10.tie`）。
+        var assign_is_slc: bool = false
+        var assign_new_slc: bool = false
+        var assign_old_slc: i64 = -1
+        if op < 0 && types.is_slice(tgt_ty) {
+            assign_is_slc = true
+            if ast.s_tag(val) == 7 || ast.s_tag(val) == 12 {
+                assign_new_slc = true
+            }
+        }
+        if assign_is_slc && !assign_new_slc {
+            tig_slice_retain_call(vv)
+        }
         // ★ any 装箱（赋值路径补齐，与 VarDecl 同款）：目标槽是 any 且 RHS 是
         // 具体类型 → box 为 {tag,payload}。曾缺失 ⇒ 规范 §2.10 的 any 重绑定示例
         //（`v = "text"`）直接 LLVM 类型错（槽型 {i64,i64} vs 未装箱值，新旧编译器
@@ -414,6 +439,15 @@ pub func tig_stmt_b_103_Assign(id: i64) -> i64 {
             }
             assign_old_v = ir.get_value(old)
         }
+        if assign_is_slc && !tig_is_param(nid) {
+            var old_s = ir.new_inst(g_cur_block, 21, tgt_ty)  // load 旧聚合值（store 前！）
+            if tgt_global > 0 {
+                ir.add_operand(old_s, tgt_alloca, 3)          // 全局槽：OK_GLOBAL 池 id
+            } else {
+                ir.add_operand(old_s, tgt_alloca, 0)          // 局部槽：alloca
+            }
+            assign_old_slc = ir.get_value(old_s)
+        }
         var st = ir.new_inst(g_cur_block, 22, -1)  // store
         ir.add_operand(st, tgt_ty, 2)
         ir.add_operand(st, vv, 0)
@@ -424,6 +458,9 @@ pub func tig_stmt_b_103_Assign(id: i64) -> i64 {
         }
         if assign_old_v >= 0 {
             tig_tbl_release_call(assign_old_v)
+        }
+        if assign_old_slc >= 0 {
+            tig_slice_release_call(assign_old_slc)
         }
         return 0
 }
