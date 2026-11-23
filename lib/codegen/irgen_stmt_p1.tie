@@ -14,6 +14,10 @@ namespace irgen;
 //   同样 IR 语义、同样诊断文本，n=64 方阵 `-l2` 从 3715ms 降到 3043ms（-18%），
 //   `-l3` 从 3662ms 降到 2976ms（-19%）。检查本身**一个都没少**。
 func tig_oob_fail_ensure() -> i64 {
+    // 本入口**不设角色闸门**：运行库（trm_lite.a）不反向引用 tie_oob_fail
+    //（llvm-nm --undefined-only 只有 tie_oom_fail），引用方全在编译器自己
+    // 发射的守卫里。库单元多发射一份定义只是多余的本地符号，不会在链接期
+    // 与运行库撞名；反之若在这里也设闸门，库单元的越界守卫会失去定义。
     if g_oob_fail_fid >= 0 {
         return g_oob_fail_fid
     }
@@ -50,9 +54,19 @@ func tig_oob_fail_ensure() -> i64 {
 // 运行库（`lib/rt/src/tbl/tl_tbl_grow.tie` 的 ensure_locked）在 need 超过句柄记录的
 // 上限时调用它：table<T, N, fixed> 的容量上限是**硬上限**，越界必须是可见失败而不是
 // 静默扩容。与 tie_oom_fail 同构：printf 诊断 + 统一失败语义（受 catch_panic 捕获 →
-// longjmp；未受捕 → exit(1)）。只有可执行单元（logic 角色）定义，库单元只引用。
+// longjmp；未受捕 → exit(1)）。
 func tig_fix_fail_ensure() -> i64 {
-    if g_file_role != "logic" {
+    // 闸门判据 =「本单元是否产出库产物」，不是「角色名是否叫 logic」。
+    // 判据锚点必须是 driver 的**产物分派**（tools/tiec/src/driver/pipeline.tie 的
+    // kpass_link 与 cache_drv.tie 的 output_artifact_path 都只有两档：
+    // role_output == "lib" → .a/.dll/.so，其余 → 可执行镜像）。旧判据
+    // `g_file_role != "logic"` 把一切非 logic 角色都当成库单元，于是 tsc（产物
+    // 是 exe，见 role_reg.tie 的 reg_base("tsc","exe","")）不发射本定义，用表的
+    // tsc 程序链接期报 `undefined symbol: tie_fix_fail`/`tie_oom_fail`。
+    // 这里只拦三个库角色（其 role_output 均为 "lib"）：库单元必须留空，否则与
+    // trm_lite.a 里的同名定义撞符号。codegen 不能反向依赖 driver 的角色注册表
+    //（driver 依赖 codegen，成环），故按基础角色名白名单判定。
+    if g_file_role == "lib" || g_file_role == "class" || g_file_role == "type" {
         return -1
     }
     if g_fix_fail_fid >= 0 {
@@ -92,9 +106,11 @@ func tig_fix_fail_ensure() -> i64 {
 // 无条件在 `tig_src` 里发射（见 irgen.tie 的 `g_oom_fail_fid` 注释）：trm_lite.a 是单
 // 成员归档，用到表就会把本符号的引用整块带进链接单元。
 func tig_oom_fail_ensure() -> i64 {
-    // 只有可执行单元（logic 角色）定义该失败入口；库单元（class/type/lib）只引用。
-    // 否则运行库自己的归档里也会带一份定义，程序链接时报重复符号。
-    if g_file_role != "logic" {
+    // 闸门判据同 tig_fix_fail_ensure（见那里的注释）：只有库产物
+    // （role_output == "lib" 的 lib/class/type）不定义，其余角色——含 logic 与
+    // 产物同为可执行镜像的 tsc——都必须定义。后者是此前 tsc 用表即报
+    // `undefined symbol: tie_oom_fail` 的根因。
+    if g_file_role == "lib" || g_file_role == "class" || g_file_role == "type" {
         return -1
     }
     if g_oom_fail_fid >= 0 {

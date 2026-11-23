@@ -407,6 +407,12 @@ func tig_closure_lit(id: i64) -> i64 {
                 // 切片捕获同契约：env 槽存 24B 聚合值，源表句柄须单独持有一份
                 // 引用，否则外层函数出口释放源表后闭包读到悬垂切片
                 //（RCA 2026-11-22，与 struct 切片字段同族）。
+                // **不装锁**（与上面表/映射分支的 lock_on 不同）：切片是只读视图——
+                // 语义层拒绝切片元素写（`s[0] = v` 报 E00261、`s[0] + n` 报 E00259），
+                // 运行库也没有 slice_set；切片对象本身是栈上聚合值，无共享可变状态。
+                // 源表的锁归源表自己：它若被 spawn 跨线程持有，捕获表的那条分支
+                // 会给它 lock_on；此处无新锁可加，加 lock_on 反而会置 TBL_LOCKB
+                // 让 tbl_release 额外 free 一块锁内存。
                 tig_slice_retain_call(cv)
             }
             var gp = ir.new_inst(g_cur_block, 27, cap_ty)  // agg_gep 字段 j+1（0 是 drop）
