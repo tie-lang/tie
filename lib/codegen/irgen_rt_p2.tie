@@ -175,6 +175,22 @@ func tig_actor_run(id: i64) -> i64 {
     if rec < 0 {
         return -1
     }
+    // 记录体必须整块清零：malloc 返回的是未初始化内存，而固定头里 mq_fut[64]
+    //（@5288..@5800）只在 future 模式发送侧登记；同步 RPC 与 fire-and-forget
+    // 路径从不写该槽，actor_task 的完成收尾（gen_actor_finish）却会把它当
+    // 「future 完成单元指针」读：残留的 malloc 垃圾被 inttoptr 后写就是野指针，
+    // 必崩 0xC0000005（a0.tie 最小复现：actor 同步方法调用即崩、run 不调用则正常）。
+    // mq_mid/mq_arg/mq_syncf 的未用槽同样不应携带垃圾（虽被 head/pub 门控）。
+    var z8 = s21_trunc_i8(tig_int_lit_ty(0, T64))
+    var zats: table<i64> = table_new_i64()
+    var zavs: table<i64> = table_new_i64()
+    table_push(zats, types.named(TK_STR))
+    table_push(zavs, rec)
+    table_push(zats, types.named(TK_I8))
+    table_push(zavs, z8)
+    table_push(zats, types.named(TK_I64))
+    table_push(zavs, tig_int_lit_ty(recsz, T64))
+    tig_ext_call_typed("memset", zats, zavs, -1)
     // magic @0：写 0xAC70524E（句柄/记录校验）
     var mg = tig_int_lit_ty(0xAC70524E, T64)
     s21_store(rec, mg, T64)

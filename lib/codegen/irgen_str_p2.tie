@@ -898,8 +898,11 @@ func s21_map_arr_grow_exact(m: i64, cap: i64, len: i64, data: i64, need: i64) {
     var nd = s21_raw_alloc_str(s21_bin(2, need, tig_int_lit(16)))  // need*16
     s21_memcpy_if(nd, data, s21_bin(2, len, tig_int_lit(16)))      // len*16
     tig_ext_call1("free", data, types.named(TK_STR), -1)
-    s21_store(s21_gep(m, 16, true), nd, types.named(TK_STR))
-    s21_store(s21_gep(m, 0, true), need, types.named(TK_I64))
+    // 句柄布局以 rt_abi.tie 为唯一副本：data@48 / cap@8 / len@0。
+    // 旧实现写死 16/0（表布局重构前的 {cap@0,len@8,data@16} 口径），会把
+    // 新数据指针写进 fix@16 而 data@48 仍为 0 —— 随后 insert 往 null 写。
+    s21_store(s21_gep(m, RT_TBL_OFF_DATA, true), nd, types.named(TK_STR))
+    s21_store(s21_gep(m, RT_TBL_OFF_CAP, true), need, types.named(TK_I64))
     var brg = ir.new_inst(g_cur_block, 30, -1)
     ir.add_operand(brg, ge, 1)
     g_cur_block = ge
@@ -965,7 +968,7 @@ func s21_map_arr_set(m: i64, key: i64, val: i64, vty: i64) {
     var T64 = types.named(TK_I64)
     var TB = types.named(TK_BOOL)
     var len = s21_table_len(m)
-    var cap = s21_load(s21_gep(m, 0, true), T64)
+    var cap = s21_load(s21_gep(m, RT_TBL_OFF_CAP, true), T64)
     var data = t21_data(m)
     var pos_a = ir.new_inst(g_cur_block, 20, T64)
     ir.add_operand(pos_a, T64, 2)
@@ -1014,7 +1017,7 @@ func s21_map_arr_set(m: i64, key: i64, val: i64, vty: i64) {
     var e = s21_gep(data2, s21_bin(2, pos2, tig_int_lit(16)), false)
     s21_store(e, key, types.named(TK_STR))
     s21_store(s21_gep(e, 8, true), val, vty)
-    s21_store(s21_gep(m, 8, true), need, T64)  // len = need
+    s21_store(s21_gep(m, RT_TBL_OFF_LEN, true), need, T64)  // len = need
     var b3 = ir.new_inst(g_cur_block, 30, -1)
     ir.add_operand(b3, merge, 1)
     g_cur_block = merge
@@ -1089,10 +1092,10 @@ func s21_map_upgrade(m: i64, key: i64, val: i64, vty: i64) {
     // 3. 收尾：free 旧、更新头、哈希插入新键
     g_cur_block = re
     tig_ext_call1("free", olddata, types.named(TK_STR), -1)
-    s21_store(s21_gep(m, 16, true), htab, types.named(TK_STR))
-    s21_store(s21_gep(m, 0, true), newcap, T64)
+    s21_store(s21_gep(m, RT_TBL_OFF_DATA, true), htab, types.named(TK_STR))
+    s21_store(s21_gep(m, RT_TBL_OFF_CAP, true), newcap, T64)
     s21_store(s21_gep(m, RT_TBL_OFF_ESZ, true), tig_int_lit(-9223372036854775792), T64)  // 16|1<<63 哈希标记
-    s21_store(s21_gep(m, 8, true), n, T64)  // len 暂为 n（哈希插入会把新键 +1）
+    s21_store(s21_gep(m, RT_TBL_OFF_LEN, true), n, T64)  // len 暂为 n（哈希插入会把新键 +1）
     s21_map_hash_set(m, key, val, vty)  // 插入新键（LF 0.5，不触发 rehash）
 }
 
@@ -1228,8 +1231,8 @@ func s21_hash_place(htab: i64, cap: i64, key: i64, val: i64, vty: i64, is_new_p:
 // 哈希模式读：FNV-1a + 线性探测 → 命中返回 / 缺失 raise。返回 value（vty）。
 func s21_map_hash_get(m: i64, key: i64, vty: i64) -> i64 {
     var T64 = types.named(TK_I64)
-    var cap = s21_load(s21_gep(m, 0, true), T64)
-    var htab = s21_load(s21_gep(m, 16, true), types.named(TK_STR))
+    var cap = s21_load(s21_gep(m, RT_TBL_OFF_CAP, true), T64)
+    var htab = s21_load(s21_gep(m, RT_TBL_OFF_DATA, true), types.named(TK_STR))
     var h = s21_map_hash(key)
     var idx_a = ir.new_inst(g_cur_block, 20, T64)
     ir.add_operand(idx_a, T64, 2)
