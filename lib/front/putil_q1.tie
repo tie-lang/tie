@@ -923,6 +923,12 @@ pub func use_ok3(nd: i64, nm_aux: i64) -> i64 {
         if t == N_VAR_DECL || t == N_INDEX {
             need_scan = i != 0
         }
+        // N_CASE_BIND 的 children[1..] 是 interned 变量名 id（非节点 id），
+        // 把它们当节点继续下潜会读到 vet/slot 等无关池，撞上视作 AST 池
+        // 后一路递归不收敛。只下潜 children[0]（变体引用节点）。
+        if t == N_CASE_BIND {
+            need_scan = i == 0
+        }
         if need_scan {
             if use_ok3(ch, nm_aux) == 0 {
                 return 0
@@ -998,7 +1004,12 @@ pub func rep_walk3(nd: i64, scope: i64) -> i64 {
     if t == N_VAR || t == N_PATH || t == N_INT_LIT {
         return n
     }
+    // N_CASE_BIND 的 children[1..] 是绑定名（interned id），不是节点 id；
+    // 下潜它们会读到视作 AST 池后的无关值，形成不收敛的伪环。只走 children[0]。
     var c = ast.child_count(nd)
+    if t == N_CASE_BIND && c > 1 {
+        c = 1
+    }
     var i: i64 = 0
     while i < c {
         var ch = ast.child_at(nd, i)
