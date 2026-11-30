@@ -41,7 +41,12 @@ unsafe extern fn tie_oom_fail(need: i64) -> i64
 // 普通表保持既有行为（数据缓冲整体释放，不逐元素）。标记随元素宽存 esz 字段，
 // 分配/拷贝尺寸一律按掩码后的纯 esz 计算。
 pub const TBL_DEEP: i64 = 4611686018427387904   // 1 << 62
-pub const TBL_MASK: i64 = 4611686018427387903   // 掩掉 bit62 保留低位尺寸
+// 池化句柄标记（bit 60）：句柄块与内嵌锁块由固定尺寸池发放，tbl_release
+// 须归还池而非系统堆。仅标记「整块尺寸固定且只由本仓分配」的句柄——
+// 内联构造（s21_table_new_inl 直接用 56 字节裸分配）的句柄不置此位，
+// 否则会拿非池内存去查池的空闲链，直接堆损坏。
+pub const TBL_POOLB: i64 = 1152921504606846976   // 1 << 60
+pub const TBL_MASK: i64 = 1152921504606846975   // 掩掉 bit62|61|60 保留低位尺寸
 namespace tl_tbl;
 
 // 句柄字段访问器（值形态，全 i64）：形参是字段块基址 ptr<u8>，返回值一律 i64。
@@ -155,6 +160,22 @@ pub unsafe fn ack(n: i64) -> ptr<u8> {
     return p
 }
 
+// 表对象分配：尺寸只可能是 32（切片视图）/56（无锁句柄）/64（独立锁块）/
+// 120（内嵌锁句柄），全部走固定尺寸池。
+// **元素数据缓冲绝不能走这里**——数据尺寸随 esz*cap 变化，会与 64/120 等
+// 对象尺寸偶然相等（i64 表 cap=8 恰好 64 字节），一旦进了池就与「用 free
+// 归还系统堆」的数据释放路径冲突，直接堆损坏 0xC0000374。
+pub unsafe fn obk(n: i64) -> ptr<u8> {
+    if n == 32 || n == 56 || n == 64 || n == 120 {
+        pk_ensure()
+        lock_enter_lk(g_pk_cs)
+        var q = pk_take(n)
+        lock_leave_lk(g_pk_cs)
+        return q
+    }
+    return ack(n)
+}
+
 // 每表锁：句柄 @32 存 CRITICAL_SECTION 缓冲地址（tbl_new 时 alloc+init）。
 // 自持 extern 后 tl_tbl.o 仅含 tl_tbl$*，任意形态程序按需提取不撞符号。
 pub unsafe fn lock_of(h: i64) -> i64 {
@@ -203,6 +224,10 @@ pub unsafe fn lock_attach(h: i64) -> i64 {
     if lock_v(p) != 0 {
         return 0
     }
+    // 外挂锁块走系统堆而非固定尺寸池：句柄是否池化由 TBL_POOLB 单独记录，
+    // 若锁块也池化，就得再记一位来源，否则「池化句柄 + 系统锁块」释放时会
+    // 把 malloc 内存送进池空闲链。64 字节锁块只在 lock_attach/lock_on 出现，
+    // 不属热路径，用系统堆换掉这个二义性是划算的。
     var lk = ack(64)
     unsafe {
         InitializeCriticalSection(ptr_to_int(lk));
@@ -234,6 +259,10 @@ pub unsafe fn lock_on(h: i64) -> i64 {
     if lock_v(p) != 0 {
         return 0
     }
+    // 锁块走系统堆：句柄是否来自池只由 esz 的 TBL_POOLB 一位表达，
+    // 若锁块也入池就得再记一位来源；而 lock_on 可能被套在编译器内联
+    // 建立的裸句柄上，误置池化位会把 malloc 内存送进池。锁块不在热路径，
+    // 用系统堆换掉这个二义性。
     var lk = ack(64)
     unsafe {
         InitializeCriticalSection(ptr_to_int(lk));
@@ -241,4 +270,112 @@ pub unsafe fn lock_on(h: i64) -> i64 {
     set_lock_v(p, ptr_to_int(lk))
     set_esz_v(p, esz_v(p) | TBL_LOCKB)
     return 0
+}
+
+// ---- 固定尺寸块池 ----
+// 表对象生命周期短、分配与释放严格成对，且尺寸只有四种：切片视图 32、
+// 无锁句柄 56、独立锁块 64、内嵌锁句柄 120。系统分配器的固定开销是建表
+// 成本的主导项（实测 200000 轮：整表 69.5ns/轮，纯 alloc+free 两对 19.6ns，
+// 无分配 2.2ns），因此这四种尺寸改由本池发放：每类一条 4KB 页，页内顺序
+// 切分；释放时按尺寸挂到对应空闲链首（链指针复用块首 8 字节），再申请
+// 同类尺寸优先复用。变长缓冲（元素数据）尺寸不固定，仍走系统 free。
+// 并发与池调度同形：惰性建 CS、幂等初始化，链表与游标全部在锁内访问。
+pub const PK_PAGE: i64 = 4096
+var g_pk_ready: i64 = 0
+var g_pk_cs: i64 = 0
+var g_pk_page: i64 = 0
+var g_pk_left: i64 = 0
+var g_pk_free32: i64 = 0
+var g_pk_free56: i64 = 0
+var g_pk_free64: i64 = 0
+var g_pk_free120: i64 = 0
+
+// 池锁惰性建（幂等；不使用 ack，避免与池自身递归）
+func pk_ensure() {
+    if g_pk_ready == 0 {
+        unsafe {
+            var cs: i64 = ptr_to_int(alloc(64))
+            InitializeCriticalSection(cs)
+            g_pk_cs = cs
+        }
+        g_pk_ready = 1
+    }
+}
+
+// 尺寸 → 空闲链头（不支持尺寸返回 -1）
+func pk_head(size: i64) -> i64 {
+    if size == 32 {
+        return g_pk_free32
+    }
+    if size == 56 {
+        return g_pk_free56
+    }
+    if size == 64 {
+        return g_pk_free64
+    }
+    if size == 120 {
+        return g_pk_free120
+    }
+    return 0 - 1
+}
+
+// 写空闲链头（调用方保证 size 受支持）
+func pk_set_head(size: i64, v: i64) {
+    if size == 32 {
+        g_pk_free32 = v
+        return
+    }
+    if size == 56 {
+        g_pk_free56 = v
+        return
+    }
+    if size == 64 {
+        g_pk_free64 = v
+        return
+    }
+    g_pk_free120 = v
+}
+
+// 取一块（调用方已持池锁，且已 pk_ensure）：空闲链命中优先，否则页内切分
+// 块首 8 字节会被 pk_free 当作 next 指针复用，切分时务必清零，否则调用方
+// 若在写入前读到该字会拿到脏值（句柄的 len/refc 槽正落在 0..8）。
+unsafe func pk_take(size: i64) -> ptr<u8> {
+    var h = pk_head(size)
+    if h != 0 {
+        pk_set_head(size, r_i64(int_to_ptr(h), 0))
+        return int_to_ptr(h)
+    }
+    if g_pk_left < size {
+        var need = PK_PAGE
+        if size > need {
+            need = (size + PK_PAGE - 1) / PK_PAGE * PK_PAGE
+        }
+        var pg = ptr_to_int(alloc(need))
+        if pg == 0 {
+            tie_oom_fail(size)
+        }
+        g_pk_page = pg
+        g_pk_left = need
+    }
+    var q = g_pk_page
+    g_pk_page = q + size
+    g_pk_left = g_pk_left - size
+    w_i64(int_to_ptr(q), 0, 0)
+    return int_to_ptr(q)
+}
+
+// 归还一块（调用方给准确尺寸；不受支持的尺寸回落到系统 free）
+pub unsafe fn pk_free(p: ptr<u8>, size: i64) {
+    if ptr_to_int(p) == 0 {
+        return
+    }
+    if size != 32 && size != 56 && size != 64 && size != 120 {
+        free(p)
+        return
+    }
+    pk_ensure()
+    lock_enter_lk(g_pk_cs)
+    w_i64(p, 0, pk_head(size))
+    pk_set_head(size, ptr_to_int(p))
+    lock_leave_lk(g_pk_cs)
 }

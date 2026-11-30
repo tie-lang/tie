@@ -14,11 +14,14 @@ pub const SL_LEN: i64 = 24;
 pub const SL_BYTES: i64 = 32;
 
 // 构造切片：h 为源表句柄，[a, b) 为区间（调用方已保证 0 <= a <= b <= len）。
+// 切片对象恒为 32 字节、恒入固定尺寸池：它自己就是头，没有句柄 esz 字段可
+// 挂来源标记，所以 slice_release 无条件走 pk_free(…, SL_BYTES)。改这里的
+// 分配器必须同步改 slice_release 的归还路径。
 pub unsafe fn slice_new(h: i64, a: i64, b: i64) -> i64 {
     if h == 0 {
         return 0
     }
-    var p = ack(SL_BYTES)
+    var p = obk(SL_BYTES)
     raw_write(p, SL_REFC, 1)
     raw_write(p, SL_TBL, h)
     raw_write(p, SL_OFF, a)
@@ -68,7 +71,7 @@ pub unsafe fn slice_release(s: i64) -> i64 {
         return 0
     }
     var h = r_i64(p, SL_TBL)
-    free(p)
+    pk_free(p, SL_BYTES)
     if h != 0 {
         tbl_release(h)
     }
