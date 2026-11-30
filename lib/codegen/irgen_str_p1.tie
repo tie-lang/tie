@@ -891,6 +891,32 @@ func s21_table_new_inl(esz_v: i64) -> i64 {
     return h
 }
 
+// 字面量建表（已知容量）：句柄与元素缓冲合成**单块**分配，元素基址 = 句柄 + 56。
+// 语义等价于 tbl_new + 连续 push 到满，只是把两次 malloc/free 压成一次（表字面量
+// 净 66ns/次，两次分配约占四成）。
+// 内嵌判据不用标志位：句柄布局 bit0..59 已被 TBL_MASK 占满（池化/共享/深表位），
+// 「数据指针 == 句柄 + 56」本身就是充分判据，rt 侧 release/grow 只需一条指针比较；
+// grow 迁出后判据天然为假，不必清位。
+// 块大小由调用方按编译期常量算好传入（nbytes_v），免得为一个常量在生成代码里做
+// mul + add。
+func s21_table_new_inl_full(esz_v: i64, cap_v: i64, nbytes_v: i64) -> i64 {
+    var T64 = types.named(TK_I64)
+    var h = s21_raw_alloc_str(nbytes_v)
+    if h < 0 {
+        return -1
+    }
+    var z0 = tig_int_lit(0)
+    var dp = s21_gep(h, tig_int_lit(56), false)   // 元素基址 = 句柄 + 56
+    s21_store(s21_gep(h, RT_TBL_OFF_CAP, true), cap_v, T64)
+    s21_store(s21_gep(h, RT_TBL_OFF_LEN, true), cap_v, T64)   // 满表：调用方随后直写元素
+    s21_store(s21_gep(h, RT_TBL_OFF_DATA, true), dp, types.named(TK_STR))
+    s21_store(s21_gep(h, RT_TBL_OFF_ESZ, true), esz_v, T64)
+    s21_store(s21_gep(h, RT_TBL_OFF_FIX, true), z0, T64)
+    s21_store(s21_gep(h, RT_TBL_OFF_RC, true), tig_int_lit(1), T64)
+    s21_store(s21_gep(h, RT_TBL_OFF_LOCK, true), z0, T64)
+    return h
+}
+
 // i64 → ptr（inttoptr，opcode 25；结果 TK_STR ptr 值）
 func t21_intp(i: i64) -> i64 {
     var ip = ir.new_inst(g_cur_block, 25, types.named(TK_STR))

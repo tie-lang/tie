@@ -761,9 +761,24 @@ func tig_table_lit(id: i64) -> i64 {
     // 仍为 1 且句柄只在本线程寄存器/栈上），故直写无需加锁——与 tbl_push 的锁
     // 保护的是「已共享表」，此处不存在共享。
     if nc > 0 && !types.is_table(elem) {
-        var buf = s21_raw_alloc_str(tig_int_lit_ty(nc * size, T64L))
-        if buf < 0 {
-            return -1
+        // 单块分配（默认）：句柄与元素缓冲同一次 malloc，元素基址 = 句柄 + 56。
+        // 内嵌判据 data == h + 56 与 rt 的 release/grow 共用。tbl_inline_enabled()=0
+        // 时退回两次分配（旧路径，供句柄布局过渡期使用）。
+        var inl = tbl_inline_enabled()
+        var t: i64 = 0
+        var buf: i64 = 0
+        if inl != 0 {
+            t = s21_table_new_inl_full(size_v, tig_int_lit_ty(nc, T64L),
+                                       tig_int_lit_ty(56 + nc * size, T64L))
+            if t < 0 {
+                return -1
+            }
+            buf = s21_gep(t, tig_int_lit(56), false)
+        } else {
+            buf = s21_raw_alloc_str(tig_int_lit_ty(nc * size, T64L))
+            if buf < 0 {
+                return -1
+            }
         }
         var k: i64 = 0
         while k < nc {
@@ -779,6 +794,9 @@ func tig_table_lit(id: i64) -> i64 {
             }
             s21_store(s21_gep(buf, tig_int_lit_ty(k * size, T64L), false), vv, pty)
             k = k + 1
+        }
+        if inl != 0 {
+            return t
         }
         return s21_tbl_adopt(size_v, tig_int_lit_ty(nc, T64L), tig_int_lit_ty(nc, T64L), buf)
     }

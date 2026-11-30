@@ -137,8 +137,10 @@ pub unsafe fn tbl_release(h: i64) -> i64 {
                 i = i + 1
             }
         }
+        // 内嵌数据（字面量表把元素缓冲并进句柄块，data = h + 56）随句柄块
+        // 一起回收，单独 free 会把同一块内存还两次 → 堆损坏 0xC0000374。
         var data = data_v(p)
-        if data != 0 {
+        if data != 0 && data != h + 56 {
             free(int_to_ptr(data))
         }
         var lk = lock_v(p)
@@ -205,7 +207,11 @@ unsafe fn grow(p: ptr<u8>, cap: i64, len: i64, data: i64, esz: i64, need: i64) -
     var nd = ack(newcap * esz)
     if data != 0 {
         memcpy(nd, int_to_ptr(data), len * esz)   // nd 已是 ptr；data 为 i64
-        free(int_to_ptr(data))
+        // 内嵌数据（data = h + 56）与句柄同块，只搬内容不释放；迁出后的
+        // slack 由 release 随句柄块一次性回收。
+        if data != ptr_to_int(p) + 56 {
+            free(int_to_ptr(data))
+        }
     }
     set_data_v(p, ptr_to_int(nd))
     set_cap_v(p, newcap)

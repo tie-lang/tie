@@ -1,5 +1,33 @@
 type tie<class, unsafe:mem>
 namespace tl_tbl;
+// 带句柄版本：能判定「data 是否内嵌在句柄块内」，新编译器产物一律调它。
+pub unsafe fn tbl_grow_pure_h(h: i64, cap: i64, len: i64, data: i64, esz: i64, need: i64, out_cap: i64) -> i64 {
+    if need <= cap {
+        raw_write(int_to_ptr(out_cap), 0, cap)
+        return data
+    }
+    var newcap: i64 = 8
+    if cap > 0 {
+        newcap = cap + cap / 2
+    }
+    if newcap < need {
+        newcap = need
+    }
+    var nd = ack(newcap * esz)
+    if data != 0 {
+        memcpy(nd, int_to_ptr(data), len * esz)
+        // 内嵌数据（data = h + 56）随句柄块释放，此处只搬内容（同 core::grow）。
+        if data != h + 56 {
+            free(int_to_ptr(data))
+        }
+    }
+    raw_write(int_to_ptr(out_cap), 0, newcap)
+    return ptr_to_int(nd)
+}
+
+// 旧 ABI（6 参，无句柄）：无条件释放旧缓冲。只保留给「旧编译器生成的产物」引用，
+// 保证新旧 tiec 与新旧归档不会在链接期互相断开；新产物一律走 tbl_grow_pure_h，
+// 因为那边才能识别内嵌数据（data = h + 56，不得单独 free）。
 pub unsafe fn tbl_grow_pure(cap: i64, len: i64, data: i64, esz: i64, need: i64, out_cap: i64) -> i64 {
     if need <= cap {
         raw_write(int_to_ptr(out_cap), 0, cap)
