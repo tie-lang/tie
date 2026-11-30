@@ -989,10 +989,27 @@ pub func try_rep3(d: i64, scope: i64) -> i64 {
     return 1
 }
 
+var g_rep_vis: table<i64> = []
+
 pub func rep_walk3(nd: i64, scope: i64) -> i64 {
+    table_trunc(g_rep_vis, 0)
+    return rep_walk3_in(nd, scope)
+}
+
+func rep_walk3_in(nd: i64, scope: i64) -> i64 {
     if nd < 0 || nd >= ast.count() {
         return 0
     }
+    // 已访问兜底：AST 池里一旦出现父→子→父的回边（例如 children 表被复用写入
+    // 非节点 id），朴素递归会不收敛直到栈耗尽（0xC00000FD）。这里用访问表把它
+    // 降级为「只走一次」。
+    while len(g_rep_vis) <= nd {
+        table_push(g_rep_vis, 0)
+    }
+    if g_rep_vis[nd] == 1 {
+        return 0
+    }
+    g_rep_vis[nd] = 1
     var t = ast.tag(nd)
     if t == N_FN_DEF || t == N_FN_LIT {
         scope = nd
@@ -1014,7 +1031,7 @@ pub func rep_walk3(nd: i64, scope: i64) -> i64 {
     while i < c {
         var ch = ast.child_at(nd, i)
         if ch >= 0 && ch < ast.count() {
-            n = n + rep_walk3(ch, scope)
+            n = n + rep_walk3_in(ch, scope)
         }
         i = i + 1
     }
