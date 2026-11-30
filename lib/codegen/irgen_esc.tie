@@ -63,7 +63,35 @@ pub func esc_hits() -> i64 {
 func esc_reset() {
     g_esc_names = table_new_i64()
     g_esc_live = table_new_i64()
+    g_esc_asg = table_new_i64()
     g_esc_depth = 0
+    g_lit_reuse_slot = -1
+}
+
+// 记录「该名在本函数内被显式赋值过」。与 g_esc_live 不同，这是**单调**集合，
+// 不随声明点重置：循环内字面量表复用的安全前提是槽内始终是本处新建块，
+// 任何 `t = ...` 都可能把槽换成别的表，故按名一律排除复用。
+func esc_note_assign(nm: i64) {
+    var i: i64 = 0
+    while i < len(g_esc_asg) {
+        if g_esc_asg[i] == nm {
+            return
+        }
+        i = i + 1
+    }
+    table_push(g_esc_asg, nm)
+}
+
+// 查询：该名在本函数内是否被显式赋值过。
+func esc_was_assigned(nm: i64) -> bool {
+    var i: i64 = 0
+    while i < len(g_esc_asg) {
+        if g_esc_asg[i] == nm {
+            return true
+        }
+        i = i + 1
+    }
+    return false
 }
 
 // 名 → 下标；未登记 -1。
@@ -378,6 +406,8 @@ func esc_scan_dispatch(n: i64, mode: i64) -> i64 {
     // 语句级：目标名被重新赋值 ⇒ 该名状态重置（非新鲜即死）
     if tg == S_N_ASSIGN {
         var val = sstate.child(n, 0)
+        // 复用判据用：任何显式赋值都记录到单调集合（见 esc_note_assign）。
+        esc_note_assign(interner.intern(sstate.name_str(n)))
         if esc_is_fresh(val) {
             esc_cand(interner.intern(sstate.name_str(n)))
         } else {

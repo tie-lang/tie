@@ -151,6 +151,23 @@ pub func tig_stmt_b_100_VarDecl(id: i64) -> i64 {
             // llvmgen 的 store i32 %N 会因 %N 是 i64 const_i 而类型不匹配）；
             // 其余表达式走 tig_expr（结果恒 i64，与 llvmgen store 的 vty 匹配
             // 需初始化类型为 i64——非 i64 初始化目前仅支持整数常量）。
+            //
+            // 循环内字面量表复用资格：非 entry 块 + 初值是本处非空字面量 +
+            // 浅表（元素非表）+ 句柄可证独占 + 该名从未被显式赋值。满足时表块
+            // 跨迭代保留，每轮只重置表头并重写元素，省掉每轮 malloc/free
+            // （实测字面量表建表净成本中分配/释放约六成）。
+            var lit_reuse_slot: i64 = -1
+            if g_cur_block != g_entry_block && init >= 0 && ast.s_tag(init) == 12 &&
+               sstate.nchild(init) > 0 && tbl_inline_enabled() != 0 &&
+               ty != types.named(TK_ANY) && !types.is_array(ty) {
+                var it_r = ast.node_type(init)
+                if it_r >= 0 && types.is_table(it_r) && !types.is_map(it_r) {
+                    var er_r = types.table_elem(it_r)
+                    if er_r > 0 && !types.is_table(er_r) && esc_is_live(nm) && !esc_was_assigned(nm) {
+                        lit_reuse_slot = av
+                    }
+                }
+            }
             var iv: i64 = -1
             if ast.s_tag(init) == 4 && ty == types.named(TK_TRIT) {
                 // BoolLit 适配 trit（语义层 node_types 仍标 TK_BOOL，但标注类型
@@ -184,7 +201,12 @@ pub func tig_stmt_b_100_VarDecl(id: i64) -> i64 {
                 // 广播填充 [N x T]（编译期展开 N 次 store）
                 iv = tig_array_init_typed(init, ty)
             } else {
+                // 复用槽只对**本处字面量建表**生效：tig_table_lit 见到非 -1
+                // 就改走 tl_tbl$tbl_lit_prep（首次分配 / 后续重置同一块）。
+                var saved_lrs = g_lit_reuse_slot
+                g_lit_reuse_slot = lit_reuse_slot
                 iv = tig_expr(init)
+                g_lit_reuse_slot = saved_lrs
                 // 表达式类型 ≠ 声明类型（数字族）→ 转换。
                 // IntLit/FloatLit 已按类型生成（tig_int_lit_ty / 浮点常量），
                 // 变量/运算结果按语义层拓宽规则转换（i16 变量 → i64 声明）。
@@ -325,7 +347,7 @@ pub func tig_stmt_b_100_VarDecl(id: i64) -> i64 {
             if g_cur_block != g_entry_block && init >= 0 && types.is_fn(ast.node_type(init)) && clo_init_owned(init) == 1 {
                 tig_loopvar_crelease(av, ast.node_type(init))
             }
-            if g_cur_block != g_entry_block && ivla >= 0 && types.is_table(ivla) && ty != types.named(TK_ANY) && !types.is_array(ty) {
+            if g_cur_block != g_entry_block && ivla >= 0 && types.is_table(ivla) && ty != types.named(TK_ANY) && !types.is_array(ty) && lit_reuse_slot < 0 {
                 // -RCA-6【2026-09-06】：回边重写前 **release 旧值**（原 
                 // 哨兵语义）。-RCA 的「先 store null 再 loopvar_release」在**非提升
                 // alloca**时代正确（循环体 alloca 每迭代重新分配 → 槽是未初始化垃圾，

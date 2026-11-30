@@ -44,6 +44,37 @@ pub unsafe fn tbl_adopt(esz: i64, cap: i64, lenn: i64, dat: ptr<u8>) -> i64 {
     return h
 }
 
+// 循环内字面量表块复用（codegen 仅在可证独占、且该名无显式赋值时调用）：
+// old == 0 → 首次：分配 nbytes 的单块（句柄 + 内嵌元素区），初始化表头；
+// old != 0 → 复用上一轮块：先释放已迁出的外部数据缓冲，再重置为满表内联形态。
+// 不触碰 fix/lock：固定容量上限与已挂锁在复用前后保持同一语义。
+// 可复用的前提由编译器保证（句柄未逃逸、槽未被别的表覆盖），运行库只做形态恢复。
+pub unsafe fn tbl_lit_prep(old: i64, esz: i64, cap: i64, nbytes: i64) -> i64 {
+    if old == 0 {
+        var h = ack(nbytes)
+        set_len_v(h, cap)
+        set_cap_v(h, cap)
+        set_data_v(h, ptr_to_int(h) + 56)
+        set_esz_v(h, esz)
+        set_fix_v(h, 0)
+        set_refc_v(h, 1)
+        set_lock_v(h, 0)
+        return ptr_to_int(h)
+    }
+    var p = int_to_ptr(old)
+    var d = data_v(p)
+    // 上一轮增长过（data 已迁出内联区）→ 外部缓冲单独释放，内联区继续复用。
+    if d != 0 && d != old + 56 {
+        free(int_to_ptr(d))
+    }
+    // 只写会变的三个字段：esz 同址同型、refc 恒为 1（独占且从未 retain）、
+    // fix/lock 由 table_fix/装锁路径自行维护，重置不得抹掉。
+    set_data_v(p, old + 56)
+    set_cap_v(p, cap)
+    set_len_v(p, cap)
+    return old
+}
+
 // 建表锁：只分配并初始化 CRITICAL_SECTION 缓冲，不接触表句柄。
 // codegen 内联建表时调用——句柄的 48 字节块由调用方 malloc，本函数只产锁。
 pub unsafe fn lock_new() -> i64 {
