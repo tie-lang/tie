@@ -30,6 +30,10 @@ func tig_array_elem_addr(addr: i64, aty: i64, idx_node: i64, iv: i64) -> i64 {
 // 元素个数由语义层（scheck/irgen 调用点）与 array_len(aty) 校验一致。
 func tig_array_lit_typed(id: i64, aty: i64) -> i64 {
     var elem = types.array_elem(aty)
+    // 元素为 any 时每个元素都要装箱成 { tag, payload }：否则会把自然类型的值
+    // 直接 store 进 16 字节的 any 槽，LLVM 报「defined with type ... but
+    // expected '{ i64, i64 }'」，tiec 侧表现为中间优化失败 E00883。
+    var any_elem = (elem == types.named(TK_ANY))
     var alloca = ir.new_inst(g_cur_block, 20, aty)  // alloca [N x T]
     ir.add_operand(alloca, aty, 2)
     var ap = ir.get_value(alloca)
@@ -40,13 +44,19 @@ func tig_array_lit_typed(id: i64, aty: i64) -> i64 {
         var vnode = sstate.child(cell, 1)
         var v: i64 = -1
         if ast.s_tag(vnode) == 0 {
-            // IntLit：按元素类型生成常量（f32/f64 槽转浮点文本）
+            // IntLit：按元素类型生成常量（f32/f64 槽转浮点文本）。
+            // any 槽先按 i64 生成再装箱——直接用 any 生成会产出
+            // `add { i64, i64 } 0, 42` 这种非法聚合算术。
+            var lit_ty = elem
+            if any_elem {
+                lit_ty = types.named(TK_I64)
+            }
             if elem == types.named(TK_F32) {
                 v = tig_float_lit_ty(interner.intern(to_string(ast.s_val(vnode)) + ".0"), types.named(TK_F32))
             } else if elem == types.named(TK_F64) {
                 v = tig_float_lit(interner.intern(to_string(ast.s_val(vnode)) + ".0"))
             } else {
-                v = tig_int_lit_ty(ast.s_val(vnode), elem)
+                v = tig_int_lit_ty(ast.s_val(vnode), lit_ty)
             }
         } else if ast.s_tag(vnode) == 1 && elem == types.named(TK_F32) {
             // FloatLit 适配 f32 元素
@@ -74,6 +84,24 @@ func tig_array_lit_typed(id: i64, aty: i64) -> i64 {
         if v < 0 {
             return -1
         }
+        if any_elem {
+            // any 槽：按元素表达式的真实类型装箱。node_type 对构造表达式有效
+            //（`var x: any = Point(1, 2)` 走的是同一条判据）；IntLit 已按 i64 生成。
+            var bvt = ast.node_type(vnode)
+            if ast.s_tag(vnode) == 0 {
+                bvt = types.named(TK_I64)
+            }
+            if bvt >= 0 && bvt != types.named(TK_ANY) {
+                var bv = tig_box_any(v, bvt)
+                if bv < 0 {
+                    return -1
+                }
+                v = bv
+            } else {
+                sm_err_msg = "array<any> 元素类型无法推断（函数 " + g_cur_fn_name + "）"
+                return -1
+            }
+        }
         var gp = ir.new_inst(g_cur_block, 27, aty)  // agg_gep（常量下标 i）
         ir.add_operand(gp, ap, 0)
         ir.add_operand(gp, i, 2)
@@ -94,6 +122,8 @@ func tig_array_lit_typed(id: i64, aty: i64) -> i64 {
 func tig_array_init_typed(id: i64, aty: i64) -> i64 {
     var n = types.array_len(aty)
     var elem = types.array_elem(aty)
+    // any 槽的广播填充同样必须装箱（同一个装箱值 store N 次，值语义只读安全）。
+    var any_elem = (elem == types.named(TK_ANY))
     var arg0 = sstate.child(id, sstate.slot_off(id))
     var v: i64 = -1
     if types.is_array(elem) && ast.s_tag(arg0) == 7 && sstate.name_str(arg0) == "array_init" {
@@ -117,6 +147,19 @@ func tig_array_init_typed(id: i64, aty: i64) -> i64 {
             return -1
         }
         v = cvv
+    }
+    if any_elem {
+        var bvt = ast.node_type(arg0)
+        if bvt >= 0 && bvt != types.named(TK_ANY) {
+            var bv = tig_box_any(v, bvt)
+            if bv < 0 {
+                return -1
+            }
+            v = bv
+        } else {
+            sm_err_msg = "array<any> 广播填充的元素类型无法推断（函数 " + g_cur_fn_name + "）"
+            return -1
+        }
     }
     var alloca = ir.new_inst(g_cur_block, 20, aty)  // alloca [N x T]
     ir.add_operand(alloca, aty, 2)
