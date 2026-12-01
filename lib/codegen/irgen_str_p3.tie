@@ -484,57 +484,59 @@ func s21_map_contains(m: i64, key: i64) -> i64 {
     s21_store(rs_p, s21_load(fnd_p, TB), TB)
     var b1 = ir.new_inst(g_cur_block, 30, -1)
     ir.add_operand(b1, merge, 1)
-    // ---------- 哈希模式：线性扫描非空槽 ----------
+    // ---------- 哈希模式：FNV + 线性探测（与 map_get 同一路径，O(1)） ----------
     g_cur_block = hb
     var cap = s21_load(s21_gep(m, RT_TBL_OFF_CAP, true), T64)
     var htab = s21_load(s21_gep(m, RT_TBL_OFF_DATA, true), types.named(TK_STR))
-    var ia = ir.new_inst(g_cur_block, 20, T64)
-    ir.add_operand(ia, T64, 2)
-    var ip = ir.get_value(ia)
-    s21_store(ip, tig_int_lit(0), T64)
+    var h = s21_map_hash(key)
+    var idx_a = ir.new_inst(g_cur_block, 20, T64)
+    ir.add_operand(idx_a, T64, 2)
+    var idx_p = ir.get_value(idx_a)
+    s21_store(idx_p, s21_urem(h, cap), T64)
+    s21_store(rs_p, tig_bool_lit(0), TB)  // 默认未命中
     var cond = ir.new_block(g_cur_func, interner.intern("mch.c"))
-    var body = ir.new_block(g_cur_func, interner.intern("mch.b"))
     var chk = ir.new_block(g_cur_func, interner.intern("mch.k"))
-    var skip = ir.new_block(g_cur_func, interner.intern("mch.s"))
+    var nxt = ir.new_block(g_cur_func, interner.intern("mch.n"))
     var found = ir.new_block(g_cur_func, interner.intern("mch.f"))
-    var exit = ir.new_block(g_cur_func, interner.intern("mch.e"))
+    var exitb = ir.new_block(g_cur_func, interner.intern("mch.e"))
     var b0 = ir.new_inst(g_cur_block, 30, -1)
     ir.add_operand(b0, cond, 1)
+    // cond：kp == null → 未命中，直接 exit
     g_cur_block = cond
-    var ilt = tig_icmp_c(s21_load(ip, T64), cap, 2)
+    var i1 = s21_load(idx_p, T64)
+    var kp = s21_hslot_key(htab, i1)
+    var emp = tig_cmp_zero(kp, 0)
     var cb2 = ir.new_inst(g_cur_block, 31, -1)
-    ir.add_operand(cb2, ilt, 0)
-    ir.add_operand(cb2, body, 1)
-    ir.add_operand(cb2, exit, 1)
-    g_cur_block = body
-    var kp = s21_hslot_key(htab, s21_load(ip, T64))
-    var nonempty = tig_cmp_zero(kp, 1)
-    var cb3 = ir.new_inst(g_cur_block, 31, -1)
-    ir.add_operand(cb3, nonempty, 0)
-    ir.add_operand(cb3, chk, 1)
-    ir.add_operand(cb3, skip, 1)
+    ir.add_operand(cb2, emp, 0)
+    ir.add_operand(cb2, exitb, 1)
+    ir.add_operand(cb2, chk, 1)
+    // chk：strcmp(key, kp) == 0 → found
     g_cur_block = chk
-    var cmp = tig_ext_call2("strcmp", key, types.named(TK_STR), kp, types.named(TK_STR), types.named(TK_I32))
-    var eq0 = ir.new_inst(g_cur_block, 12, types.named(TK_BOOL))  // icmp eq i1
+    var i2 = s21_load(idx_p, T64)
+    var kp2 = s21_hslot_key(htab, i2)
+    var cmp = tig_ext_call2("strcmp", key, types.named(TK_STR), kp2, types.named(TK_STR), types.named(TK_I32))
+    var eq0 = ir.new_inst(g_cur_block, 12, types.named(TK_BOOL))  // icmp eq
     ir.add_operand(eq0, cmp, 0)
     ir.add_operand(eq0, 0, 2)  // 立即数 0（i32 宽度与 strcmp 结果一致）
     ir.add_operand(eq0, 0, 2)  // 比较码 eq
     var eq0v = ir.get_value(eq0)
-    var cb4 = ir.new_inst(g_cur_block, 31, -1)
-    ir.add_operand(cb4, eq0v, 0)
-    ir.add_operand(cb4, found, 1)
-    ir.add_operand(cb4, skip, 1)
+    var cb3 = ir.new_inst(g_cur_block, 31, -1)
+    ir.add_operand(cb3, eq0v, 0)
+    ir.add_operand(cb3, found, 1)
+    ir.add_operand(cb3, nxt, 1)
+    // found：写 true，跳 exit
     g_cur_block = found
     s21_store(rs_p, tig_bool_lit(1), TB)
     var bf = ir.new_inst(g_cur_block, 30, -1)
-    ir.add_operand(bf, merge, 1)
-    g_cur_block = skip
-    var inc = s21_bin(0, s21_load(ip, T64), tig_int_lit(1))
-    s21_store(ip, inc, T64)
-    var bs = ir.new_inst(g_cur_block, 30, -1)
-    ir.add_operand(bs, cond, 1)
-    g_cur_block = exit
-    s21_store(rs_p, tig_bool_lit(0), TB)
+    ir.add_operand(bf, exitb, 1)
+    // nxt：idx = (idx+1) % cap
+    g_cur_block = nxt
+    var i3 = s21_load(idx_p, T64)
+    s21_store(idx_p, s21_urem(s21_bin(0, i3, tig_int_lit(1)), cap), T64)
+    var bn = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(bn, cond, 1)
+    // exit：rs_p 已含结果
+    g_cur_block = exitb
     var bx = ir.new_inst(g_cur_block, 30, -1)
     ir.add_operand(bx, merge, 1)
     // 汇合
