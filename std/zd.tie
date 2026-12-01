@@ -328,10 +328,12 @@ pub func encode_string(s: string) -> table<i64> {
     }
     if n <= 65535 {
         table_push(head, 0xDA)
-        return concat(concat(head, write_u16_be(n)), body)
+        var h2 = concat(head, write_u16_be(n))
+        return concat(h2, body)
     }
     table_push(head, 0xDB)
-    return concat(concat(head, write_u32_be(n)), body)
+    var h3 = concat(head, write_u32_be(n))
+    return concat(h3, body)
 }
 
 // ---------- bytes 核心类型（0xc6 类；二进制 blob：图标/像素/任意载荷） ----------
@@ -389,13 +391,17 @@ func map_head(n: i64) -> table<i64> {
 
 // encode_array：通用组装——数组标签 + 元素字节（各元素自带类型标签）。
 pub func encode_array(n: i64, body: table<i64>) -> table<i64> {
-    return concat(array_head(n), body)
+    // 先落到具名变量：直接以函数调用结果作 byte_concat 首参时，class 单元下
+    // 会丢第二参（body），见 encode_string_array 的同一修复。
+    var head = array_head(n)
+    return concat(head, body)
 }
 
 // encode_map：通用组装——map 标签 + 键值对字节（键 = 字符串编码，值自带类型标签；
 // 与 decode 侧 map_tag / decode_map 路径对称）。
 pub func encode_map(n: i64, body: table<i64>) -> table<i64> {
-    return concat(map_head(n), body)
+    var head = map_head(n)
+    return concat(head, body)
 }
 
 pub func encode_i64_array(t: table<i64>) -> table<i64> {
@@ -403,10 +409,12 @@ pub func encode_i64_array(t: table<i64>) -> table<i64> {
     var body = table_new_i64()
     var i: i64 = 0
     while i < n {
-        body = concat(body, encode_i64(t[i]))
+        var merged = concat(body, encode_i64(t[i]))
+        body = merged
         i = i + 1
     }
-    return concat(array_head(n), body)
+    var head = array_head(n)
+    return concat(head, body)
 }
 
 pub func encode_f64_array(t: table<f64>) -> table<i64> {
@@ -414,10 +422,12 @@ pub func encode_f64_array(t: table<f64>) -> table<i64> {
     var body = table_new_i64()
     var i: i64 = 0
     while i < n {
-        body = concat(body, encode_f64(t[i]))
+        var merged = concat(body, encode_f64(t[i]))
+        body = merged
         i = i + 1
     }
-    return concat(array_head(n), body)
+    var head = array_head(n)
+    return concat(head, body)
 }
 
 pub func encode_string_array(t: table<string>) -> table<i64> {
@@ -425,10 +435,15 @@ pub func encode_string_array(t: table<string>) -> table<i64> {
     var body = table_new_i64()
     var i: i64 = 0
     while i < n {
-        body = concat(body, encode_string(t[i]))
+        // 经临时变量中转：直接 `body = concat(body, ...)` 会命中编译器
+        // byte_concat 自加提升，循环出口在 class 单元下未写回，导致 body 丢失。
+        var part = encode_string(t[i])
+        var merged = concat(body, part)
+        body = merged
         i = i + 1
     }
-    return concat(array_head(n), body)
+    var head = array_head(n)
+    return concat(head, body)
 }
 
 // encode_tuple：元组按数组编码（自描述标签区分字段类型）。
@@ -443,11 +458,14 @@ pub func encode_map_i64(keys: table<string>, vals: table<i64>) -> table<i64> {
     var body = table_new_i64()
     var i: i64 = 0
     while i < n {
-        body = concat(body, encode_string(keys[i]))
-        body = concat(body, encode_i64(vals[i]))
+        var merged = concat(body, encode_string(keys[i]))
+        body = merged
+        var merged2 = concat(body, encode_i64(vals[i]))
+        body = merged2
         i = i + 1
     }
-    return concat(map_head(n), body)
+    var head = map_head(n)
+    return concat(head, body)
 }
 
 pub func encode_map_string(keys: table<string>, vals: table<string>) -> table<i64> {
@@ -455,11 +473,14 @@ pub func encode_map_string(keys: table<string>, vals: table<string>) -> table<i6
     var body = table_new_i64()
     var i: i64 = 0
     while i < n {
-        body = concat(body, encode_string(keys[i]))
-        body = concat(body, encode_string(vals[i]))
+        var merged = concat(body, encode_string(keys[i]))
+        body = merged
+        var merged2 = concat(body, encode_string(vals[i]))
+        body = merged2
         i = i + 1
     }
-    return concat(map_head(n), body)
+    var head = map_head(n)
+    return concat(head, body)
 }
 
 pub func encode_map_bool(keys: table<string>, vals: table<bool>) -> table<i64> {
@@ -467,11 +488,14 @@ pub func encode_map_bool(keys: table<string>, vals: table<bool>) -> table<i64> {
     var body = table_new_i64()
     var i: i64 = 0
     while i < n {
-        body = concat(body, encode_string(keys[i]))
-        body = concat(body, encode_bool(vals[i]))
+        var merged = concat(body, encode_string(keys[i]))
+        body = merged
+        var merged2 = concat(body, encode_bool(vals[i]))
+        body = merged2
         i = i + 1
     }
-    return concat(map_head(n), body)
+    var head = map_head(n)
+    return concat(head, body)
 }
 
 // ---------- record 字段（Protobuf wire format） ----------
