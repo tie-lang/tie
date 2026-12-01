@@ -1,0 +1,268 @@
+type tie<class>
+// std/hashmap.tie —— 字符串键哈希映射（开放寻址 + 线性探测）
+// ============================================================
+// 定位：为「高频插入/查找」提供 O(1) 的哈希容器；与内置 map（有序数组 +
+// 二分 + 线性插入）互补——map 保留有序语义，本容器不承诺遍历顺序。
+//
+// 设计与约束：
+//   - 纯安全代码：底层只有 table<string>/table<i64>，全部访问由语言边界检查
+//     与表锁看护，不含 ptr/alloc/unsafe；
+//   - 状态由调用方持有的两张动态表承载：
+//       keys  —— 每槽一个键（空槽为空串）
+//       slots —— [0]=count，[1]=tomb，自下标 2 起每槽 2 个 i64：
+//                hash（0=空槽，-1=墓碑）与 value；
+//   - 容量恒为 2 的幂，索引用位与（非负且快）；负载因子 0.7，2× 扩容；
+//   - 键哈希 FNV-1a 64 位；先比 hash 再比 key，避免无谓字符串比较；
+//   - 内存：每槽 24 字节（hash 8 + key 引用 8 + value 8）+ 键字符串本身。
+//
+// 语义：
+//   - put 覆盖已有键，返回 true=新增 / false=覆盖；
+//   - get 缺失返回调用方给的默认值；has 判键；
+//   - remove 置墓碑并计数减一；墓碑过多（count < cap/8）时自动重排清理；
+//   - keys_of/values_of 导出非空槽，顺序不保证（哈希序）。
+//
+// 调用：
+//   var mk = table_new_string()
+//   var ms = table_new_i64()
+//   hashmap.new(mk, ms)
+//   hashmap.put(mk, ms, "k", 1)
+
+namespace hashmap;
+
+const HM_INIT_CAP: i64 = 16
+
+// FNV-1a 64 位；结果 0 保留给空槽，真实哈希为 0 时置 1。
+func hash_key(s: string) -> i64 {
+    var h: i64 = -3750763034362895579
+    var n = len(s)
+    var i: i64 = 0
+    while i < n {
+        h = (h ^ str_byte(s, i)) * 1099511628211
+        i = i + 1
+    }
+    if h == 0 || h == -1 {
+        return 1
+    }
+    return h
+}
+
+// 槽数 → slots 下标（hash）。
+func slot_pos(i: i64) -> i64 {
+    return 2 + i * 2
+}
+
+// 追加 cap 个空槽到调用方的两张表。
+func slot_push(keys: ref table<string>, slots: ref table<i64>, cap: i64) {
+    var i: i64 = 0
+    while i < cap {
+        table_push(keys, "")
+        table_push(slots, 0)
+        table_push(slots, 0)
+        i = i + 1
+    }
+}
+
+// 初始化（幂等：已有槽则清空保留容量）。
+pub func new(keys: ref table<string>, slots: ref table<i64>) {
+    if len(slots) == 0 {
+        table_push(slots, 0)
+        table_push(slots, 0)
+        slot_push(keys, slots, HM_INIT_CAP)
+        return
+    }
+    clear(keys, slots)
+}
+
+// 条目数。
+pub func count(slots: table<i64>) -> i64 {
+    if len(slots) == 0 {
+        return 0
+    }
+    return slots[0]
+}
+
+// 容量（槽数，2 的幂）。
+pub func capacity(slots: table<i64>) -> i64 {
+    if len(slots) < 2 {
+        return 0
+    }
+    return (len(slots) - 2) / 2
+}
+
+// 重排：按 newcap 原地重建（表对象不变，内容替换），丢弃墓碑。
+func rehash(keys: ref table<string>, slots: ref table<i64>, newcap: i64) {
+    var ocap = capacity(slots)
+    var cnt = slots[0]
+    var ok = table_new_string()
+    var os = table_new_i64()
+    var i: i64 = 0
+    while i < ocap {
+        table_push(ok, keys[i])
+        table_push(os, slots[slot_pos(i)])
+        table_push(os, slots[slot_pos(i) + 1])
+        i = i + 1
+    }
+    table_trunc(keys, 0)
+    table_trunc(slots, 0)
+    table_push(slots, cnt)
+    table_push(slots, 0)
+    slot_push(keys, slots, newcap)
+    var mask = newcap - 1
+    i = 0
+    while i < ocap {
+        var hv = os[i * 2]
+        if hv != 0 && hv != -1 {
+            var idx = hv & mask
+            while slots[slot_pos(idx)] != 0 {
+                idx = (idx + 1) & mask
+            }
+            slots[slot_pos(idx)] = hv
+            slots[slot_pos(idx) + 1] = os[i * 2 + 1]
+            keys[idx] = ok[i]
+        }
+        i = i + 1
+    }
+}
+
+// 写入（覆盖已有键）。返回 true 表示新增，false 表示覆盖。
+pub func put(keys: ref table<string>, slots: ref table<i64>, key: string, val: i64) -> bool {
+    var cap = capacity(slots)
+    if (slots[0] + 1) * 10 >= cap * 7 {
+        rehash(keys, slots, cap * 2)
+        cap = capacity(slots)
+    }
+    var hv = hash_key(key)
+    var mask = cap - 1
+    var idx = hv & mask
+    var first_tomb: i64 = -1
+    while slots[slot_pos(idx)] != 0 {
+        var cur = slots[slot_pos(idx)]
+        if cur == -1 {
+            if first_tomb < 0 {
+                first_tomb = idx
+            }
+        } else if cur == hv && keys[idx] == key {
+            slots[slot_pos(idx) + 1] = val
+            return false
+        }
+        idx = (idx + 1) & mask
+    }
+    if first_tomb >= 0 {
+        idx = first_tomb
+        slots[1] = slots[1] - 1
+    }
+    slots[slot_pos(idx)] = hv
+    slots[slot_pos(idx) + 1] = val
+    keys[idx] = key
+    slots[0] = slots[0] + 1
+    return true
+}
+
+// 读取；缺失返回 dflt。
+pub func get(keys: table<string>, slots: table<i64>, key: string, dflt: i64) -> i64 {
+    var cap = capacity(slots)
+    if cap == 0 {
+        return dflt
+    }
+    var hv = hash_key(key)
+    var mask = cap - 1
+    var idx = hv & mask
+    while slots[slot_pos(idx)] != 0 {
+        if slots[slot_pos(idx)] == hv && keys[idx] == key {
+            return slots[slot_pos(idx) + 1]
+        }
+        idx = (idx + 1) & mask
+    }
+    return dflt
+}
+
+// 判键。
+pub func has(keys: table<string>, slots: table<i64>, key: string) -> bool {
+    var cap = capacity(slots)
+    if cap == 0 {
+        return false
+    }
+    var hv = hash_key(key)
+    var mask = cap - 1
+    var idx = hv & mask
+    while slots[slot_pos(idx)] != 0 {
+        if slots[slot_pos(idx)] == hv && keys[idx] == key {
+            return true
+        }
+        idx = (idx + 1) & mask
+    }
+    return false
+}
+
+// 删除；返回 true 表示键存在并被删除。墓碑过多时重排压缩。
+pub func remove(keys: ref table<string>, slots: ref table<i64>, key: string) -> bool {
+    var cap = capacity(slots)
+    if cap == 0 {
+        return false
+    }
+    var hv = hash_key(key)
+    var mask = cap - 1
+    var idx = hv & mask
+    while slots[slot_pos(idx)] != 0 {
+        if slots[slot_pos(idx)] == hv && keys[idx] == key {
+            slots[slot_pos(idx)] = -1
+            slots[slot_pos(idx) + 1] = 0
+            keys[idx] = ""
+            slots[0] = slots[0] - 1
+            slots[1] = slots[1] + 1
+            if slots[0] * 8 < cap && slots[1] > 0 {
+                rehash(keys, slots, cap)
+            }
+            return true
+        }
+        idx = (idx + 1) & mask
+    }
+    return false
+}
+
+// 清空（保留容量）。
+pub func clear(keys: ref table<string>, slots: ref table<i64>) {
+    if len(slots) < 2 {
+        return
+    }
+    var cap = capacity(slots)
+    var i: i64 = 0
+    while i < cap {
+        slots[slot_pos(i)] = 0
+        slots[slot_pos(i) + 1] = 0
+        keys[i] = ""
+        i = i + 1
+    }
+    slots[0] = 0
+    slots[1] = 0
+}
+
+// 导出全部键（顺序不保证）。
+pub func keys_of(keys: table<string>, slots: table<i64>) -> table<string> {
+    var out = table_new_string()
+    var cap = capacity(slots)
+    var i: i64 = 0
+    while i < cap {
+        var hv = slots[slot_pos(i)]
+        if hv != 0 && hv != -1 {
+            table_push(out, keys[i])
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// 导出全部值（与 keys_of 同序）。
+pub func values_of(keys: table<string>, slots: table<i64>) -> table<i64> {
+    var out = table_new_i64()
+    var cap = capacity(slots)
+    var i: i64 = 0
+    while i < cap {
+        var hv = slots[slot_pos(i)]
+        if hv != 0 && hv != -1 {
+            table_push(out, slots[slot_pos(i) + 1])
+        }
+        i = i + 1
+    }
+    return out
+}
