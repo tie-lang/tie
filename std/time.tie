@@ -1,43 +1,68 @@
-type tie<class>
+type tie<class, unsafe:mem>
 // time.tie：标准库——时间/计时工具（命名空间 time），基于底座原语
-// time_now 实现 + 新增单调高分辨率时钟（libc GetTickCount）。
+// time_now 实现 + 单调高分辨率时钟（QPC / GetTickCount）。
 //
 // 底座原语语义（对齐 crates/tie-interp/src/lib.rs tie_time_now）：
 // - time_now() 返回 **Unix 纪元秒**（SystemTime 距 1970-01-01 的整秒数，i64）。
-//   注意单位是**秒**不是毫秒——因此本模块提供 now_ms() 秒→毫秒换算，
-//   tick_ms()/elapsed_ms() 内部都做 *1000 换算，调用方拿到的都是毫秒。
+//   注意单位是**秒**不是毫秒——因此本模块提供 now_ms() 秒→毫秒换算。
 // - time_now 是**唯一**时间原语：没有日期拆分能力（无年/月/日/时/分/秒
 //   拆分函数），需要日历时间需由调用方自行基于纪元秒换算。
 //
 // 计时用途：tick_start() 记录起点到模块级全局变量 t_tick_start（秒），
-// tick_ms() 返回起点到当前经过的毫秒数。t_tick_start 是顶层持久变量
-// （全局变量机制，编译期映射为 IR 全局槽），跨函数共享。
+// tick_ms() 返回起点到当前经过的毫秒数。
 //
 // 单调高分辨率时钟：
 // - 墙钟 time_now/now() 是挂钟时间（Unix 纪元秒），可能因系统校时/闰秒**回跳**
 //   （非单调），且精度仅到秒——不适合测量代码耗时。
-// - 单调时钟 mono_ms() 走 libc GetTickCount（kernel32，自系统启动起的**单调**
-//   **毫秒**，绝不回退），用于高分辨率耗时测量。tie 无指针类型，无法直接
-//   extern 声明 QueryPerformanceCounter/clock_gettime（两者都需 LARGE_INTEGER*
-//   /timespec* 指针参数，std/process 已记录该限制），故取 GetTickCount 包装
-//   并注明：粒度为系统定时器周期（默认约 15.625ms，非纳秒级），且为 32 位
-//   DWORD（约 49.7 天后回绕，单次 elapsed 若跨回绕点会失真）；如需纳秒级
-//   精度或 64 位时长需底层 QPC/clock_gettime64（待 tie 引入指针类型后接入）。
-//   GetTickCount 已在编译器 is_libc_sym 白名单（kernel32 符号，免 interp 桥
-//   链接），故 extern 声明即可编译链接，零 Rust 桥。
+// - 高精度路径 hw_* 走 kernel32 QueryPerformanceCounter / QueryPerformanceFrequency
+//   （x64 上频率 10 MHz，计数单位 100 ns；单调、不回退），用于基准测量。
+//   QPC 需要 LARGE_INTEGER* 形参，指针类型（ptr<u8>）与解引用现由语言直接支持，
+//   故不再借用 GetTickCount 的毫秒粒度近似。
+// - 便利路径 mono_ms() 仍走 GetTickCount（毫秒、约 15.6 ms 粒度、49.7 天回绕），
+//   保留给只需毫秒级、不关心回绕的调用方。
 //
 // 调用：import 后 time.now() / time.tick_start() / time.tick_ms() / ...
-//        以及 time.mono_ms() / time.mono_start() / time.mono_elapsed_ms()。
+//        以及 time.hw_init() / time.hw_start() / time.hw_elapsed_ns()。
 // 命名规范：命名空间内函数不加 time_；pub func 显式导出（Harbor ）。
 
 // 墙钟计时起点（Unix 纪元秒，time_now 单位）。0 = 尚未 tick_start。
 var t_tick_start: i64 = 0;
 // 单调时钟启动点（GetTickCount 的毫秒值，模块级持久变量）。0 = 尚未 mono_start。
 var t_mono_start: i64 = 0;
+// QPC 频率（计数/秒）；0 = 尚未 hw_init。
+var t_hw_freq: i64 = 0;
+// QPC 启动计数；0 = 尚未 hw_start。
+var t_hw_start: i64 = 0;
 
 // extern 声明：libc/kernel32 GetTickCount（无参数，返回自系统启动以来毫秒数，
 // 单调不递减，DWORD 32 位）。仅顶层裸名。C 原型 `DWORD GetTickCount(void)`。
 unsafe extern fn GetTickCount() -> i64;
+
+// QPC：C 原型 BOOL QueryPerformanceFrequency(LARGE_INTEGER*) /
+// BOOL QueryPerformanceCounter(LARGE_INTEGER*)。参数按字节指针声明，
+// 计数以 8 字节小端写回，由 rd_u64 读出。
+unsafe extern fn QueryPerformanceFrequency(p: ptr<u8>) -> i32;
+unsafe extern fn QueryPerformanceCounter(p: ptr<u8>) -> i32;
+
+// 读缓冲里的 8 字节小端整数（QPC 计数）。
+unsafe fn rd_u64(p: ptr<u8>, off: i64) -> i64 {
+    var v: i64 = 0
+    var k: i64 = 0
+    while k < 8 {
+        v = v | (to_i64(deref(ptr_add(p, off + k))) << (8 * k))
+        k = k + 1
+    }
+    return v
+}
+
+// 清空 8 字节缓冲。
+unsafe fn z8(p: ptr<u8>) {
+    var k: i64 = 0
+    while k < 8 {
+        deref_write(ptr_add(p, k), to_u8(0))
+        k = k + 1
+    }
+}
 
 namespace time;
 // 当前 Unix 纪元秒数（i64）。time_now 原语包装。
@@ -101,4 +126,66 @@ pub func mono_start() {
 // 使用约定：先 mono_start() 再 mono_elapsed_ms()。
 pub func mono_elapsed_ms() -> i64 {
     return mono_ms() - t_mono_start
+}
+
+// ====================================================================
+// 高分辨率时钟（QueryPerformanceCounter 包装）
+// ====================================================================
+
+// 初始化 QPC 频率（幂等），返回每秒计数。未初始化时 hw_ticks/hw_ns 不可用。
+pub func hw_init() -> i64 {
+    if t_hw_freq == 0 {
+        unsafe {
+            var p = alloc(8)
+            z8(p)
+            QueryPerformanceFrequency(p)
+            t_hw_freq = rd_u64(p, 0)
+            free(p)
+        }
+    }
+    return t_hw_freq
+}
+
+// 当前 QPC 计数（单位 = 1/hw_init() 秒）。未调用 hw_init() 时先初始化。
+pub func hw_ticks() -> i64 {
+    if t_hw_freq == 0 {
+        hw_init()
+    }
+    var v: i64 = 0
+    unsafe {
+        var p = alloc(8)
+        z8(p)
+        QueryPerformanceCounter(p)
+        v = rd_u64(p, 0)
+        free(p)
+    }
+    return v
+}
+
+// QPC 计数换算为纳秒：整秒部分与余数部分分开乘，避免 ticks*1e9 溢出。
+pub func hw_ns_from(ticks: i64) -> i64 {
+    if t_hw_freq == 0 {
+        hw_init()
+    }
+    return (ticks / t_hw_freq) * 1000000000 + (ticks % t_hw_freq) * 1000000000 / t_hw_freq
+}
+
+// 当前时刻的纳秒计数（相对于启动计数原点，单调）。
+pub func hw_ns() -> i64 {
+    return hw_ns_from(hw_ticks())
+}
+
+// 记录高分辨率起点（当前 QPC 计数）到模块级全局变量 t_hw_start。
+pub func hw_start() {
+    t_hw_start = hw_ticks()
+}
+
+// 自 hw_start() 起经过的纳秒数。
+pub func hw_elapsed_ns() -> i64 {
+    return hw_ns_from(hw_ticks() - t_hw_start)
+}
+
+// 自给定起点（hw_ticks() 返回值）起经过的纳秒数。
+pub func hw_since_ns(start: i64) -> i64 {
+    return hw_ns_from(hw_ticks() - start)
 }
