@@ -67,6 +67,19 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
             tslot = tig_slot64(tig_int_lit(0))
             s21_store(tslot, kend, types.named(TK_I64))
         }
+        // 体内可能嵌套 while（嵌套循环已放宽）：其 try 会复位这些全局，
+        // 外层的 chk/体后递减依赖它们 ⇒ 钳制激活时快照、体后恢复。
+        var sv_sites = g_clamp_sites
+        var sv_bases = g_clamp_bases
+        var sv_cs = g_clamp_cs
+        var sv_ds = g_clamp_ds
+        var sv_ls = g_clamp_ls
+        var sv_lims = g_clamp_lims
+        var sv_ivn = g_clamp_ivn
+        var sv_ubv = g_clamp_ubv
+        var sv_noub = g_clamp_noub
+        var sv_gform = g_clamp_guard_form
+        var sv_step = g_clamp_step
         if kend >= 0 {
             // 白名单须在**条件发射前**激活：守卫形态的条件里就有站点
             tig_clamp_act_enter()
@@ -124,6 +137,20 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
         // body 块（钳制期间体内只有白名单站点跳过检查，条件执行的访问照常判）
         g_cur_block = body_blk
         var bb = tig_block_stmts(body)
+        if kend >= 0 {
+            // 恢复被嵌套 try 复位的全局（先于体后递减与 chk 填充）
+            g_clamp_sites = sv_sites
+            g_clamp_bases = sv_bases
+            g_clamp_cs = sv_cs
+            g_clamp_ds = sv_ds
+            g_clamp_ls = sv_ls
+            g_clamp_lims = sv_lims
+            g_clamp_ivn = sv_ivn
+            g_clamp_ubv = sv_ubv
+            g_clamp_noub = sv_noub
+            g_clamp_guard_form = sv_gform
+            g_clamp_step = sv_step
+        }
         if kend >= 0 && !g_clamp_guard_form {
             // trip -= 步长（与体内末尾的 iv 自增同步，维持 trip = kend - iv）
             var tv1 = s21_load(tslot, types.named(TK_I64))
@@ -926,8 +953,14 @@ func tig_clamp_scan(node: i64, dep: i64) -> bool {
             cd = dep + 1          // guard use / with 块
         } else if t == 153 {
             rhs_only = true       // guard <cond> else {…}：只有 else 分支条件执行
+        } else if t == 106 {
+            // 嵌套 while：放宽为「内部按条件执行」。其访问（含内层条件）dep+1 ⇒
+            // 不进站点白名单，检查原样保留；对外层站点唯一的要求是——内层不得改
+            // 归纳变量（ivw 覆盖）与候选表（wr/decl 覆盖），外层站点仍每轮恰执行
+            // 一次，kend 约束成立。块扫描的「块内标法定点」小循环由此得以共存。
+            cd = dep + 1
         } else {
-            // 106/107 循环、108/109 break/continue、143/144 goto/标签、
+            // 107 do-while、108/109 break/continue、143/144 goto/标签、
             // 130 unsafe、136 code 字面量、以及未知语句 —— 一律放弃
             return false
         }
