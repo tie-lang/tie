@@ -36,10 +36,10 @@ func tig_con_is_console(h: i64) -> i64 {
     return tig_cmp_zero(ok, 1)  // ne 0
 }
 
-// 控制台直写：s（UTF-8）→ 逐字节 LF→CRLF 翻译 → 可选尾 CRLF（nl=1）→
+// 控制台直写函数体：s（UTF-8）→ 逐字节 LF→CRLF 翻译 → 可选尾 CRLF（nl=1）→
 // UTF-16 → fflush + WriteConsoleW。返回实写字符数（i32 值）。
 // 调用方保证已经 tig_con_is_console 确认（本函数不判）。
-func tig_con_write_line(h: i64, s: i64, nl: i64) -> i64 {
+func tig_con_write_body(h: i64, s: i64, nl: i64) -> i64 {
     var T64 = types.named(TK_I64)
     var I32 = types.named(TK_I32)
     var I8 = types.named(TK_I8)
@@ -84,10 +84,24 @@ func tig_con_write_line(h: i64, s: i64, nl: i64) -> i64 {
     var br2 = ir.new_inst(g_cur_block, 30, -1)
     ir.add_operand(br2, b_top, 1)
     g_cur_block = b_ex
-    if nl == 1 {
-        s21_sb_append_byte(sb, tig_int_lit(13))
-        s21_sb_append_byte(sb, tig_int_lit(10))
-    }
+    // 尾换行：nl 是**运行期**参数（共享定义里不再有编译期常量），走一次分支。
+    var b_nl = ir.new_block(g_cur_func, interner.intern("con.nl"))
+    var b_nn = ir.new_block(g_cur_func, interner.intern("con.nn"))
+    var b_nm = ir.new_block(g_cur_func, interner.intern("con.nm"))
+    var isnl = tig_cmp_const(nl, 0, 1, T64)  // nl == 1
+    var cbn = ir.new_inst(g_cur_block, 31, -1)
+    ir.add_operand(cbn, isnl, 0)
+    ir.add_operand(cbn, b_nl, 1)
+    ir.add_operand(cbn, b_nn, 1)
+    g_cur_block = b_nl
+    s21_sb_append_byte(sb, tig_int_lit(13))
+    s21_sb_append_byte(sb, tig_int_lit(10))
+    var brn = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(brn, b_nm, 1)
+    g_cur_block = b_nn
+    var brn2 = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(brn2, b_nm, 1)
+    g_cur_block = b_nm
     var s2 = s21_sb_build(sb)
     var w = tig_wide16(s2)  // UTF-16LE + 双字节 NUL
     var units = s21_bin(11, s21_bin(1, s21_str_head_len(w), tig_int_lit(2)), tig_int_lit(1))
@@ -103,6 +117,55 @@ func tig_con_write_line(h: i64, s: i64, nl: i64) -> i64 {
     table_push(ats2, P8);  table_push(avs2, nulp)
     tig_ext_call_typed("WriteConsoleW", ats2, avs2, I32)
     return s21_load(wcp, I32)
+}
+
+// 共享定义：`tie_con_write(ptr h, ptr s, i64 nl) -> i32`，每单元只发射一次。
+// 逐字节语义与内联版一致；调用点只剩一次 call（错误路径/println 均走它）。
+func tig_con_write_ensure() -> i64 {
+    if g_con_write_fid >= 0 {
+        return g_con_write_fid
+    }
+    var saved_func = g_cur_func
+    var saved_fn = g_cur_fn_name
+    var saved_block = g_cur_block
+    var nm = interner.intern("tie_con_write")
+    var params: table<i64> = table_new_i64()
+    table_push(params, types.named(TK_STR))   // h（std 句柄，ptr）
+    table_push(params, types.named(TK_STR))   // s
+    table_push(params, types.named(TK_I64))   // nl
+    var fid = ir.new_func(nm, types.named(TK_I32), params)
+    g_con_write_fid = fid
+    g_cur_func = fid
+    g_cur_fn_name = "tie_con_write"
+    g_cur_block = ir.new_block(fid, interner.intern("cw.e"))
+    var hp = ir.param_val(fid, 0)
+    var sp = ir.param_val(fid, 1)
+    var nlp = ir.param_val(fid, 2)
+    var rv = tig_con_write_body(hp, sp, nlp)
+    var ret = ir.new_inst(g_cur_block, 32, types.named(TK_I32))  // ret i32 %rv
+    ir.add_operand(ret, rv, 0)
+    g_cur_fn_name = saved_fn
+    g_cur_func = saved_func
+    g_cur_block = saved_block
+    return fid
+}
+
+// 控制台直写的调用点：发射一次 call 到共享定义（不再内联函数体）。
+// nl 取**编译期字面量**（0/1）——调用点历来传常量；此处统一物化成 i64 值，
+// 免调用方各自处理（曾有调用点直接传 0 被当成值 id 0 → 类型错）。
+func tig_con_write_line(h: i64, s: i64, nl: i64) -> i64 {
+    tig_con_write_ensure()
+    var nlv = tig_int_lit(nl)
+    var call = ir.new_inst(g_cur_block, 35, types.named(TK_I32))
+    ir.add_operand(call, interner.intern("tie_con_write"), 0)  // 符号名
+    ir.add_operand(call, types.named(TK_I32), 2)               // 返回类型
+    ir.add_operand(call, types.named(TK_STR), 2)               // arg0 ty（ptr）
+    ir.add_operand(call, h, 0)
+    ir.add_operand(call, types.named(TK_STR), 2)               // arg1 ty（ptr）
+    ir.add_operand(call, s, 0)
+    ir.add_operand(call, types.named(TK_I64), 2)               // arg2 ty
+    ir.add_operand(call, nlv, 0)
+    return ir.get_value(call)
 }
 
 // println/print 字符串参数分派：控制台 ⇒ 宽写（含 LF 翻译与尾换行）；
