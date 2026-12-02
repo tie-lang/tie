@@ -573,6 +573,57 @@ pub func infer_call(id: i64) -> i64 {
             g_typed = g_typed + 1
             return br
         }
+        // map_get_or(m, key, dflt) → V：返回 map 的值类型（缺失值 dflt 须与之相容）
+        if fnm == "map_get_or" {
+            var mgo = infer_expr(args[0])
+            if mgo < 0 {
+                return -1
+            }
+            if !types.is_map(mgo) {
+                sm_err_line = s_lines[id]
+                sm_err_col = s_cols[id]
+                sm_err_msg = "map_get_or() 第 1 个参数必须是 map，实际是 " + types.type_name(mgo)
+                return -1
+            }
+            var kgo = infer_expr(args[1])
+            if kgo < 0 {
+                return -1
+            }
+            if kgo != types.named(TK_STR) {
+                sm_err_line = s_lines[id]
+                sm_err_col = s_cols[id]
+                sm_err_msg = "map_get_or() 第 2 个参数必须是 string，实际是 " + types.type_name(kgo)
+                return -1
+            }
+            var dgo = infer_expr(args[2])
+            if dgo < 0 {
+                return -1
+            }
+            var vgo: i64 = types.named(TK_I64)
+            var lgo = types.low(mgo)
+            if lgo > 0 {
+                vgo = lgo
+            }
+            // 默认值类型须与值类型相容：数值之间放宽（字面量 0 可作 i64/f64 默认），
+            // 其余要求完全一致——返回类型取自 map，默认值类型不符就是错用。
+            var dok = false
+            if dgo == vgo {
+                dok = true
+            }
+            if !dok && types.is_number(vgo) && types.is_number(dgo) {
+                dok = true
+            }
+            if !dok {
+                sm_err_line = s_lines[id]
+                sm_err_col = s_cols[id]
+                sm_err_msg = "map_get_or() 第 3 个参数类型须与 map 值类型一致（值 " +
+                    types.type_name(vgo) + "，默认值 " + types.type_name(dgo) + "）"
+                return -1
+            }
+            node_types[id] = vgo
+            g_typed = g_typed + 1
+            return vgo
+        }
         // table_push 特殊检查（对齐 Rust）：第 1 参数必须表变量 + 动态表 + 元素类型匹配
         if fnm == "table_push" {
             var t0 = s_tags[args[0]]
