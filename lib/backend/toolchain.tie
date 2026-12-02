@@ -57,6 +57,9 @@ func tc_w_flag() -> string {
 
 // 机器码档状态（-c<0-2> → clang -O<n>）；namespace 体内禁 var，故置于文件顶层。
 var g_cg_opt: i64 = 0;
+// --rt=full：trm-lite 静态库改 whole-archive 方式全量装载（默认 auto 按需提取）。
+// 前缀 tc_ 避免与 driver 的 g_rt_full 在 driver 编译单元内重名（import 文本内联）。
+var tc_g_rt_full: bool = false;
 // 本机 SIMD 指令集开关（-t3/-l3 档置位）。置位后 clang 追加 -march=native，
 // LLVM 自动向量化改用宿主 CPU 的最宽向量寄存器（AVX2 的 256 位等），
 // 循环向量化宽度翻倍。-march=native 生成绑定宿主 CPU 的二进制，故只在最高档开启。
@@ -68,6 +71,11 @@ namespace tc;
 // 本机 SIMD 指令集开关（driver 调用；最高优化档置位）。
 pub func set_native_simd(on: bool) {
     g_native_simd = on
+}
+
+// 运行时装载策略（driver 调用；--rt=full 置位）。
+pub func set_rt_full(on: bool) {
+    tc_g_rt_full = on
 }
 
 // 注入 --ffast-math 开关（driver 调用；置位后 opt/clang 追加 -ffast-math）。
@@ -276,6 +284,18 @@ pub func opt(input_ll: string, output_opt: string, level: i64) -> i64 {
     return run(tool + " " + optl + " -S " + input_ll + " -o " + output_opt)
 }
 
+// trm-lite 库链接片段：默认直接作为输入（静态库按未解析符号按需提取成员）；
+// --rt=full 时改用 whole-archive 强制装载全部成员（对照/排查，产物更大）。
+func rt_lib_cmd(lib: string, is_linux: bool) -> string {
+    if tc_g_rt_full {
+        if is_linux {
+            return " -Wl,--whole-archive " + lib + " -Wl,--no-whole-archive"
+        }
+        return " -Wl,/WHOLEARCHIVE:" + lib
+    }
+    return " " + lib
+}
+
 // 链接可执行文件：clang in.opt.ll -o out.exe [--target=T] [interp 库 + 系统库]。
 // need_interp 为 true 时链接 tie_interp.lib（Rust 桥）+ Rust std 依赖系统库。
 // std/runtime.a 已退役（exec_code/get_env/time_now 内联到 libc），不再有
@@ -412,7 +432,7 @@ pub func link_exe(input_opt: string, output_exe: string, target: string, need_in
                     "请先构建 trm_lite.a（tiec core/runtime/tl_runtime.tie -o trm_lite.a），或设置环境变量 TIE_TRM_LITE_LIB"
                 return -1
             }
-            cmd = cmd + " " + tlib
+            cmd = cmd + rt_lib_cmd(tlib, is_linux)
         }
     }
     // i128/u128 除法/取余生成 __divti3/__umodti3 等 compiler-rt 辅助
@@ -510,7 +530,7 @@ pub func link_shared(input_opt: string, output_so: string, target: string, need_
                     "请先构建 trm_lite.a（tiec core/runtime/tl_runtime.tie -o trm_lite.a），或设置环境变量 TIE_TRM_LITE_LIB"
                 return -1
             }
-            cmd = cmd + " " + tlib
+            cmd = cmd + rt_lib_cmd(tlib, is_linux)
         }
     }
     // compiler-rt builtins（i128 除法/取余辅助符号）
