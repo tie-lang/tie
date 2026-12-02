@@ -18,13 +18,16 @@ namespace llvmgen;
 // @tie_sc_inval(b)：free 路径失效钩子——块基址等于某槽缓存地址则清该槽
 //（malloc 同址同长复用是 (ptr,len) 键唯一的陈旧命中来源，根治性防御）。
 func emit_sc_globals() {
-    if g_sc_enabled != 1 {
+    // str_len 只启用 sl 段；str_char 才启用 sc 段（含 2MB 偏移表）。
+    if g_sc_enabled != 1 && g_sl_enabled != 1 {
         return
     }
     line("@tie_sc_addr = private global [2 x ptr] zeroinitializer")
     line("@tie_sc_len = private global [2 x i64] zeroinitializer")
     line("@tie_sc_n = private global [2 x i64] zeroinitializer")
-    line("@tie_sc_tab = private global [2 x [131072 x i64]] zeroinitializer")
+    if g_sc_enabled == 1 {
+        line("@tie_sc_tab = private global [2 x [131072 x i64]] zeroinitializer")
+    }
     // （§2.5 用户钦定）：str_len 双槽缓存段——(ptr, blen) 键，命中
     // O(1) 返回缓存码点数，未命中单次 O(blen) 步进计数后入槽；无 CAP 限制
     //（str_len 缓存值仅一个 i64/槽，无 str_char 的 per-string 偏移大表）。
@@ -32,6 +35,7 @@ func emit_sc_globals() {
     line("@tie_sl_addr = private global [2 x ptr] zeroinitializer")
     line("@tie_sl_blen = private global [2 x i64] zeroinitializer")
     line("@tie_sl_val = private global [2 x i64] zeroinitializer")
+    if g_sc_enabled == 1 {
     line("define private i64 @tie_sc_off(ptr %s, i64 %i) {")
     line("entry:")
     line("  %hgep = getelementptr inbounds i8, ptr %s, i64 -8")
@@ -117,6 +121,7 @@ func emit_sc_globals() {
     line("  %lres = select i1 %lok, i64 %lpos, i64 -1")
     line("  ret i64 %lres")
     line("}")
+    }
     line("define private void @tie_sc_inval(ptr %b) {")
     line("entry:")
     line("  %a0 = load ptr, ptr @tie_sc_addr")
@@ -152,6 +157,7 @@ func emit_sc_globals() {
     line("  ret void")
     line("}")
     line("")
+    if g_sl_enabled == 1 {
     line("define private i64 @tie_sl_len(ptr %s) {")
     line("entry:")
     line("  %hgep = getelementptr inbounds i8, ptr %s, i64 -8")
@@ -198,6 +204,7 @@ func emit_sc_globals() {
     line("  %cv = load i64, ptr %vgep2")
     line("  ret i64 %cv")
     line("}")
+    }
     line("")
 }
 

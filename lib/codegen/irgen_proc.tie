@@ -323,22 +323,18 @@ func tig_arg_count() -> i64 {
         var uc_neg = tig_cmp_zero(uc, 2)              // uc < 0（极端）
         return tig_select_i(uc_neg, tig_int_lit(0), uc, T64)
     }
+    // Windows 分支——直读 CRT 启动期已解析的 @__argc/@__argv（msvcrt/ucrt
+    // 在 main 前写入）。不再调用 CommandLineToArgvW：该 API 属 shell32.dll，
+    // 仅其随进程常驻就使空载峰值 +2.7MiB（实测 args 探针 3.96→6.69MiB）；
+    // 且原实现每次调用都重新解析命令行并 LocalFree，纯属浪费。
     var T64 = types.named(TK_I64)
     var I32 = types.named(TK_I32)
-    var P8 = types.ptr_of(types.named(TK_I8))
-    var ats0: table<i64> = table_new_i64()
-    var avs0: table<i64> = table_new_i64()
-    var cmd = tig_ext_call_typed("GetCommandLineW", ats0, avs0, P8)  // LPCWSTR（零参）
-    var na = ir.new_inst(g_cur_block, 20, I32)
-    ir.add_operand(na, I32, 2)
-    var n_addr = ir.get_value(na)                                    // int* pNumArgs
-    var argv = tig_ext_call2("CommandLineToArgvW", cmd, P8, n_addr, P8, P8)  // LPWSTR*
-    var n = s21_zext(s21_load(n_addr, I32), I32)                     // argc（含程序名）
-    var uc = s21_bin(1, n, tig_int_lit(1))                           // 用户参数 = argc-1
-    var uc_neg = tig_cmp_zero(uc, 2)                                 // uc < 0（极端）
-    var res = tig_select_i(uc_neg, tig_int_lit(0), uc, T64)
-    tig_ext_call1("LocalFree", argv, P8, P8)                         // 释放 LPWSTR*
-    return res
+    var lda = ir.new_inst(g_cur_block, 21, I32)  // load @__argc
+    ir.add_operand(lda, interner.intern("@__argc"), 3)
+    var n = s21_zext(ir.get_value(lda), I32)     // argc（含程序名）
+    var uc = s21_bin(1, n, tig_int_lit(1))       // 用户参数 = argc-1
+    var uc_neg = tig_cmp_zero(uc, 2)             // uc < 0（极端）
+    return tig_select_i(uc_neg, tig_int_lit(0), uc, T64)
 }
 func tig_arg_string(i: i64) -> i64 {
     // Linux 分支——argv 全局槽（char**，UTF-8 直通）：
@@ -385,17 +381,15 @@ func tig_arg_string(i: i64) -> i64 {
         g_cur_block = mg
         return s21_load(sv, types.named(TK_STR))
     }
+    // Windows 分支——@__argv（CRT 的 ANSI argv，当前代码页 CP_ACP）→
+    // MultiByteToWideChar → UTF-16LE → tie UTF-8 串。只用 kernel32 + CRT，
+    // 不引用 shell32（CommandLineToArgvW）；中文等 CP_ACP 内字符可逆。
     var T64 = types.named(TK_I64)
     var I32 = types.named(TK_I32)
     var P8 = types.ptr_of(types.named(TK_I8))
-    var ats0: table<i64> = table_new_i64()
-    var avs0: table<i64> = table_new_i64()
-    var cmd = tig_ext_call_typed("GetCommandLineW", ats0, avs0, P8)
-    var na = ir.new_inst(g_cur_block, 20, I32)
-    ir.add_operand(na, I32, 2)
-    var n_addr = ir.get_value(na)
-    var argv = tig_ext_call2("CommandLineToArgvW", cmd, P8, n_addr, P8, P8)
-    var n = s21_zext(s21_load(n_addr, I32), I32)                     // 总 argc
+    var lda = ir.new_inst(g_cur_block, 21, I32)                      // load @__argc
+    ir.add_operand(lda, interner.intern("@__argc"), 3)
+    var n = s21_zext(ir.get_value(lda), I32)                         // 总 argc
     var uc = s21_bin(1, n, tig_int_lit(1))                           // 用户参数个数
     var slot = ir.new_inst(g_cur_block, 20, types.named(TK_STR))
     ir.add_operand(slot, types.named(TK_STR), 2)
@@ -416,15 +410,30 @@ func tig_arg_string(i: i64) -> i64 {
     var br1 = ir.new_inst(g_cur_block, 30, -1)
     ir.add_operand(br1, mg, 1)
     g_cur_block = be   // 越界已排除，idx = i+1 ∈ [1, n) 安全
+    var ldp = ir.new_inst(g_cur_block, 21, types.named(TK_STR))      // load @__argv
+    ir.add_operand(ldp, interner.intern("@__argv"), 3)
+    var argv = ir.get_value(ldp)
     var idx = s21_bin(0, i, tig_int_lit(1))
-    var waddr = s21_gep(argv, s21_bin(2, idx, tig_int_lit(8)), false)  // LPWSTR*[idx]
-    var w = s21_load(waddr, types.named(TK_STR))                     // UTF-16LE 串
-    var rs = tig_from_wide16(w)
-    s21_store(sv, rs, types.named(TK_STR))
+    var aaddr = s21_gep(argv, s21_bin(2, idx, tig_int_lit(8)), false)  // char* argv[idx]
+    var aptr = s21_load(aaddr, types.named(TK_STR))                    // ANSI 串
+    var alen = tig_ext_call1("strlen", aptr, P8, T64)
+    // UTF-16 缓冲：(alen+1) 个 wchar_t（含 NUL），2 字节/字符。
+    // 注意 IR 二元 op：0=add 1=sub 2=mul——这里是 ×2，不是减 2。
+    var wbuf = s21_raw_alloc_str(s21_bin(2, s21_bin(0, alen, tig_int_lit(1)), tig_int_lit(2)))
+    var ats: table<i64> = table_new_i64()
+    var avs: table<i64> = table_new_i64()
+    table_push(ats, I32); table_push(avs, tig_int_lit_ty(0, I32))       // CP_ACP
+    table_push(ats, I32); table_push(avs, tig_int_lit_ty(0, I32))       // dwFlags=0
+    table_push(ats, P8);  table_push(avs, aptr)                         // lpMultiByteStr
+    table_push(ats, I32); table_push(avs, tig_int_lit_ty(-1, I32))      // cbMultiByte=-1
+    table_push(ats, P8);  table_push(avs, wbuf)                         // lpWideCharStr
+    table_push(ats, I32); table_push(avs, tig_trunc_i32(s21_bin(0, alen, tig_int_lit(1))))
+    tig_ext_call_typed("MultiByteToWideChar", ats, avs, I32)            // cchWideChar
+    s21_store(sv, tig_from_wide16(wbuf), types.named(TK_STR))
+    tig_ext_call1("free", wbuf, types.named(TK_STR), -1)
     var br2 = ir.new_inst(g_cur_block, 30, -1)
     ir.add_operand(br2, mg, 1)
     g_cur_block = mg
-    tig_ext_call1("LocalFree", argv, P8, P8)
     return s21_load(sv, types.named(TK_STR))
 }
 func tig_cwd() -> i64 {

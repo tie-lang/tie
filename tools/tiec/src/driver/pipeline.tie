@@ -113,6 +113,10 @@ pub func kpass_irgen() -> i64 {
                         // str_char 缓存段（emit 侧隐含 SSO 段）
                         llvmgen.sc_enable()
                     }
+                    if tieir.asm_flag_sl() {
+                        // str_len 计数缓存段（不含 2MB 偏移表）
+                        llvmgen.sl_enable()
+                    }
                     // 装配路径补烘焙：全量路径在 irgen 后由 bake_build_stamp
                     // 把「本次源码集指纹」覆写进 g_tiec_build_stamp 初值；装配路径
                     // 跳过 irgen，该初值经 asm_reg_globals 重放为**源码初值**（空串）
@@ -349,6 +353,11 @@ func asm_flag_global(nm: string) -> bool {
         return true
     }
     if nm == "g_wsock_init" {
+        return true
+    }
+    // CRT 外部 argv 槽：llvmgen 无条件输出 external 声明（无登记、无定义），
+    // 装配片段引用它们属正常，不需全局登记重放。
+    if nm == "__argc" || nm == "__argv" {
         return true
     }
     if str_len(nm) > 3 && asm_has_pre(nm, "vt.") {
@@ -886,6 +895,8 @@ pub func compile_program(src: string) -> i64 {
 pub func compile_logic(ir_path: string, opt_path: string, target: string) -> i64 {
     // 额外编译参数（--cflag）：目标文件与可执行两条路径共用
     tc.set_extra_cflags(g_cflags)
+    // 运行时装载策略（--rt=auto|full；auto 为默认按需提取）
+    tc.set_rt_full(g_rt_full)
     var exe_path = g_output
     if str_len(exe_path) == 0 {
         // Linux 可执行文件无扩展名（ELF）；Windows 默认 .exe
@@ -997,6 +1008,7 @@ pub func compile_shared(ir_path: string, opt_path: string, target: string) -> i6
             dll_path = replace_ext(g_input, "dll")
         }
     }
+    tc.set_rt_full(g_rt_full)
     var src = tc.link_shared(opt_path, dll_path, target, g_used_interp, g_used_trmlite, g_used_wsock)
     if src != 0 {
         dbg_txt(diagcode.render_error(-1, -1, "后端失败: " + tc_err_msg))

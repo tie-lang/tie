@@ -325,7 +325,7 @@ func apply_global_sections() {
     }
 }
 // 输出 SSO 短串池全局段（emit_globals 之后）：仅 g_sso_enabled 时输出。
-//   @s21_sso_pool      = 256KB 静态线性池（.bss，零运行时初始化）
+//   @s21_sso_pool      = 2MiB 静态线性池（.bss，零运行时初始化；超限回退 malloc）
 //   @s21_sso_off = 当前 bump 偏移（起 atomicrmw 单调推进）
 //   @s21_sso_malloc_cnt = 池满回退 malloc 的累计次数（验收探针断言 = 0）
 // 并定义短串池分配 helper @tie_sso_alloc(i64 %n) -> ptr：
@@ -339,7 +339,7 @@ func apply_global_sections() {
 func emit_sso_globals() {
     // SSO 短串池段（仅 g_sso_enabled）
     if g_sso_enabled == 1 {
-        line("@s21_sso_pool = private global [262144 x i8] zeroinitializer, align 8")
+        line("@s21_sso_pool = private global [2097152 x i8] zeroinitializer, align 8")
         line("@s21_sso_off = private global i64 0, align 8")
         line("@s21_sso_malloc_cnt = private global i64 0, align 8")
         line("define private ptr @tie_sso_alloc(i64 %n) {")
@@ -347,7 +347,7 @@ func emit_sso_globals() {
         line("  %need = add i64 %n, 41")
         line("  %off = atomicrmw add ptr @s21_sso_off, i64 %need seq_cst")
         line("  %noff = add i64 %off, %need")
-        line("  %space = icmp sle i64 %noff, 262144")
+        line("  %space = icmp sle i64 %noff, 2097152")
         line("  %ok = and i1 %short, %space")
         line("  br i1 %ok, label %sso.pool, label %sso.heap")
         line("sso.pool:")
@@ -370,9 +370,10 @@ func emit_sso_globals() {
         line("sf.h:")
         line("  %p = inttoptr i64 %dp to ptr")
         line("  %b = getelementptr i8, ptr %p, i64 -8")
-        // str_char 缓存失效钩子——malloc 复用同址同长块会让
-        // (ptr,len) 键命中陈旧偏移表，free 前清缓存槽根治（仅 sc 启用时）。
-        if g_sc_enabled == 1 {
+        // str_char/str_len 缓存失效钩子——malloc 复用同址同长块会让
+        // (ptr,len) 键命中陈旧偏移/计数，free 前清缓存槽根治
+        //（sc 或 sl 任一启用时）。
+        if g_sc_enabled == 1 || g_sl_enabled == 1 {
             line("  call void @tie_sc_inval(ptr %p)")
         }
         line("  call void @free(ptr %b)")
