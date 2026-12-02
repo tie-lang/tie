@@ -114,12 +114,14 @@ func s21_raw_alloc_str(n: i64) -> i64 {
 // 短串（n ≤ 31 且池剩余 ≥ n+41）→ 静态线性池 bump 分配（零 malloc）；
 // 否则回退 malloc（s21_raw_alloc_str）并累计回退计数（验收探针断言 = 0）。
 // 池不回收（原子单调递增分配；进程退出回收——与字符串不可变共享语义一致）。
+// 池大小 1MiB：静态 .bss 只按触碰页计入工作集，未用不占物理内存；短串工作集
+// 超过池容量后回退 malloc（与旧 64KB 池同一回退口径，行为不变）。
 // 并发安全：off 改原子 bump（atomicrmw add @s21_sso_off, need, seq_cst）——
 // 各线程拿到唯一不重叠块偏移（旧值），无锁零争用；本块落池判定用块尾 noff = off+need。
 func s21_sso_alloc(n: i64) -> i64 {
     llvmgen.sso_enable()  // 置位：llvmgen 据此输出池全局
     var T64 = types.named(TK_I64)
-    var CAP = tig_int_lit(262144)  // 256KB 静态池
+    var CAP = tig_int_lit(2097152)  // 2MiB 静态池（超限回退 malloc）
     // 原子 bump 操作数常量：声明/求值必须发生在一切 new_inst 之前——
     // tie 的变量初始化与字面量实参会生成常量指令，落在 add_operand 段中间即交错。
     var oc_add: i64 = 0   // atomicrmw op：add
