@@ -30,34 +30,16 @@ func s21_map_hash_set(m: i64, key: i64, val: i64, vty: i64) {
     ir.add_operand(cb, lf, 0)
     ir.add_operand(cb, rh, 1)
     ir.add_operand(cb, pl, 1)
-    // rehash：newcap = cap + cap/2（1.5x 大倍增）
+    // rehash：newcap = cap*2（容量恒为 2^k，取模走掩码；倍增比 1.5x 少一轮搬迁）
     g_cur_block = rh
-    var newcap = s21_bin(0, cap, s21_bin(3, cap, tig_int_lit(2)))
+    var newcap = s21_bin(2, cap, tig_int_lit(2))
     var nhtab = s21_raw_alloc_str(s21_bin(2, newcap, tig_int_lit(16)))
-    // 清零 key（z 槽循环）
-    var z_a = ir.new_inst(g_cur_block, 20, T64)
-    ir.add_operand(z_a, T64, 2)
-    var z_p = ir.get_value(z_a)
-    s21_store(z_p, tig_int_lit(0), T64)
-    var zc = ir.new_block(g_cur_func, interner.intern("mhs.zc"))
-    var zb = ir.new_block(g_cur_func, interner.intern("mhs.zb"))
+    // 清零 key（memset 向量化；逐槽 store 慢一个量级）
+    s21_memset0(nhtab, s21_bin(2, newcap, tig_int_lit(16)))
+    // 迁入旧条目（r 槽循环；仅非空槽）
     var ze = ir.new_block(g_cur_func, interner.intern("mhs.ze"))
     var bz = ir.new_inst(g_cur_block, 30, -1)
-    ir.add_operand(bz, zc, 1)
-    g_cur_block = zc
-    var z1 = s21_load(z_p, T64)
-    var zlt = tig_icmp_c(z1, newcap, 2)
-    var cbz = ir.new_inst(g_cur_block, 31, -1)
-    ir.add_operand(cbz, zlt, 0)
-    ir.add_operand(cbz, zb, 1)
-    ir.add_operand(cbz, ze, 1)
-    g_cur_block = zb
-    var z2 = s21_load(z_p, T64)
-    s21_store(s21_gep(nhtab, s21_bin(2, z2, tig_int_lit(16)), false), tig_int_lit(0), types.named(TK_STR))
-    s21_store(z_p, s21_bin(0, z2, tig_int_lit(1)), T64)
-    var bzb = ir.new_inst(g_cur_block, 30, -1)
-    ir.add_operand(bzb, zc, 1)
-    // 迁入旧条目（r 槽循环；仅非空槽）
+    ir.add_operand(bz, ze, 1)
     g_cur_block = ze
     var r_a = ir.new_inst(g_cur_block, 20, T64)
     ir.add_operand(r_a, T64, 2)
@@ -88,11 +70,7 @@ func s21_map_hash_set(m: i64, key: i64, val: i64, vty: i64) {
     // rn：非空槽 → 迁入 nhtab（继续在 hash_place 汇合块步进）
     g_cur_block = rn
     var rv = s21_hslot_val(htab, r2, vty)
-    // is_new 出参哑槽（批量迁入不需要长度管理；签名要求第 6 参）
-    var dup2_a = ir.new_inst(g_cur_block, 20, types.named(TK_BOOL))
-    ir.add_operand(dup2_a, types.named(TK_BOOL), 2)
-    var dup2_p = ir.get_value(dup2_a)
-    s21_hash_place(nhtab, newcap, rk, rv, vty, dup2_p)  // 迁入（LF≈0.47 无需 rehash）
+    s21_hash_place_new(nhtab, newcap, rk, rv, vty)  // 迁入：键唯一 ⇒ 只找空槽
     s21_store(r_p, s21_bin(0, r2, tig_int_lit(1)), T64)
     var brr = ir.new_inst(g_cur_block, 30, -1)
     ir.add_operand(brr, rc, 1)
@@ -492,7 +470,7 @@ func s21_map_contains(m: i64, key: i64) -> i64 {
     var idx_a = ir.new_inst(g_cur_block, 20, T64)
     ir.add_operand(idx_a, T64, 2)
     var idx_p = ir.get_value(idx_a)
-    s21_store(idx_p, s21_urem(h, cap), T64)
+    s21_store(idx_p, s21_hash_idx(h, cap), T64)
     s21_store(rs_p, tig_bool_lit(0), TB)  // 默认未命中
     var cond = ir.new_block(g_cur_func, interner.intern("mch.c"))
     var chk = ir.new_block(g_cur_func, interner.intern("mch.k"))
@@ -514,12 +492,7 @@ func s21_map_contains(m: i64, key: i64) -> i64 {
     g_cur_block = chk
     var i2 = s21_load(idx_p, T64)
     var kp2 = s21_hslot_key(htab, i2)
-    var cmp = tig_ext_call2("strcmp", key, types.named(TK_STR), kp2, types.named(TK_STR), types.named(TK_I32))
-    var eq0 = ir.new_inst(g_cur_block, 12, types.named(TK_BOOL))  // icmp eq
-    ir.add_operand(eq0, cmp, 0)
-    ir.add_operand(eq0, 0, 2)  // 立即数 0（i32 宽度与 strcmp 结果一致）
-    ir.add_operand(eq0, 0, 2)  // 比较码 eq
-    var eq0v = ir.get_value(eq0)
+    var eq0v = s21_str_eq_bin(key, kp2)  // 二进制安全：长度 + memcmp
     var cb3 = ir.new_inst(g_cur_block, 31, -1)
     ir.add_operand(cb3, eq0v, 0)
     ir.add_operand(cb3, found, 1)
@@ -532,7 +505,7 @@ func s21_map_contains(m: i64, key: i64) -> i64 {
     // nxt：idx = (idx+1) % cap
     g_cur_block = nxt
     var i3 = s21_load(idx_p, T64)
-    s21_store(idx_p, s21_urem(s21_bin(0, i3, tig_int_lit(1)), cap), T64)
+    s21_store(idx_p, s21_hash_idx(s21_bin(0, i3, tig_int_lit(1)), cap), T64)
     var bn = ir.new_inst(g_cur_block, 30, -1)
     ir.add_operand(bn, cond, 1)
     // exit：rs_p 已含结果
@@ -542,6 +515,98 @@ func s21_map_contains(m: i64, key: i64) -> i64 {
     // 汇合
     g_cur_block = merge
     return s21_load(rs_p, TB)
+}
+
+// 内置 map_get_or 的读取实现：**一次探测**，命中返回值、缺失返回 dflt（不 raise）。
+// 数组模式一次二分；哈希模式一次探测。与 s21_map_contains 同一套判据
+//（二进制安全相等），区别只是命中臂取值而不是置布尔 —— 这正是
+//「if map_contains(m,k) { x = m[k] }」两次探测的替代。
+func s21_map_get_or(m: i64, key: i64, dflt: i64, vty: i64) -> i64 {
+    var T64 = types.named(TK_I64)
+    var TB = types.named(TK_BOOL)
+    var TSTR = types.named(TK_STR)
+    var ish = s21_map_is_hash(m)
+    var ab = ir.new_block(g_cur_func, interner.intern("mgo.a"))
+    var hb = ir.new_block(g_cur_func, interner.intern("mgo.h"))
+    var merge = ir.new_block(g_cur_func, interner.intern("mgo.m"))
+    var rs = ir.new_inst(g_cur_block, 20, vty)
+    ir.add_operand(rs, vty, 2)
+    var rs_p = ir.get_value(rs)
+    s21_store(rs_p, dflt, vty)          // 先落默认值，命中臂覆盖
+    var cb = ir.new_inst(g_cur_block, 31, -1)
+    ir.add_operand(cb, ish, 0)
+    ir.add_operand(cb, hb, 1)
+    ir.add_operand(cb, ab, 1)
+    // ---------- 数组模式：一次二分 ----------
+    g_cur_block = ab
+    var data = t21_data(m)
+    var len1 = s21_table_len(m)
+    var pos_a = ir.new_inst(g_cur_block, 20, T64)
+    ir.add_operand(pos_a, T64, 2)
+    var pos_p = ir.get_value(pos_a)
+    var fnd_a = ir.new_inst(g_cur_block, 20, TB)
+    ir.add_operand(fnd_a, TB, 2)
+    var fnd_p = ir.get_value(fnd_a)
+    s21_arr_find(data, len1, key, pos_p, fnd_p)
+    var hit_a = ir.new_block(g_cur_func, interner.intern("mgo.ah"))
+    // ★ 求值必须排在 new_inst/add_operand 之前（操作数段不许穿插发射指令）
+    var isf = s21_load(fnd_p, TB)
+    var cba = ir.new_inst(g_cur_block, 31, -1)
+    ir.add_operand(cba, isf, 0)
+    ir.add_operand(cba, hit_a, 1)
+    ir.add_operand(cba, merge, 1)
+    g_cur_block = hit_a
+    var vaddr = s21_map_elem(m, s21_load(pos_p, T64))
+    s21_store(rs_p, s21_load(s21_gep(vaddr, 8, true), vty), vty)
+    var b1a = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(b1a, merge, 1)
+    // ---------- 哈希模式：FNV + 线性探测（O(1)） ----------
+    g_cur_block = hb
+    var cap = s21_load(s21_gep(m, RT_TBL_OFF_CAP, true), T64)
+    var htab = s21_load(s21_gep(m, RT_TBL_OFF_DATA, true), TSTR)
+    var h = s21_map_hash(key)
+    var i_slot = ir.new_inst(g_cur_block, 20, T64)
+    ir.add_operand(i_slot, T64, 2)
+    var idx_p = ir.get_value(i_slot)
+    s21_store(idx_p, s21_hash_idx(h, cap), T64)
+    var cond = ir.new_block(g_cur_func, interner.intern("mgo.c"))
+    var chk = ir.new_block(g_cur_func, interner.intern("mgo.k"))
+    var nxt = ir.new_block(g_cur_func, interner.intern("mgo.n"))
+    var hit_h = ir.new_block(g_cur_func, interner.intern("mgo.hh"))
+    var exitb = ir.new_block(g_cur_func, interner.intern("mgo.e"))
+    var b0 = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(b0, cond, 1)
+    g_cur_block = cond
+    var i1 = s21_load(idx_p, T64)
+    var kp = s21_hslot_key(htab, i1)
+    var emp = tig_cmp_zero(kp, 0)
+    var cb2 = ir.new_inst(g_cur_block, 31, -1)
+    ir.add_operand(cb2, emp, 0)
+    ir.add_operand(cb2, exitb, 1)
+    ir.add_operand(cb2, chk, 1)
+    g_cur_block = chk
+    var i2 = s21_load(idx_p, T64)
+    var kp2 = s21_hslot_key(htab, i2)
+    var eqh = s21_str_eq_bin(key, kp2)   // 二进制安全：长度 + memcmp
+    var cb3 = ir.new_inst(g_cur_block, 31, -1)
+    ir.add_operand(cb3, eqh, 0)
+    ir.add_operand(cb3, hit_h, 1)
+    ir.add_operand(cb3, nxt, 1)
+    g_cur_block = hit_h
+    var hv = s21_hslot_val(htab, s21_load(idx_p, T64), vty)
+    s21_store(rs_p, hv, vty)
+    var bh = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(bh, exitb, 1)
+    g_cur_block = nxt
+    var i3 = s21_load(idx_p, T64)
+    s21_store(idx_p, s21_hash_idx(s21_bin(0, i3, tig_int_lit(1)), cap), T64)
+    var bn = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(bn, cond, 1)
+    g_cur_block = exitb
+    var bx = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(bx, merge, 1)
+    g_cur_block = merge
+    return s21_load(rs_p, vty)
 }
 
 // i128/u128 → 十进制字符串（内联除法循环）。
@@ -575,7 +640,8 @@ func tig_i128_to_str(v: i64, is_signed: bool) -> i64 {
         v_abs = tig_select_i(negc, ir.get_value(sub), v, T128)
         neg = negc
     }
-    // 3. 缓冲区：raw malloc(40)（i128 十进制最多 39 位 + 符号位）
+    // 3. 缓冲区：raw malloc(40)（i128 十进制最多 39 位 + 符号位）。
+    // 原先从不 free——与 i64 路径同族的每次调用泄漏；用完显式释放。
     var buf = s21_raw_alloc_str(tig_int_lit(40))
     // idx 槽（i64）：从 39 开始（缓冲区末尾，从后往前填）
     var idx_slot = ir.new_inst(g_cur_block, 20, T64)  // alloca i64
@@ -674,6 +740,7 @@ func tig_i128_to_str(v: i64, is_signed: bool) -> i64 {
     ir.add_operand(pi, d0, 0)
     var ip = ir.new_inst(g_cur_block, 25, types.named(TK_STR))  // inttoptr → ptr
     ir.add_operand(ip, ir.get_value(pi), 0)
+    tig_ext_call1("free", buf, types.named(TK_STR), -1)  // 释放 40B 临时缓冲
     return ir.get_value(ip)
 }
 
