@@ -212,6 +212,12 @@ pub var g_clamp_raw_len: table<i64>;    // 原始站点：定长数组长度（-
 pub var g_clamp_wr: table<i64>;         // 体内被赋值的名 id（ub / c / d 不得引用）
 pub var g_clamp_decl: table<i64>;       // 体内被声明的名 id（遮蔽 ⇒ 不可钳制）
 pub var g_clamp_ivw: i64 = 0;           // 体内对归纳变量的写次数（必须恰为 1）
+// 守卫形态（条件即访问）：循环条件本身含下标访问（`while t[i] < pivot`）。
+// 此时条件不可替换成 iv < kend，改为在条件前插入守卫块：iv >= kend（kend =
+// 条件访问各自的 lim）⇒ 原实现会在这一轮访问处越界，走同一失败路径；iv < kend
+// 则照常求值原条件（该访问此刻必在界内）。体内其它访问不进白名单，检查保留。
+pub var g_clamp_guard_form: bool = false;
+pub var g_clamp_noub: bool = false;     // 守卫形态无原上界：chk 不做 iv < ub 闸
 // 正则引擎（irgen_regex.tie）：编译期解析状态 + 生成期上下文。
 // 解析状态（rx_compile 期间）：
 pub var g_rx_u: i64 = 0;             // 模块唯一块名后缀
@@ -498,6 +504,8 @@ pub func unit_reset() {
     g_oom_fail_fid = -1
     g_fix_fail_fid = -1
     g_con_write_fid = -1
+    g_clamp_guard_form = false
+    g_clamp_noub = false
     g_cur_func = 0
     g_cur_block = 0
     g_asm_target = ""
