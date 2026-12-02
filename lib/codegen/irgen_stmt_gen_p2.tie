@@ -61,6 +61,12 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
                 eval_blk = ir.new_block(g_cur_func, interner.intern("while.ceval"))
             }
         }
+        var tslot = -1
+        if kend >= 0 && !g_clamp_guard_form {
+            // 计数形态：trip 槽（初值 kend - iv0，体内每轮 -步长）
+            tslot = tig_slot64(tig_int_lit(0))
+            s21_store(tslot, kend, types.named(TK_I64))
+        }
         if kend >= 0 {
             // 白名单须在**条件发射前**激活：守卫形态的条件里就有站点
             tig_clamp_act_enter()
@@ -95,11 +101,9 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
             ir.add_operand(cb, body_blk, 1)
             ir.add_operand(cb, exit_blk, 1)
         } else if kend >= 0 {
-            var ivv = tig_expr(g_clamp_ivn)
-            if ivv < 0 {
-                return -1
-            }
-            cv = tig_icmp_c(ivv, kend, 2)   // iv < kend
+            // 计数条件：trip > 0（与 iv < kend 逐轮等价，见 try 的恒等式说明）
+            var tv0 = s21_load(tslot, types.named(TK_I64))
+            cv = tig_icmp_c(tv0, tig_int_lit(0), 3)   // trip > 0
             var cb = ir.new_inst(g_cur_block, 31, -1)
             ir.add_operand(cb, cv, 0)
             ir.add_operand(cb, body_blk, 1)
@@ -120,6 +124,12 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
         // body 块（钳制期间体内只有白名单站点跳过检查，条件执行的访问照常判）
         g_cur_block = body_blk
         var bb = tig_block_stmts(body)
+        if kend >= 0 && !g_clamp_guard_form {
+            // trip -= 步长（与体内末尾的 iv 自增同步，维持 trip = kend - iv）
+            var tv1 = s21_load(tslot, types.named(TK_I64))
+            var tn1 = tig_clamp_bin(1, tv1, tig_int_lit(g_clamp_step))
+            s21_store(tslot, tn1, types.named(TK_I64))
+        }
         g_clamp_act = saved_act
         g_clamp_act_n = saved_act_n
         if bb < 0 {
@@ -1056,6 +1066,7 @@ func tig_clamp_inc_ok(body: i64, ivnm: string) -> bool {
             return false
         }
         var uv = sstate.child(u, 0)
+        g_clamp_step = 1
         return uv >= 0 && ast.s_tag(uv) == 6 && sstate.name_str(uv) == ivnm
     }
     if ast.s_tag(lst) != 103 {
@@ -1077,7 +1088,8 @@ func tig_clamp_inc_ok(body: i64, ivnm: string) -> bool {
         if ast.s_tag(val) != 0 {
             return false
         }
-        return ast.s_val(val) >= 1
+        g_clamp_step = ast.s_val(val)
+        return g_clamp_step >= 1
     }
     // 普通赋值：`iv = iv + K` 或 `iv = K + iv`
     if ast.s_tag(val) != 9 {
@@ -1092,10 +1104,12 @@ func tig_clamp_inc_ok(body: i64, ivnm: string) -> bool {
         return false
     }
     if ast.s_tag(l) == 6 && sstate.name_str(l) == ivnm {
-        return ast.s_tag(r) == 0 && ast.s_val(r) >= 1
+        g_clamp_step = ast.s_val(r)
+        return ast.s_tag(r) == 0 && g_clamp_step >= 1
     }
     if ast.s_tag(r) == 6 && sstate.name_str(r) == ivnm {
-        return ast.s_tag(l) == 0 && ast.s_val(l) >= 1
+        g_clamp_step = ast.s_val(l)
+        return ast.s_tag(l) == 0 && g_clamp_step >= 1
     }
     return false
 }
@@ -1280,6 +1294,16 @@ func tig_clamp_try(cond: i64, body: i64) -> i64 {
     g_clamp_raw_d = table_new_i64()
     g_clamp_raw_dep = table_new_i64()
     g_clamp_raw_len = table_new_i64()
+    // ★ 站点平行表必须一并复位：g_clamp_sites 在函数入口已清空而 bases/cs/ds/ls
+    //   只在过滤器里追加——不同步则索引错位，per-site 循环读到**上一个 try** 的
+    //   表基址节点，tig_expr 解析到别的函数的同名变量（实测 case_array 的求和
+    //   循环拿到 std 函数的表，报「变量未入作用域」）；若两处恰好同名，更会用
+    //   错误表的长度做边界判定——非 unsafe 下不可接受。
+    g_clamp_sites = table_new_i64()
+    g_clamp_bases = table_new_i64()
+    g_clamp_cs = table_new_i64()
+    g_clamp_ds = table_new_i64()
+    g_clamp_ls = table_new_i64()
     // 第一遍：结构 + 站点（同时收集「体内被赋值/被声明」的名字）。
     // 守卫形态先扫条件：站点顺序 = 求值顺序（失败报告按此定位）。
     var condkey: i64 = -1
@@ -1544,26 +1568,12 @@ func tig_clamp_try(cond: i64, body: i64) -> i64 {
             sane = tig_clamp_bin_ty(6, sane, tig_clamp_mag(dval, 2000000000, i64ty, i1ty), i1ty)
             var fastv = tig_clamp_bin_ty(6, sane, ok0, i1ty)
             fastv = tig_clamp_bin_ty(6, fastv, okT, i1ty)       // 整段在界内 ⇒ lim = ub
-            // 快/慢两分支各写一次槽，join 处读回，保证支配关系正确；sdiv 只在证不出
-            // 「整段在界内」时才执行（数值热循环里它曾是每 (row,col) 一次 26 周期）。
-            var slot = tig_slot64(zc0)
-            var fblk = ir.new_block(g_cur_func, interner.intern("clamp.f"))
-            var sblk = ir.new_block(g_cur_func, interner.intern("clamp.s"))
-            var jblk = ir.new_block(g_cur_func, interner.intern("clamp.j"))
-            var cb = ir.new_inst(g_cur_block, 31, -1)            // cond_br
-            ir.add_operand(cb, fastv, 0)
-            ir.add_operand(cb, fblk, 1)
-            ir.add_operand(cb, sblk, 1)
-            g_cur_block = fblk
-            s21_store(slot, ubv, i64ty)                          // 整段在界内 ⇒ 上界就是 ub
-            var fbr = ir.new_inst(g_cur_block, 30, -1)
-            ir.add_operand(fbr, jblk, 1)
-            g_cur_block = sblk
-            s21_store(slot, tig_clamp_slow_lim(cval, dval, lenv, ubv, one, zc0, cpos, czero, i64ty), i64ty)
-            var sbr = ir.new_inst(g_cur_block, 30, -1)
-            ir.add_operand(sbr, jblk, 1)
-            g_cur_block = jblk
-            var limv = s21_load(slot, i64ty)
+            // 慢路径 lim：无分支 select 链（sdiv/srem 每循环只执行一次，代价可忽略）。
+            // ★ 不允许在这里建块（clamp.f/s/j）：try 在 preheader 中途发射这些块，发射器
+            //   随后又回 preheader 追加 trip 初始化与 br —— preheader 的指令区间会横跨
+            //   新块，写出时归属被打乱、钳制机制整段消失（块指令必须连续，与 while.chk 同源）。
+            var lim_slow = tig_clamp_slow_lim(cval, dval, lenv, ubv, one, zc0, cpos, czero, i64ty)
+            var limv = tig_select_i(fastv, ubv, lim_slow, i64ty) // 整段在界内 ⇒ lim = ub
             // 首轮下标越界（或数值域外的病态实参）时把 lim 压到 iv0：本循环一次都不
             // 执行，while.chk 的 `iv >= lim` 随即命中并走同一失败路径，打印的正是首轮
             // 下标 —— 与原实现「首轮第一次访问就报错」等价。
@@ -1577,7 +1587,13 @@ func tig_clamp_try(cond: i64, body: i64) -> i64 {
     }
     g_clamp_ivn = ivn
     g_clamp_ubv = ubv
-    return kend
+    // 计数形态：trip = kend - iv0。恒等式 trip = kend - iv（iv 每轮 +步长、trip 每轮
+    // -步长）使 `trip > 0` 与 `iv < kend` 逐轮严格等价；但循环只剩**单一出口条件**，
+    // 且旋转后循环体必执行（数据装载可外提）——kend/n 双比较 + 顶部守卫会同时
+    // 拦住 LICM 外提与向量化（实测）。
+    var tripv = tig_clamp_bin(1, kend, iv0v)            // kend - iv0
+    g_clamp_trip = tripv
+    return tripv
 }
 
 // 填 while.chk 块：循环因钳制提前结束时，定位是哪一处访问越界，并走与原实现
