@@ -43,9 +43,10 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
         }
         // 循环上界钳制：能证明安全时把体内的越界检查换成循环前的一次上界计算。
         // 返回 -1 表示本循环不适用，下面完全走旧路径（IR 与改动前一致）。
-        // 进入本层循环时先关掉外层的钳制：本层若不适用，它体内的检查必须照常发射。
-        var saved_clamp = g_clamp_on
-        g_clamp_on = 0
+        // 进入本层循环时先清空外层白名单：本层若不适用，它体内的检查必须照常发射。
+        var saved_act = g_clamp_act
+        var saved_act_n = g_clamp_act_n
+        g_clamp_act_n = 0
         var kend = tig_clamp_try(cond, body)
         var cond_blk = ir.new_block(g_cur_func, interner.intern("while.cond"))
         var body_blk = ir.new_block(g_cur_func, interner.intern("while.body"))
@@ -81,19 +82,31 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
         ir.add_operand(cb, cv, 0)
         ir.add_operand(cb, body_blk, 1)
         ir.add_operand(cb, false_blk, 1)
-        // body 块（钳制期间体内不再发射越界检查）
+        // body 块（钳制期间体内只有白名单站点跳过检查，条件执行的访问照常判）
         g_cur_block = body_blk
         if kend >= 0 {
-            g_clamp_on = 1
+            tig_clamp_act_enter()
         }
         var bb = tig_block_stmts(body)
-        g_clamp_on = saved_clamp
+        g_clamp_act = saved_act
+        g_clamp_act_n = saved_act_n
         if bb < 0 {
             return -1
         }
         if !block_terminated() {
             var bb2 = ir.new_inst(g_cur_block, 30, -1)  // br cond
             ir.add_operand(bb2, cond_blk, 1)
+        }
+        // 钳制收尾必须在 exit 块发射**之前**填：IR 装配器按 [块.start, 块.end)
+        // 区间归属指令（表序后者覆盖前者）。若 exit 先写一批指令、chk 再写
+        // 一批块、随后 return 又回 exit 追加，exit 的区间会横跨 chk 块，回填
+        // 把 ret 算进 unreachable 失败块、exit 反而没有终止符（LLVM 报
+        // expected instruction opcode）。先填 chk 再整段写 exit 即无重叠。
+        if chk_blk >= 0 {
+            var crc = tig_clamp_chk(chk_blk, exit_blk)
+            if crc < 0 {
+                return -1
+            }
         }
         // exit 块
         g_cur_block = exit_blk
@@ -132,13 +145,6 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
                 cbs_remove(cid2)
             }
             cbx = cbx + 1
-        }
-        // 钳制收尾：填 while.chk（在 exit 块的 IR 之后填，块序无关）
-        if chk_blk >= 0 {
-            var crc = tig_clamp_chk(chk_blk, exit_blk)
-            if crc < 0 {
-                return -1
-            }
         }
         loop_pop()
         return 0
@@ -514,25 +520,40 @@ pub func tig_stmt_b_136_N_CODE_LIT(id: i64) -> i64 {
 
 // ─────────────────────── 循环上界钳制（loop bound clamping）───────────────────────
 //
-// 问题：循环体内的定长数组越界检查让循环多出口，LLVM 因此放弃展开/向量化。
-// 实测同样语义的手写 C++ -O2 也不展开（3128ms vs 无检查 1380ms，2.3×），
-// 说明这不是 tie 独有的缺陷，而是「每迭代都要判一次」这个形态本身的代价。
+// 问题：循环体内的表/定长数组越界检查让循环多出口，LLVM 因此放弃展开/向量化；
+// 手写 C++ -O2 的同形检查同样不展开（3128ms vs 无检查 1380ms），说明代价来自
+// 「每迭代判一次」这个形态本身，不是 tie 独有的缺陷。
 //
-// 做法：把「体内每迭代判一次」换成「循环前算一次上界 + 循环后判一次」。
-//   对循环 `while iv < ub`，体内每处定长数组访问的下标写成 `c*iv + d` 后，
-//   该访问允许的最大迭代数是 lim = floor((len-1-d)/c) + 1（c>0 时）。
-//   取 kend = min(ub, lim_1, ..., lim_n)，循环条件改成 `iv < kend`，体内不再判。
-//   循环结束后 iv == kend：
-//     * 若 iv >= ub —— 循环本来就是正常走完的，无事发生；
-//     * 否则 iv 正好卡在某个 lim_j 上，即第 j 处访问必然越界 —— 用与原实现
-//       完全相同的 tie_oob_fail(下标, 长度) 收尾。
-//   合法迭代的执行次数、副作用次数、越界时的报错内容都与原实现一致。
-//   c<=0 时下标随 iv 递减，上界在 iv=0 处的 d：d 合法则 lim=ub（不限制），
-//   否则 lim=0（第一次就失败）。
+// 做法：对 `while iv < ub`，把体内每处访问 `t[c*iv+d]` 允许的最大迭代数
+//   lim = floor((len-1-d)/c)+1（c>0）／floor(d/(-c))+1（c<0）／ub（c=0 无约束）
+// 在循环前算一次，循环条件换成 `iv < kend`（kend = min(ub, lim_1…lim_n)），
+// 体内不再判。循环结束后 iv == kend：
+//   · iv >= ub —— 本来就走完了，无事；
+//   · 否则卡在某处访问的 lim 上，那一处必然越界 —— 走与原实现完全相同的失败
+//     路径（表：tig_tbl_oob_report 的 "OOB fn [t] line…"；数组：tie_oob_fail 的
+//     "array index out of bounds…"），下标、长度、行号都一致。
+// 合法迭代的执行次数、副作用次数、越界时的报错内容都与原实现一致。
 //
-// 只在能完全证明安全时启用，任何一处拿不准就放弃（g_clamp_on 保持 0，
-// 生成的 IR 与改动前逐字节相同）：条件是简单 `iv < ub`／嵌套循环／break／
-// continue／下标无法分解成 c*iv + d／下标或上界含副作用（会被求值两次）。
+// ★★ 判据（缺一不可；任一条不满足就整体放弃，生成的 IR 与未做钳制完全一致）：
+//   1. 条件形如 `iv < ub`（或 `ub > iv`）：iv 是**局部整型**变量；ub 只含字面量、
+//      体内未被改写的局部变量、以及 `len(x)`（x 的 len 在体内不变，见 4）。
+//   2. 循环体的**最后一条语句是 `iv = iv + K`（K 为正整型字面量）**，体内没有
+//      其它写 iv 的地方、没有同名声明。⇒ 每轮进入循环体时 iv 仍是条件里那个值，
+//      且 iv 单调递增。缺这条会出两种静默错误：体内提前改 iv 让下标越过 kend
+//      （无检查堆读），或 iv 递减导致循环永不结束、下标一路减到负区。
+//   3. 体内没有嵌套循环／break／continue／goto／标签／闭包／unsafe／defer／
+//      未知语句 —— 它们都会让「站点每轮按 iv 执行一次」失真。
+//   4. 被钳制的**表** t：体内对 t 的引用只出现在下标读 `t[…]` 处（出现次数必须
+//      相等），体内无同名声明／赋值，且 t 不是全局（调用可能改全局表的 len）。
+//      实测依据：`ref table` 形参推表确实会改调用方的 len，但那条路径要先出现
+//      t 这个名，会被计数拦住；别名 `var u = v` 后推 u 不改 v 的 len（COW 分离，
+//      实测 2→2），故不必追踪别名。
+//   5. 站点下标是 iv 的仿射式 c*iv+d（c≠0，c/d 纯且体内不改写），且该访问
+//      **每轮必执行**（不在 if/switch/三元/短路/try 里）——否则它可能不执行，
+//      拿它算 lim 会让循环提前退出，报一个原实现根本不会发生的越界。
+//
+// ★ 恒等式：进入循环体时 iv < kend ≤ lim_j ⇒ 第 j 处访问的下标必在界内，
+//   故体内跳过检查安全；iv 一旦到达某个 lim，循环立刻退出并由 chk 报错。
 
 // 表达式子树里是否出现变量 ivnm。
 func tig_clamp_has(node: i64, ivnm: string) -> bool {
@@ -557,14 +578,52 @@ func tig_clamp_has(node: i64, ivnm: string) -> bool {
     return false
 }
 
-// 是否为无副作用的纯表达式（字面量、变量、+-*/% 的组合）。钳制会把这些
-// 子表达式搬到循环外求值，若有副作用就会被求值次数改变，故一律拒绝。
+// 名 id 是否在「体内被赋值」集合里。
+func tig_clamp_wr_has(nid: i64) -> bool {
+    var n = len(g_clamp_wr)
+    var i: i64 = 0
+    while i < n {
+        if g_clamp_wr[i] == nid {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// 名 id 是否在「体内被声明」集合里（遮蔽同名外层变量 ⇒ 名字所指改变）。
+func tig_clamp_decl_has(nid: i64) -> bool {
+    var n = len(g_clamp_decl)
+    var i: i64 = 0
+    while i < n {
+        if g_clamp_decl[i] == nid {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// 无副作用、循环不变量表达式（字面量、未被体内改写的局部变量、+-*/% 的组合）。
+// 钳制会把这些子表达式搬到循环外求值一次，若有副作用或体内会变，结果就与原
+// 实现不同，故一律拒绝。全局变量一律拒绝：调用可能在体内改它。
 func tig_clamp_pure(node: i64) -> bool {
     if node < 0 {
         return true
     }
     var t = ast.s_tag(node)
-    if t == 0 || t == 6 {
+    if t == 0 {
+        return true
+    }
+    if t == 6 {
+        var nid = interner.intern(sstate.name_str(node))
+        if tig_clamp_wr_has(nid) {
+            return false
+        }
+        if scope_get_global(nid) != 0 {
+            // 全局：只有 const 全局可以冻结（不可赋值、调用也改不了）
+            return tig_clamp_global_const(nid)
+        }
         return true
     }
     if t == 9 {
@@ -578,6 +637,49 @@ func tig_clamp_pure(node: i64) -> bool {
         return tig_clamp_pure(sstate.child(node, 1))
     }
     return false
+}
+
+// 名是否 const 全局（gb_const 位 1）。const 全局不可赋值，冻结上界安全。
+func tig_clamp_global_const(nid: i64) -> bool {
+    var idx = sstate.bs_find(gb_keys, nid)
+    if idx < 0 {
+        return false
+    }
+    return (gb_const[idx] & 1) != 0
+}
+
+// 上界表达式的纯度：在 tig_clamp_pure 之上放行 `len(x)`（x 是未被改写的局部
+// 变量；x 是表时另有「len 不变」的候选判据，见 tig_clamp_ub_scan）。
+func tig_clamp_pure_ub(node: i64) -> bool {
+    if node < 0 {
+        return true
+    }
+    var t = ast.s_tag(node)
+    if t == 7 && sstate.name_str(node) == "len" {
+        var a = call_arg(node, 0)
+        if a < 0 || ast.s_tag(a) != 6 {
+            return false
+        }
+        var nid = interner.intern(sstate.name_str(a))
+        if tig_clamp_wr_has(nid) {
+            return false
+        }
+        if scope_get_global(nid) != 0 {
+            return false
+        }
+        return true
+    }
+    if t == 9 {
+        var op = ast.s_val(node)
+        if op != 0 && op != 1 && op != 2 && op != 3 && op != 4 {
+            return false
+        }
+        if !tig_clamp_pure_ub(sstate.child(node, 0)) {
+            return false
+        }
+        return tig_clamp_pure_ub(sstate.child(node, 1))
+    }
+    return tig_clamp_pure(node)
 }
 
 // 把下标分解成 `c*iv + d`。
@@ -643,50 +745,322 @@ func tig_clamp_split(node: i64, ivnm: string) -> (c: i64, d: i64, ok: bool) {
     return (0, -1, false)
 }
 
-// 扫描循环体，把每处定长数组访问的 (c, d, len) 记进 g_clamp_cs/ds/ls。
-// 遇到任何无法完全覆盖的结构就整体放弃。
-func tig_clamp_scan(node: i64, ivnm: string) -> bool {
+// 是否可作被钳制的表：本地绑定、表类型、非映射。
+// ★ 类型要三路回退：`var a = table_new_i64()` 这类**推断类型**的局部表在 irgen
+//   作用域里没有可靠类型（与 tig_index_read 取元素类型时的四路回退同源），
+//   只查 scope 会把它们漏掉。
+func tig_clamp_table_var(nid: i64, base: i64) -> bool {
+    if scope_get_global(nid) != 0 {
+        return false
+    }
+    if scope_get(nid) >= 0 && types.is_table(g_lookup_ty) && !types.is_map(g_lookup_ty) {
+        return true
+    }
+    if base >= 0 && ast.s_tag(base) == 6 {
+        var bt = ast.node_type(base)
+        if types.is_table(bt) && !types.is_map(bt) {
+            return true
+        }
+    }
+    return false
+}
+
+// 候选表名查/登记。
+func tig_clamp_cand_find(nid: i64) -> i64 {
+    var n = len(g_clamp_cand)
+    var i: i64 = 0
+    while i < n {
+        if g_clamp_cand[i] == nid {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+func tig_clamp_cand_add(nid: i64, base: i64) -> i64 {
+    var i = tig_clamp_cand_find(nid)
+    if i >= 0 {
+        return i
+    }
+    table_push(g_clamp_cand, nid)
+    table_push(g_clamp_cand_node, base)
+    table_push(g_clamp_cand_bad, 0)
+    table_push(g_clamp_cand_ref, 0)
+    table_push(g_clamp_cand_reads, 0)
+    return len(g_clamp_cand) - 1
+}
+
+// 登记一处下标读的钳制候选（是否最终成为站点，等两遍扫描后统一过滤）。
+// 只处理 base 为「定长数组」或「本地表」的形态；映射/字符串/全局表/多维数组
+// 一律不登记（它们的检查原样保留）。
+func tig_clamp_site_scan(node: i64, dep: i64) {
+    var base = sstate.child(node, 0)
+    var idx = sstate.child(node, 1)
+    if base < 0 || idx < 0 {
+        return
+    }
+    if ast.s_tag(base) != 6 {
+        return
+    }
+    var alen: i64 = -1
+    var ci: i64 = -1
+    var (aa, at) = tig_array_root(base)
+    if at >= 0 && types.is_array(at) {
+        alen = types.array_len(at)
+    } else if tig_clamp_table_var(interner.intern(sstate.name_str(base)), base) {
+        ci = tig_clamp_cand_add(interner.intern(sstate.name_str(base)), base)
+        g_clamp_cand_reads[ci] = g_clamp_cand_reads[ci] + 1
+    } else {
+        return
+    }
+    var (c, d, ok) = tig_clamp_split(idx, g_clamp_ivnm)
+    if !ok || c == 0 {
+        return
+    }
+    table_push(g_clamp_raw_key, idx)
+    table_push(g_clamp_raw_ci, ci)
+    table_push(g_clamp_raw_c, c)
+    table_push(g_clamp_raw_d, d)
+    table_push(g_clamp_raw_dep, dep)
+    table_push(g_clamp_raw_len, alen)
+}
+
+// 第一遍：结构白名单 + 候选/原始站点收集。
+//
+// dep = 「条件执行深度」：>0 的访问不是每轮必执行，不能作站点（检查保留）。
+// 语句按白名单逐个放行，未知语句一律整体放弃 —— 宁可少钳一个循环，也不能漏掉
+// 一条会让「站点每轮执行一次」失真的控制流。
+func tig_clamp_scan(node: i64, dep: i64) -> bool {
     if node < 0 {
         return true
     }
     var t = ast.s_tag(node)
-    // 嵌套循环会让「循环后仍在界内 ⇒ 走完整圈」失真；break/continue 同理
-    if t == 106 || t == 107 || t == 108 || t == 109 {
-        // 嵌套循环的循环变量与外层无关，break/continue 又会提前离开循环：
-        // 两者都让「循环后 iv 仍在界内 ⇒ 走完了整圈」失真，一律整体放弃。
-        // 放弃时 IR 与改动前逐字节相同（体内检查原样保留），故绝对安全。
-        return false
+    var cd = dep
+    var rhs_only = false
+    if t >= 100 {
+        if t == 100 {
+            // 变量声明：体内重声明归纳变量 ⇒ 放弃；重声明候选表名 ⇒ 遮蔽
+            var nm = sstate.name_str(node)
+            if nm == g_clamp_ivnm {
+                return false
+            }
+            table_push(g_clamp_decl, interner.intern(nm))
+        } else if t == 103 {
+            // 赋值：写归纳变量的处数交给 inc_ok 复核；其它名字记入「体内被赋值」
+            // 集合（上界/系数不得引用它们，否则冻结 ub 会改语义）
+            var nm2 = sstate.name_str(node)
+            if nm2 == g_clamp_ivnm {
+                g_clamp_ivw = g_clamp_ivw + 1
+            } else {
+                table_push(g_clamp_wr, interner.intern(nm2))
+            }
+        } else if t == 116 {
+            // 下标赋值：目标下标**不是读站点**——表的 `i == len` 是合法追加，
+            // 按读的下界收窄会把它误判成越界。目标只扫子表达式（基名照常计数），
+            // 值表达式照常扫描。
+            var tgt = sstate.child(node, 0)
+            if tgt >= 0 {
+                var nt2 = sstate.nchild(tgt)
+                var k2: i64 = 0
+                while k2 < nt2 {
+                    if !tig_clamp_scan(sstate.child(tgt, k2), dep) {
+                        return false
+                    }
+                    k2 = k2 + 1
+                }
+            }
+            if !tig_clamp_scan(sstate.child(node, 1), dep) {
+                return false
+            }
+            return true
+        } else if t == 122 || t == 102 || t == 115 || t == 104 || t == 134 {
+            cd = dep
+        } else if t == 105 {
+            cd = dep + 1          // if：分支条件执行
+        } else if t == 110 || t == 120 || t == 140 {
+            cd = dep + 1          // switch / case / case 绑定
+        } else if t == 146 || t == 147 {
+            cd = dep + 1          // guard use / with 块
+        } else if t == 153 {
+            rhs_only = true       // guard <cond> else {…}：只有 else 分支条件执行
+        } else {
+            // 106/107 循环、108/109 break/continue、143/144 goto/标签、
+            // 130 unsafe、136 code 字面量、以及未知语句 —— 一律放弃
+            return false
+        }
+    } else {
+        if t == 132 {
+            return false          // 闭包：捕获 + 可能多次调用，站点语义不成立
+        }
+        if t == 8 {
+            // 一元自增/自减出现在表达式里（如 `s = s + i++`）同样是写 iv：
+            // 只数 N_ASSIGN 会漏掉它，导致「体内只写一次」的判据失真。
+            var uop = ast.s_val(node)
+            if uop == 2 || uop == 3 || uop == 4 || uop == 5 {
+                var uv0 = sstate.child(node, 0)
+                if uv0 >= 0 && ast.s_tag(uv0) == 6 && sstate.name_str(uv0) == g_clamp_ivnm {
+                    g_clamp_ivw = g_clamp_ivw + 1
+                }
+            }
+        }
+        if t == 10 || t == 133 || t == 150 {
+            cd = dep + 1          // 三元 / ? 解包 / 可空链：求值有条件
+        } else if t == 9 {
+            var op9 = ast.s_val(node)
+            if op9 == 11 || op9 == 12 {
+                rhs_only = true   // && / ||：右操作数条件执行
+            }
+        } else if t == 13 {
+            tig_clamp_site_scan(node, dep)
+        }
     }
-    if t == 13 {
-        var base = sstate.child(node, 0)
-        if ast.s_tag(base) != 6 {
-            return false
-        }
-        var (aaddr, aaty) = tig_array_root(base)
-        if aaty < 0 || !types.is_array(aaty) {
-            return false
-        }
-        var idx = sstate.child(node, 1)
-        var (c, d, ok) = tig_clamp_split(idx, ivnm)
-        if !ok || c == 0 {
-            return false
-        }
-        if !tig_clamp_pure(c) || !tig_clamp_pure(d) {
-            return false
-        }
-        table_push(g_clamp_cs, c)
-        table_push(g_clamp_ds, d)
-        table_push(g_clamp_ls, types.array_len(aaty))
-    }
-    var kc = sstate.nchild(node)
+    var n = sstate.nchild(node)
     var i: i64 = 0
-    while i < kc {
-        if !tig_clamp_scan(sstate.child(node, i), ivnm) {
+    var term = false
+    while i < n {
+        var cdep = cd
+        if rhs_only && i > 0 {
+            cdep = dep + 1
+        }
+        if term {
+            cdep = dep + 1        // return/panic 之后的语句本轮不会执行
+        }
+        var ch = sstate.child(node, i)
+        if !tig_clamp_scan(ch, cdep) {
+            return false
+        }
+        if ch >= 0 {
+            var ct = ast.s_tag(ch)
+            if ct == 104 || ct == 134 {
+                term = true
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// 上界表达式里的 `len(x)`：把 x 也纳入候选（x 是表时，它的 len 必须能被
+// 「体内只读」判据证明不变，否则把 ub 冻结成循环前的值会改语义）。
+func tig_clamp_ub_scan(node: i64) {
+    if node < 0 {
+        return
+    }
+    var t = ast.s_tag(node)
+    if t == 7 && sstate.name_str(node) == "len" {
+        var a = call_arg(node, 0)
+        if a >= 0 && ast.s_tag(a) == 6 {
+            var nid = interner.intern(sstate.name_str(a))
+            if tig_clamp_table_var(nid, a) {
+                tig_clamp_cand_add(nid, a)
+            }
+        }
+        return
+    }
+    var n = sstate.nchild(node)
+    var i: i64 = 0
+    while i < n {
+        tig_clamp_ub_scan(sstate.child(node, i))
+        i = i + 1
+    }
+}
+
+// 第二遍：数体内每个候选名的出现次数。判据要求「出现次数 == 下标读次数」：
+// 多出来的任何一次引用（传参、别名、len()、比较……）都可能改 len 或换掉句柄，
+// 一律视为不可钳制。
+func tig_clamp_count(node: i64) -> bool {
+    if node < 0 {
+        return true
+    }
+    if ast.s_tag(node) == 6 {
+        var nid = interner.intern(sstate.name_str(node))
+        var ci = tig_clamp_cand_find(nid)
+        if ci >= 0 {
+            g_clamp_cand_ref[ci] = g_clamp_cand_ref[ci] + 1
+        }
+        return true
+    }
+    var n = sstate.nchild(node)
+    var i: i64 = 0
+    while i < n {
+        if !tig_clamp_count(sstate.child(node, i)) {
             return false
         }
         i = i + 1
     }
     return true
+}
+
+// 循环体末尾是否恰好是 `iv = iv + K` / `iv += K` / `iv++`（K 为正整型字面量，
+// 允许写成 K + iv）。不满足 ⇒ 归纳变量在体内的变化不可控，钳制放弃。
+func tig_clamp_inc_ok(body: i64, ivnm: string) -> bool {
+    if body < 0 {
+        return false
+    }
+    var lst = body
+    if ast.s_tag(body) == 122 {
+        var nb = sstate.nchild(body)
+        if nb <= 0 {
+            return false
+        }
+        lst = sstate.child(body, nb - 1)
+    }
+    if lst < 0 {
+        return false
+    }
+    // iv++（后置自增，语句位：ExprStmt → Unary(PostInc, Var(iv))）
+    if ast.s_tag(lst) == 102 {
+        var u = sstate.child(lst, 0)
+        if u < 0 || ast.s_tag(u) != 8 {
+            return false
+        }
+        if ast.s_val(u) != 4 {
+            return false
+        }
+        var uv = sstate.child(u, 0)
+        return uv >= 0 && ast.s_tag(uv) == 6 && sstate.name_str(uv) == ivnm
+    }
+    if ast.s_tag(lst) != 103 {
+        return false
+    }
+    if sstate.name_str(lst) != ivnm {
+        return false
+    }
+    var op = ast.s_val(lst)
+    var val = sstate.child(lst, 0)
+    if val < 0 {
+        return false
+    }
+    if op >= 0 {
+        // 复合赋值：只认 `iv += K`
+        if op != 0 {
+            return false
+        }
+        if ast.s_tag(val) != 0 {
+            return false
+        }
+        return ast.s_val(val) >= 1
+    }
+    // 普通赋值：`iv = iv + K` 或 `iv = K + iv`
+    if ast.s_tag(val) != 9 {
+        return false
+    }
+    if ast.s_val(val) != 0 {
+        return false
+    }
+    var l = sstate.child(val, 0)
+    var r = sstate.child(val, 1)
+    if l < 0 || r < 0 {
+        return false
+    }
+    if ast.s_tag(l) == 6 && sstate.name_str(l) == ivnm {
+        return ast.s_tag(r) == 0 && ast.s_val(r) >= 1
+    }
+    if ast.s_tag(r) == 6 && sstate.name_str(r) == ivnm {
+        return ast.s_tag(l) == 0 && ast.s_val(l) >= 1
+    }
+    return false
 }
 
 // i64 二元运算（0=add 1=sub 2=mul 3=sdiv），结果值引用。
@@ -732,10 +1106,37 @@ func tig_clamp_slow_lim(cval: i64, dval: i64, lenv: i64, ubv: i64, one: i64, zc0
     return tig_select_i(czero, ubv, lim, i64ty)
 }
 
+// 当前循环体的站点白名单查询（发射循环体期间有效）。
+func tig_clamp_site_has(idx: i64) -> bool {
+    var i: i64 = 0
+    while i < g_clamp_act_n {
+        if g_clamp_act[i] == idx {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// 进入钳制循环体：把本轮站点拷进活动白名单。拷贝而不是共享 g_clamp_sites，
+// 是为了让白名单的生命周期不依赖「g_clamp_sites 会不会被内层循环重新绑定」。
+func tig_clamp_act_enter() {
+    g_clamp_act = table_new_i64()
+    var n = len(g_clamp_sites)
+    var i: i64 = 0
+    while i < n {
+        table_push(g_clamp_act, g_clamp_sites[i])
+        i = i + 1
+    }
+    g_clamp_act_n = n
+}
+
 // 尝试为 `while cond { body }` 建立上界钳制。成功返回 kend 值引用（调用方
-// 用它替换循环条件），并填好 g_clamp_ivn/ubv/lims；失败返回 -1，调用方
-// 必须原样走旧路径（此时生成的 IR 与改动前完全一致）。
+// 用它替换循环条件），并填好站点白名单；失败返回 -1，调用方必须原样走旧路径
+// （此时 g_clamp_act_n = 0，体内检查全部照常发射）。
 func tig_clamp_try(cond: i64, body: i64) -> i64 {
+    g_clamp_sites = table_new_i64()
+    g_clamp_act_n = 0
     if !g_check_bounds {
         return -1
     }
@@ -760,24 +1161,97 @@ func tig_clamp_try(cond: i64, body: i64) -> i64 {
     if ast.s_tag(ivn) != 6 {
         return -1
     }
-    if !tig_clamp_pure(ubn) {
-        return -1
-    }
     var ivnm = sstate.name_str(ivn)
     if len(ivnm) == 0 {
+        return -1
+    }
+    // 归纳变量必须是局部整型：全局变量可能被体内调用改掉（钳制假定它只由末尾
+    // 的自增改变），非整型无法参与 i64 的上界算术。
+    var ivnid = interner.intern(ivnm)
+    if scope_get_global(ivnid) != 0 {
+        return -1
+    }
+    if !types.is_int(g_lookup_ty) {
+        return -1
+    }
+    if !tig_clamp_inc_ok(body, ivnm) {
+        return -1
+    }
+    g_clamp_ivnm = ivnm
+    g_clamp_ivw = 0
+    g_clamp_wr = table_new_i64()
+    g_clamp_decl = table_new_i64()
+    g_clamp_cand = table_new_i64()
+    g_clamp_cand_bad = table_new_i64()
+    g_clamp_cand_node = table_new_i64()
+    g_clamp_cand_ref = table_new_i64()
+    g_clamp_cand_reads = table_new_i64()
+    g_clamp_raw_key = table_new_i64()
+    g_clamp_raw_ci = table_new_i64()
+    g_clamp_raw_c = table_new_i64()
+    g_clamp_raw_d = table_new_i64()
+    g_clamp_raw_dep = table_new_i64()
+    g_clamp_raw_len = table_new_i64()
+    // 第一遍：结构 + 站点（同时收集「体内被赋值/被声明」的名字）
+    if !tig_clamp_scan(body, 0) {
+        return -1
+    }
+    if g_clamp_ivw != 1 {
+        return -1
+    }
+    // 上界：把 len(x) 的实参纳入候选，再核对纯度（此时「体内被赋值」已就绪）
+    tig_clamp_ub_scan(ubn)
+    if !tig_clamp_pure_ub(ubn) {
         return -1
     }
     if tig_clamp_has(ubn, ivnm) {
         return -1
     }
-    g_clamp_cs = table_new_i64()
-    g_clamp_ds = table_new_i64()
-    g_clamp_ls = table_new_i64()
-    var scok = tig_clamp_scan(body, ivnm)
-    if !scok {
+    // 第二遍：候选名出现次数
+    if !tig_clamp_count(body) {
         return -1
     }
-    var n = len(g_clamp_cs)
+    // 过滤：候选表必须「体内只读且只作下标读」；站点必须仿射纯 + 每轮必执行
+    var ncand = len(g_clamp_cand)
+    var cx: i64 = 0
+    while cx < ncand {
+        if g_clamp_cand_bad[cx] != 0 || g_clamp_cand_ref[cx] != g_clamp_cand_reads[cx] {
+            g_clamp_cand_bad[cx] = 1
+        }
+        var cnid = g_clamp_cand[cx]
+        if tig_clamp_wr_has(cnid) || tig_clamp_decl_has(cnid) {
+            g_clamp_cand_bad[cx] = 1
+        }
+        cx = cx + 1
+    }
+    var nraw = len(g_clamp_raw_key)
+    var ri: i64 = 0
+    while ri < nraw {
+        var keep = true
+        var rci = g_clamp_raw_ci[ri]
+        if rci >= 0 && g_clamp_cand_bad[rci] != 0 {
+            keep = false
+        }
+        if g_clamp_raw_dep[ri] != 0 {
+            keep = false
+        }
+        if !tig_clamp_pure(g_clamp_raw_c[ri]) || !tig_clamp_pure(g_clamp_raw_d[ri]) {
+            keep = false
+        }
+        if keep {
+            var bnode_k: i64 = -1
+            if rci >= 0 {
+                bnode_k = g_clamp_cand_node[rci]
+            }
+            table_push(g_clamp_sites, g_clamp_raw_key[ri])
+            table_push(g_clamp_bases, bnode_k)
+            table_push(g_clamp_cs, g_clamp_raw_c[ri])
+            table_push(g_clamp_ds, g_clamp_raw_d[ri])
+            table_push(g_clamp_ls, g_clamp_raw_len[ri])
+        }
+        ri = ri + 1
+    }
+    var n = len(g_clamp_sites)
     if n <= 0 {
         return -1
     }
@@ -786,14 +1260,23 @@ func tig_clamp_try(cond: i64, body: i64) -> i64 {
     var zc0 = tig_int_lit(0)
     var i64ty = types.named(TK_I64)
     var i1ty = types.named(TK_BOOL)
-    var ubv = tig_expr(ubn)
+    var ubv = tig_index_iv(ubn)
     if ubv < 0 {
         return -1
+    }
+    // 上界恰为 len(x) 时记下 x 的名：站点若正是 `x[iv]`，lim 直接等于 ub
+    //（每轮进入循环体前刚求值过 iv < len(x)，体内又不改 len ⇒ 必在界内）。
+    g_clamp_ub_len = -1
+    if ast.s_tag(ubn) == 7 && sstate.name_str(ubn) == "len" {
+        var ua = call_arg(ubn, 0)
+        if ua >= 0 && ast.s_tag(ua) == 6 {
+            g_clamp_ub_len = interner.intern(sstate.name_str(ua))
+        }
     }
     // 归纳变量在循环入口的值。钳制的上界公式只管「上界一侧」：若首轮下标就已越界
     // （iv 从负数起、或偏移为负），限住上界并不能阻止首轮越界读，故每处访问都要用
     // 它算一次入口下标 idx0 单独判定。
-    var iv0v = tig_expr(ivn)
+    var iv0v = tig_index_iv(ivn)
     if iv0v < 0 {
         return -1
     }
@@ -806,6 +1289,7 @@ func tig_clamp_try(cond: i64, body: i64) -> i64 {
         var cn = g_clamp_cs[i]
         var dn = g_clamp_ds[i]
         var alen = g_clamp_ls[i]
+        var bnode = g_clamp_bases[i]
         var cval = one
         if cn >= 0 {
             cval = tig_expr(cn)
@@ -820,62 +1304,99 @@ func tig_clamp_try(cond: i64, body: i64) -> i64 {
                 return -1
             }
         }
-        var lenv = tig_int_lit(alen)
-        var cpos = tig_cmp_const(cval, 3, 0, i64ty)         // c > 0
-        var czero = tig_cmp_const(cval, 0, 0, i64ty)        // c == 0
-        // 入口下标 idx0 = c*iv0 + d。uge 一次比较同时覆盖「负下标」与「超上界」，
-        // 与原实现 tig_array_bounds_check 的判定完全相同。
-        var idx0 = tig_clamp_bin(2, cval, iv0v)             // c * iv0
-        idx0 = tig_clamp_bin(0, idx0, dval)                 // + d
-        var bad0 = tig_cmp_const(idx0, 9, alen, i64ty)      // (u64)idx0 >= len
-        var ok0 = tig_select_i(bad0, zc0, one, i1ty)        // 首轮在界内 = 1
-        // 末轮下标 idxT = c*(ub-1) + d。两个端点都在界内且下标随 iv 单调，则整段
-        // 循环都在界内，lim 直接取 ub、sdiv 一次都不执行。
-        var idxT = tig_clamp_bin(2, cval, ubm1)             // c * (ub-1)
-        idxT = tig_clamp_bin(0, idxT, dval)                 // + d
-        var badT = tig_cmp_const(idxT, 9, alen, i64ty)
-        var okT = tig_select_i(badT, zc0, one, i1ty)
-        // 数值域守卫：四个因子都 <= 2e9 时，c*iv0 与 c*(ub-1) 的乘加都不会回绕，
-        // 上面两处的越界判定与下面的除法才可信（数组长度本身也由 scan 卡在 2e9）。
-        var sane = tig_clamp_mag(cval, 2000000000, i64ty, i1ty)
-        sane = tig_clamp_bin_ty(6, sane, ubm1ok, i1ty)
-        sane = tig_clamp_bin_ty(6, sane, tig_clamp_mag(iv0v, 2000000000, i64ty, i1ty), i1ty)
-        sane = tig_clamp_bin_ty(6, sane, tig_clamp_mag(dval, 2000000000, i64ty, i1ty), i1ty)
-        var fastv = tig_clamp_bin_ty(6, sane, ok0, i1ty)
-        fastv = tig_clamp_bin_ty(6, fastv, okT, i1ty)       // 整段在界内 ⇒ lim = ub
-        // 快/慢两分支各写一次槽，join 处读回，保证支配关系正确；sdiv 只在证不出
-        // 「整段在界内」时才执行（数值热循环里它曾是每 (row,col) 一次 26 周期）。
-        var slot = tig_slot64(zc0)
-        var fblk = ir.new_block(g_cur_func, interner.intern("clamp.f"))
-        var sblk = ir.new_block(g_cur_func, interner.intern("clamp.s"))
-        var jblk = ir.new_block(g_cur_func, interner.intern("clamp.j"))
-        var cb = ir.new_inst(g_cur_block, 31, -1)            // cond_br
-        ir.add_operand(cb, fastv, 0)
-        ir.add_operand(cb, fblk, 1)
-        ir.add_operand(cb, sblk, 1)
-        g_cur_block = fblk
-        s21_store(slot, ubv, i64ty)                          // 整段在界内 ⇒ 上界就是 ub
-        var fbr = ir.new_inst(g_cur_block, 30, -1)
-        ir.add_operand(fbr, jblk, 1)
-        g_cur_block = sblk
-        s21_store(slot, tig_clamp_slow_lim(cval, dval, lenv, ubv, one, zc0, cpos, czero, i64ty), i64ty)
-        var sbr = ir.new_inst(g_cur_block, 30, -1)
-        ir.add_operand(sbr, jblk, 1)
-        g_cur_block = jblk
-        var limv = s21_load(slot, i64ty)
-        // 首轮下标越界（或数值域外的病态实参）时把 lim 压到 iv0：本循环一次都不
-        // 执行，while.chk 的 `iv >= lim` 随即命中并走同一失败路径，打印的正是首轮
-        // 下标 —— 与原实现「首轮第一次访问就报错」等价。
-        var okall = tig_clamp_bin_ty(6, sane, ok0, i1ty)
-        limv = tig_select_i(okall, limv, iv0v, i64ty)
-        table_push(g_clamp_lims, limv)
-        var ltk = tig_icmp_c(limv, kend, 2)                 // lim < kend
-        kend = tig_select_i(ltk, limv, kend, i64ty)
+        var lenv = zc0
+        var narrow = false
+        if bnode >= 0 {
+            // 运行期表长：tig_expr(base) 取表句柄，len = load [t+8]
+            var tv = tig_expr(bnode)
+            if tv < 0 {
+                return -1
+            }
+            lenv = s21_table_len(tv)
+            if g_clamp_ub_len >= 0 && cn == -1 && dn == -1 &&
+                interner.intern(sstate.name_str(bnode)) == g_clamp_ub_len {
+                narrow = true
+            }
+        } else {
+            lenv = tig_int_lit(alen)
+        }
+        if narrow {
+            // 窄路：ub == len(t) 且下标就是 iv ⇒ lim = ub，只需入口守卫。
+            // 入口守卫作用：iv0 为负时 uge(iv0, len) 命中（无符号域负值超大），
+            // lim 压到 iv0 ⇒ 循环零次执行，chk 立刻按首轮下标报错（与原实现一致）。
+            var bad0n = tig_icmp_c(iv0v, lenv, 9)            // (u64)iv0 >= len
+            var ok0n = tig_select_i(bad0n, zc0, one, i1ty)
+            var limn = tig_select_i(ok0n, ubv, iv0v, i64ty)
+            table_push(g_clamp_lims, limn)
+            var ltkn = tig_icmp_c(limn, kend, 2)             // lim < kend
+            kend = tig_select_i(ltkn, limn, kend, i64ty)
+        } else {
+            var cpos = tig_cmp_const(cval, 3, 0, i64ty)         // c > 0
+            var czero = tig_cmp_const(cval, 0, 0, i64ty)        // c == 0
+            // 入口下标 idx0 = c*iv0 + d。uge 一次比较同时覆盖「负下标」与「超上界」，
+            // 与原实现的判定完全相同（表）／与 tig_array_bounds_check 相同（数组）。
+            var idx0 = tig_clamp_bin(2, cval, iv0v)             // c * iv0
+            idx0 = tig_clamp_bin(0, idx0, dval)                 // + d
+            var bad0 = 0
+            if bnode >= 0 {
+                bad0 = tig_icmp_c(idx0, lenv, 9)                // (u64)idx0 >= len
+            } else {
+                bad0 = tig_cmp_const(idx0, 9, alen, i64ty)
+            }
+            var ok0 = tig_select_i(bad0, zc0, one, i1ty)        // 首轮在界内 = 1
+            // 末轮下标 idxT = c*(ub-1) + d。两个端点都在界内且下标随 iv 单调，则整段
+            // 循环都在界内，lim 直接取 ub、sdiv 一次都不执行。
+            var idxT = tig_clamp_bin(2, cval, ubm1)             // c * (ub-1)
+            idxT = tig_clamp_bin(0, idxT, dval)                 // + d
+            var badT = 0
+            if bnode >= 0 {
+                badT = tig_icmp_c(idxT, lenv, 9)
+            } else {
+                badT = tig_cmp_const(idxT, 9, alen, i64ty)
+            }
+            var okT = tig_select_i(badT, zc0, one, i1ty)
+            // 数值域守卫：四个因子都 <= 2e9 时，c*iv0 与 c*(ub-1) 的乘加都不会回绕，
+            // 上面两处的越界判定与下面的除法才可信（数组长度本身由类型限制）。
+            // 表长不进乘积，只作比较与减法，无需纳入。
+            var sane = tig_clamp_mag(cval, 2000000000, i64ty, i1ty)
+            sane = tig_clamp_bin_ty(6, sane, ubm1ok, i1ty)
+            sane = tig_clamp_bin_ty(6, sane, tig_clamp_mag(iv0v, 2000000000, i64ty, i1ty), i1ty)
+            sane = tig_clamp_bin_ty(6, sane, tig_clamp_mag(dval, 2000000000, i64ty, i1ty), i1ty)
+            var fastv = tig_clamp_bin_ty(6, sane, ok0, i1ty)
+            fastv = tig_clamp_bin_ty(6, fastv, okT, i1ty)       // 整段在界内 ⇒ lim = ub
+            // 快/慢两分支各写一次槽，join 处读回，保证支配关系正确；sdiv 只在证不出
+            // 「整段在界内」时才执行（数值热循环里它曾是每 (row,col) 一次 26 周期）。
+            var slot = tig_slot64(zc0)
+            var fblk = ir.new_block(g_cur_func, interner.intern("clamp.f"))
+            var sblk = ir.new_block(g_cur_func, interner.intern("clamp.s"))
+            var jblk = ir.new_block(g_cur_func, interner.intern("clamp.j"))
+            var cb = ir.new_inst(g_cur_block, 31, -1)            // cond_br
+            ir.add_operand(cb, fastv, 0)
+            ir.add_operand(cb, fblk, 1)
+            ir.add_operand(cb, sblk, 1)
+            g_cur_block = fblk
+            s21_store(slot, ubv, i64ty)                          // 整段在界内 ⇒ 上界就是 ub
+            var fbr = ir.new_inst(g_cur_block, 30, -1)
+            ir.add_operand(fbr, jblk, 1)
+            g_cur_block = sblk
+            s21_store(slot, tig_clamp_slow_lim(cval, dval, lenv, ubv, one, zc0, cpos, czero, i64ty), i64ty)
+            var sbr = ir.new_inst(g_cur_block, 30, -1)
+            ir.add_operand(sbr, jblk, 1)
+            g_cur_block = jblk
+            var limv = s21_load(slot, i64ty)
+            // 首轮下标越界（或数值域外的病态实参）时把 lim 压到 iv0：本循环一次都不
+            // 执行，while.chk 的 `iv >= lim` 随即命中并走同一失败路径，打印的正是首轮
+            // 下标 —— 与原实现「首轮第一次访问就报错」等价。
+            var okall = tig_clamp_bin_ty(6, sane, ok0, i1ty)
+            limv = tig_select_i(okall, limv, iv0v, i64ty)
+            table_push(g_clamp_lims, limv)
+            var ltk = tig_icmp_c(limv, kend, 2)                 // lim < kend
+            kend = tig_select_i(ltk, limv, kend, i64ty)
+        }
         i = i + 1
     }
     g_clamp_ivn = ivn
     g_clamp_ubv = ubv
-    g_clamp_ivnm = ivnm
     return kend
 }
 
@@ -885,12 +1406,12 @@ func tig_clamp_try(cond: i64, body: i64) -> i64 {
 func tig_clamp_chk(chk_blk: i64, exit_blk: i64) -> i64 {
     var saved_blk = g_cur_block
     g_cur_block = chk_blk
-    var ivv = tig_expr(g_clamp_ivn)
+    var ivv = tig_index_iv(g_clamp_ivn)
     if ivv < 0 {
         g_cur_block = saved_blk
         return -1
     }
-    var n = len(g_clamp_cs)
+    var n = len(g_clamp_sites)
     var hits: table<i64> = table_new_i64()
     var i: i64 = 0
     while i < n {
@@ -930,19 +1451,34 @@ func tig_clamp_chk(chk_blk: i64, exit_blk: i64) -> i64 {
         }
         var idxv = tig_clamp_bin(2, cval, ivv)            // c*iv
         idxv = tig_clamp_bin(0, idxv, dval)               // + d
-        var lenv = tig_int_lit(g_clamp_ls[i])
-        var cfid = tig_oob_fail_ensure()
-        var cinst = ir.new_inst(g_cur_block, 35, -1)
-        ir.add_operand(cinst, interner.intern("tie_oob_fail"), 0)
-        ir.add_operand(cinst, types.named(TK_VOID), 2)
-        ir.add_operand(cinst, types.named(TK_I64), 2)
-        ir.add_operand(cinst, idxv, 0)
-        ir.add_operand(cinst, types.named(TK_I64), 2)
-        ir.add_operand(cinst, lenv, 0)
-        ir.new_inst(g_cur_block, 74, -1)                  // unreachable
+        var bnode = g_clamp_bases[i]
+        var dead = ir.new_block(g_cur_func, interner.intern("clamp.d"))
+        if bnode >= 0 {
+            // 表：诊断文案与原实现逐字相同（"OOB 函数 [变量] line N idx N len N"）。
+            // len 在体内不变（候选判据），此处重取一次即可。
+            var tv = tig_expr(bnode)
+            if tv < 0 {
+                g_cur_block = saved_blk
+                return -1
+            }
+            var lenv2 = s21_table_len(tv)
+            tig_tbl_oob_report(idxv, lenv2, g_clamp_sites[i], bnode)
+            tig_panic_tail(dead)                          // 收尾后 g_cur_block 已接管为 dead
+            ir.new_inst(g_cur_block, 74, -1)              // unreachable
+        } else {
+            var lenv = tig_int_lit(g_clamp_ls[i])
+            var cfid = tig_oob_fail_ensure()
+            var cinst = ir.new_inst(g_cur_block, 35, -1)
+            ir.add_operand(cinst, interner.intern("tie_oob_fail"), 0)
+            ir.add_operand(cinst, types.named(TK_VOID), 2)
+            ir.add_operand(cinst, types.named(TK_I64), 2)
+            ir.add_operand(cinst, idxv, 0)
+            ir.add_operand(cinst, types.named(TK_I64), 2)
+            ir.add_operand(cinst, lenv, 0)
+            ir.new_inst(g_cur_block, 74, -1)              // unreachable
+        }
         i = i + 1
     }
     g_cur_block = saved_blk
     return 0
 }
-

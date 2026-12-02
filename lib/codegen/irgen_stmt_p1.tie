@@ -149,9 +149,9 @@ func tig_array_bounds_check(idx_node: i64, iv: i64, len_count: i64) -> i64 {
     if !g_check_bounds {
         return 0
     }
-    // 本循环已被上界钳制覆盖（tig_clamp_try 成功）：体内恒在界内，检查已
-    // 换算成循环前的一次上界计算 + 循环后的一次判定，此处不再重复发射。
-    if g_clamp_on > 0 {
+    // 本处访问已被上界钳制覆盖（列在循环体的站点白名单里）：体内恒在界内，
+    // 检查已换算成循环前的一次上界计算 + 循环后的一次判定，此处不再重复发射。
+    if tig_clamp_site_has(idx_node) {
         return 0
     }
     // 编译期已知的常量下标：0 <= c < len 恒成立 ⇒ 检查恒真，直接省掉。
@@ -212,6 +212,57 @@ func tig_array_bounds_check(idx_node: i64, iv: i64, len_count: i64) -> i64 {
 // `ok=0` 才不 set_len。检查只能作用于**用户源码的下标读**（`tig_index_read`）。
 //
 // 诊断带**源码行号**（`s_lines` 在编译期可读 ⇒ 直接内联常量，无需运行期查表）。
+// 表越界诊断（冷路径）：一行 "OOB 函数 [变量] line N idx N len N"。
+// 读/写两条路径共用同一格式（负下标也走这里，idx 本身印出来即为负数）。
+func tig_tbl_oob_report(iv: i64, lenv: i64, idx_node: i64, base: i64) {
+    var linev = tig_int_lit(0)
+    if idx_node >= 0 && idx_node < len(s_lines) {
+        linev = tig_int_lit(ast.s_line(idx_node))
+    }
+    var fmt = interner.intern("OOB " + g_cur_fn_name + " [" + sstate.name_str(base) + "] line %lld idx %lld len %lld\n")
+    var pin = ir.new_inst(g_cur_block, 41, types.named(TK_I32))   // call_vararg
+    ir.add_operand(pin, fmt, 0)
+    ir.add_operand(pin, linev, 0)
+    ir.add_operand(pin, iv, 0)
+    ir.add_operand(pin, lenv, 0)
+}
+
+// 融合读（边界检查开 + 诊断后退出模式）：一条**无符号**比较同时覆盖
+// 「越界」与「负下标」，命中臂直接 load，**不再产出「值或零」的 phi 合并块**。
+// 旧序列是「tbl_at 内联（cmp + 值/零 phi + ok 出参）」再「ok==0||i<0 判一次」，
+// 越界本来就 panic ⇒ 零值臂是死代码，却逼出合并块：内层循环里多一条 jmp 与一次
+// xorl，且失败块在循环内挡住 LICM。诊断格式与 tig_table_bounds_check 完全一致。
+func tig_table_read_checked(t: i64, iv: i64, elem_llvm_ty: i64, bs: i64, idx: i64, base: i64) -> i64 {
+    var T64 = types.named(TK_I64)
+    var TSTR = types.named(TK_STR)
+    var len = s21_load(s21_gep(t, RT_TBL_OFF_LEN, true), T64)
+    var data = s21_load(s21_gep(t, RT_TBL_OFF_DATA, true), TSTR)
+    var bad = tig_icmp_c(iv, len, 9)   // uge：负值在 u64 域必然 ≥ len
+    var pnb = ir.new_block(g_cur_func, interner.intern("tbc.n"))
+    var okb = ir.new_block(g_cur_func, interner.intern("tbc.o"))
+    var dead = ir.new_block(g_cur_func, interner.intern("tbc.d"))
+    var cb = ir.new_inst(g_cur_block, 31, -1)
+    ir.add_operand(cb, bad, 0)
+    ir.add_operand(cb, pnb, 1)
+    ir.add_operand(cb, okb, 1)
+    g_cur_block = pnb
+    tig_tbl_oob_report(iv, len, idx, base)
+    tig_panic_tail(dead)               // 收尾后 g_cur_block 已接管为 dead
+    ir.new_inst(g_cur_block, 74, -1)   // unreachable：失败块无出口，便于循环提升
+    g_cur_block = okb
+    var off = s21_bin(2, iv, tig_int_lit(bs))
+    return s21_load(s21_gep(data, off, false), elem_llvm_ty)
+}
+
+// 已被循环上界钳制覆盖的表读：边界由循环前的 kend 与循环后的 chk 负责，
+// 这里只做 data + iv*bs 的内联取值（比融合读还少一次 len 装载与比较）。
+// 调用前提与融合读一致：独占免锁（或全局无并发）+ 元素内联宽度已知。
+func tig_table_read_raw(t: i64, iv: i64, elem_llvm_ty: i64, bs: i64) -> i64 {
+    var data = s21_load(s21_gep(t, RT_TBL_OFF_DATA, true), types.named(TK_STR))
+    var off = s21_bin(2, iv, tig_int_lit(bs))
+    return s21_load(s21_gep(data, off, false), elem_llvm_ty)
+}
+
 func tig_table_bounds_check(ok_addr: i64, iv: i64, t: i64, idx_node: i64, target: i64, base: i64) -> i64 {
     if !g_check_bounds {
         return 0
@@ -460,15 +511,42 @@ func tig_index_read(id: i64) -> i64 {
     } else if suffix == "bool" {
         ret_ty = types.named(TK_BOOL)
     }
+    // 独占免锁判定只取一次（逃逸分析有状态，重复调用会改变结论）
+    var excl_rd = esc_take(base, "读 t[i]")
+    var cb_tgt = tig_cb_target()
+    var bs_rd = rt_elem_inline_bytes(ret_ty)
+    // 本处访问已被循环上界钳制覆盖：边界由循环前的 kend 负责，读路径直接取值。
+    // ★★ 必须同时满足「独占」（excl_rd）才跳过：钳制把 len 冻结在循环前，而
+    //    `table_pop` / `table_trunc` 在别名下**不做写时复制**（实测：u = v 后
+    //    pop(u)，v 的长度一起变小）——句柄一旦逃逸（被别名、传参、存全局、
+    //    闭包捕获），长度就可能在循环内变短，冻结的 kend 会偏大。此时保留
+    //    体内检查（不清零 kend：kend 只会偏大，检查先于循环条件命中）。
+    //    增长方向的 push/append 反而会 COW（实测），故只有缩小是危险方向。
+    if tig_clamp_site_has(idx) && excl_rd {
+        if cb_tgt == 1 && bs_rd > 0 {
+            return tig_table_read_raw(t, iv, ret_ty, bs_rd)
+        }
+        var ok_slot_c = ir.new_inst(g_cur_block, 20, types.named(TK_I8))  // alloca i8
+        ir.add_operand(ok_slot_c, types.named(TK_I8), 2)
+        var ok_addr_c = ir.get_value(ok_slot_c)
+        return s21_table_at_ex(t, iv, ok_addr_c, ret_ty, true)
+    }
+    // 边界检查开 + 「诊断后退出」模式 + 可内联 ⇒ 融合读：
+    // 一条无符号比较直接定界，成功臂取值，不再有「值或零」phi 与 ok 出参往返。
+    // 审计模式（TIE_CB_AUDIT=1，只报告不中断）仍走旧路径——它需要在越界时
+    // 继续用零值往下跑，那条零值臂是活的。
+    if g_check_bounds && cb_tgt == 1 && bs_rd > 0 && (excl_rd || g_noconc) {
+        return tig_table_read_checked(t, iv, ret_ty, bs_rd, idx, base)
+    }
     // ok 出参槽（越界标志；读越界置 ok=0 并返回元素零值）
     var ok_slot = ir.new_inst(g_cur_block, 20, types.named(TK_I8))  // alloca i8
     ir.add_operand(ok_slot, types.named(TK_I8), 2)
     var ok_addr = ir.get_value(ok_slot)
     // 独占免锁：base 是**裸局部变量**且静态证得独占 → tbl_at_nl
-    var rv_at = s21_table_at_ex(t, iv, ok_addr, ret_ty, esc_take(base, "读 t[i]"))
+    var rv_at = s21_table_at_ex(t, iv, ok_addr, ret_ty, excl_rd)
     // --check-bounds 下，用户源码的 t[i] 高侧越界即诊断（默认关 ⇒ 指令数与原先一致）。
     // 审计模式（TIE_CB_AUDIT=1）只报告不中断，用于一次收全所有越界点。
-    if tig_table_bounds_check(ok_addr, iv, t, idx, tig_cb_target(), base) < 0 {
+    if tig_table_bounds_check(ok_addr, iv, t, idx, cb_tgt, base) < 0 {
         return -1
     }
     return rv_at
