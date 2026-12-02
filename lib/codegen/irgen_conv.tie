@@ -21,7 +21,8 @@ func tig_f64_to_str(v: i64) -> i64 {
     var P8 = types.ptr_of(T8)
     var cdot = tig_int_lit_ty(46, T64)
     var one64 = tig_int_lit_ty(1, T64)
-    // 1. raw 缓冲 64B（K_PTR 返回绕 op36 对 TK_STR 的 strlen 扫描——漏洞 A 类隐患）
+    // 1. raw 缓冲 64B（K_PTR 返回绕 op36 对 TK_STR 的 strlen 扫描——漏洞 A 类隐患）。
+    // 原先从不 free：循环内 to_string(f64) 每次泄漏 64B+malloc 头；用完显式释放。
     var buf = s21_raw_alloc_str(tig_int_lit(64))
     // 2. _gcvt(v, 17, buf) → %g 风格写入 buf（返回 char* 忽略；非变参，参数直传正确）
     var ats: table<i64> = table_new_i64()
@@ -47,6 +48,7 @@ func tig_f64_to_str(v: i64) -> i64 {
     ir.add_operand(pi, d0, 0)
     var ip = ir.new_inst(g_cur_block, 25, types.named(TK_STR))  // inttoptr → ptr
     ir.add_operand(ip, ir.get_value(pi), 0)
+    tig_ext_call1("free", buf, types.named(TK_STR), -1)  // 释放 64B 临时缓冲
     return ir.get_value(ip)
 }
 // 字符串 → f64，替代 Rust 桥 tie_parse_float。签名 s:string + ok 出参槽（caller

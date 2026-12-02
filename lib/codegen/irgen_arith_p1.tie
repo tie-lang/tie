@@ -103,6 +103,41 @@ func tig_div_zero_check(rv: i64, rty: i64) -> i64 {
     return 0
 }
 
+// 模式匹配 `string + to_string(<整数>)`：命中则一次分配直写十进制（前缀拷贝 +
+// 数字直填），返回 TK_STR 值；不命中返回 -2；生成失败返回 -1。
+// 只在左侧已确定为 string 时调用（拼接结果类型为 string）。
+func tig_fused_int_cat(lhs: i64, rhs: i64) -> i64 {
+    if ast.s_tag(rhs) != sstate.S_N_CALL {
+        return -2
+    }
+    if sstate.name_str(rhs) != "to_string" {
+        return -2
+    }
+    var arg = call_arg(rhs, 0)
+    var at = ast.node_type(arg)
+    if at < 0 || !types.is_int(at) {
+        return -2
+    }
+    // 求值顺序与通用路径一致：先左后右
+    var lv = tig_expr(lhs)
+    if lv < 0 {
+        return -1
+    }
+    var av = tig_expr(arg)
+    if av < 0 {
+        return -1
+    }
+    var iv = av
+    var w = stype.int_width(at)
+    if w > 0 && w < 64 {
+        iv = tig_widen(av, at, types.named(TK_I64))
+        if iv < 0 {
+            return -1
+        }
+    }
+    return tig_str_cat_i64(lv, iv, stype.is_signed(at))
+}
+
 func tig_binary(op: i64, lhs: i64, rhs: i64) -> i64 {
     // 数据流箭头：非算术/比较——`x <- data` / `data -> x`（裸 Var 目标）。
     // 目标 = 函数 → 传参（data 作唯一实参）；= 变量 → 赋值 store + 值。
@@ -158,6 +193,15 @@ func tig_binary(op: i64, lhs: i64, rhs: i64) -> i64 {
     if op == 11 || op == 12 {
         return tig_logic_short(op, lhs, rhs)
     }
+    // 字符串拼接加速：`s + to_string(<整数>)` → 一次分配直写十进制。
+    // 必须在求值 rhs 之前判定——命中后 to_string 不再单独生成（否则先造出
+    // 中间数字串再丢弃）。不命中返回 -2，落回通用路径。
+    if op == 0 && ast.node_type(lhs) == types.named(TK_STR) {
+        var fz = tig_fused_int_cat(lhs, rhs)
+        if fz != -2 {
+            return fz
+        }
+    }
     var lv = tig_expr(lhs)
     if lv < 0 {
         return -1
@@ -188,6 +232,17 @@ func tig_binary(op: i64, lhs: i64, rhs: i64) -> i64 {
     // 两侧各自转字符串，字符串侧原样透传，再 str_cat(lhs_s, rhs_s)。
     // 转换用值级 helper（`tig_scalar_to_str`）直接做，不造调用节点。
     if op == 0 && lhs_str != rhs_str {
+        // 左侧字符串、右侧整数：一次分配直写十进制（前缀拷贝 + 数字直填）。
+        if lhs_str && types.is_int(rhs_t) {
+            var iv0 = rv
+            var w0 = stype.int_width(rhs_t)
+            if w0 > 0 && w0 < 64 {
+                iv0 = tig_widen(rv, rhs_t, types.named(TK_I64))
+            }
+            if iv0 >= 0 {
+                return tig_str_cat_i64(lv, iv0, stype.is_signed(rhs_t))
+            }
+        }
         var ls = lv
         if !lhs_str {
             ls = tig_scalar_to_str(lv, lhs_t)

@@ -4,92 +4,136 @@ type tie<class>
 // 由 split_parts.py 按行数贪心分片：只搬函数与紧邻注释，
 // 顶层全局 var 与 import 树仍留在 irgen_str.tie。
 namespace irgen;
-// i64/u64 → 十进制字符串（去 Rust 桥：替代 tie_to_string_i64）。
-// 实现与 tig_i128_to_str 同构（无符号位模式 + udiv/urem 除法循环），仅宽度
-// 为 i64、缓冲 24（i64 十进制最多 20 位 + 符号 + 余量）。0 值 idx 起始 22。
+// 十进制位数（按**无符号**幅度比较，1..19）：18 条无分支 select（cmov）。
+// 相比「先除后读」少一条依赖链；对 u64 高半区（位模式为负）同样正确。
+func tig_dec_digits(vabs: i64) -> i64 {
+    var T64 = types.named(TK_I64)
+    var nd = tig_int_lit_ty(1, T64)
+    // 门限 10^1..10^18 在编译期算好（10^19 溢出 i64）
+    var ths = table_new_i64()
+    var t: i64 = 10
+    var k: i64 = 1
+    while k <= 18 {
+        table_push(ths, t)
+        if k < 18 {
+            t = t * 10
+        }
+        k = k + 1
+    }
+    var i: i64 = 0
+    while i < 18 {
+        var c = tig_icmp_c(vabs, tig_int_lit(ths[i]), 9)  // uge
+        nd = tig_select_i(c, tig_int_lit_ty(i + 2, T64), nd, T64)
+        i = i + 1
+    }
+    return nd
+}
+
+// 十进制直写：把 vabs（无符号幅度）的 nd 位数字写满 dg[0..nd)，末位对齐、
+// 从尾部回填；vabs == 0 只写一个 '0'。g_cur_block 推进到汇合。
+func tig_emit_dec(dg: i64, nd: i64, vabs: i64) {
+    var T64 = types.named(TK_I64)
+    var T8 = types.named(TK_I8)
+    // 游标用**下标**（i64）而非指针：dg 是 ptr 值，ptr+i64 只能走 gep，
+    // 而 alloca 槽只装得下 i64（存 ptr 会触发 LLVM store i64 %ptr 类型错）。
+    var p_a = ir.new_inst(g_cur_block, 20, T64)  // alloca：写位下标（从 nd 起递减）
+    ir.add_operand(p_a, T64, 2)
+    var p_p = ir.get_value(p_a)
+    var v_a = ir.new_inst(g_cur_block, 20, T64)  // alloca：剩余幅度
+    ir.add_operand(v_a, T64, 2)
+    var v_p = ir.get_value(v_a)
+    s21_store(p_p, nd, T64)
+    s21_store(v_p, vabs, T64)
+    var isz = tig_cmp_zero(vabs, 0)  // 零值 → 单写 '0'
+    var cond = ir.new_block(g_cur_func, interner.intern("dec.c"))
+    var body = ir.new_block(g_cur_func, interner.intern("dec.b"))
+    var exit = ir.new_block(g_cur_func, interner.intern("dec.e"))
+    var zblk = ir.new_block(g_cur_func, interner.intern("dec.z"))
+    var mblk = ir.new_block(g_cur_func, interner.intern("dec.m"))
+    var b0 = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(b0, cond, 1)
+    // cond：剩余幅度 > 0（无符号）→ body
+    g_cur_block = cond
+    var vv = s21_load(v_p, T64)
+    var more = tig_cmp_zero(vv, 7)  // ugt 0
+    var cb = ir.new_inst(g_cur_block, 31, -1)
+    ir.add_operand(cb, more, 0)
+    ir.add_operand(cb, body, 1)
+    ir.add_operand(cb, exit, 1)
+    // body：i--；dg[i] = '0' + v%10；v /= 10
+    g_cur_block = body
+    var p1 = s21_load(p_p, T64)
+    var p2 = s21_bin(1, p1, tig_int_lit(1))
+    s21_store(p_p, p2, T64)
+    var vv2 = s21_load(v_p, T64)
+    // 常量必须在 new_inst 之前求值——否则 const_i 落在 add_operand 序列中间
+    // 触发「操作数段交错」内部错误（irgen 调用方纪律）。
+    var ten = tig_int_lit(10)
+    var d = ir.new_inst(g_cur_block, 47, T64)  // urem
+    ir.add_operand(d, vv2, 0)
+    ir.add_operand(d, ten, 0)
+    var q = ir.new_inst(g_cur_block, 46, T64)  // udiv
+    ir.add_operand(q, vv2, 0)
+    ir.add_operand(q, ten, 0)
+    s21_store(v_p, ir.get_value(q), T64)
+    var d8 = ir.new_inst(g_cur_block, 37, T8)  // trunc i64 → i8
+    ir.add_operand(d8, T64, 2)
+    ir.add_operand(d8, ir.get_value(d), 0)
+    var ch = ir.new_inst(g_cur_block, 0, T8)  // add i8
+    ir.add_operand(ch, ir.get_value(d8), 0)
+    ir.add_operand(ch, 48, 2)  // '0'
+    s21_store(s21_gep(dg, p2, false), ir.get_value(ch), T8)
+    var bb = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(bb, cond, 1)
+    // exit：零值补 '0'（此时游标仍为 nd，没有数字被写入）
+    g_cur_block = exit
+    var cc = ir.new_inst(g_cur_block, 31, -1)
+    ir.add_operand(cc, isz, 0)
+    ir.add_operand(cc, zblk, 1)
+    ir.add_operand(cc, mblk, 1)
+    g_cur_block = zblk
+    s21_store(dg, tig_int_lit_ty(48, T8), T8)
+    var bz = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(bz, mblk, 1)
+    g_cur_block = mblk
+}
+
+// i64/u64 → 十进制字符串：位数先算、数字直写结果串。
+// 块布局沿用 {len 头, 数据, \0, 32 填充}：s21_sso_alloc(nd [+1 符号]) 一次分配，
+// 无临时堆缓冲、无二次拷贝（旧实现 malloc(24)+除法回填+memcpy+free）。
 func tig_i64_to_str(v: i64, is_signed: bool) -> i64 {
     var T64 = types.named(TK_I64)
     var T8 = types.named(TK_I8)
     var z64 = tig_int_lit_ty(0, T64)
-    var ten = tig_int_lit_ty(10, T64)
-    // 1. 符号判定（signed only）：neg = v < 0（icmp slt）
+    // 1. 符号与无符号幅度：vabs = neg ? (0 - v) : v（补码减法，最小值不溢出）
     var neg: i64 = -1
-    var v_abs: i64 = v
+    var vabs: i64 = v
     if is_signed {
         var negc = tig_icmp_c(v, z64, 2)  // slt
-        // 2. 取补码绝对值：v_abs = neg ? (0 - v) : v（位模式减法，最小值不溢出）
-        var sub = ir.new_inst(g_cur_block, 1, T64)  // sub i64
+        var sub = ir.new_inst(g_cur_block, 1, T64)
         ir.add_operand(sub, z64, 0)
         ir.add_operand(sub, v, 0)
-        v_abs = tig_select_i(negc, ir.get_value(sub), v, T64)
+        vabs = tig_select_i(negc, ir.get_value(sub), v, T64)
         neg = negc
     }
-    // 3. 缓冲区：raw malloc(24)（i64 十进制最多 20 位 + 符号 + 余量）
-    var buf = s21_raw_alloc_str(tig_int_lit(24))
-    // idx 槽（i64）：从 23 开始（缓冲末索引 = len 基数，仿 i128 用 39）
-    var idx_slot = ir.new_inst(g_cur_block, 20, T64)  // alloca i64
-    ir.add_operand(idx_slot, T64, 2)
-    var idx_v = ir.get_value(idx_slot)
-    s21_store(idx_v, tig_int_lit(23), T64)
-    // v_abs 槽（i64）：循环内反复读写
-    var v_slot = ir.new_inst(g_cur_block, 20, T64)  // alloca i64
-    ir.add_operand(v_slot, T64, 2)
-    var vs_v = ir.get_value(v_slot)
-    s21_store(vs_v, v_abs, T64)
-    // 4. 除法循环：v_abs != 0 → 取余填缓冲、整除、idx-1
-    var cond_blk = ir.new_block(g_cur_func, interner.intern("i64s.cond"))
-    var body_blk = ir.new_block(g_cur_func, interner.intern("i64s.body"))
-    var exit_blk = ir.new_block(g_cur_func, interner.intern("i64s.exit"))
-    var b0 = ir.new_inst(g_cur_block, 30, -1)  // br cond
-    ir.add_operand(b0, cond_blk, 1)
-    g_cur_block = cond_blk
-    var cur_v = s21_load(vs_v, T64)
-    var cne = tig_icmp_c(cur_v, z64, 1)  // ne
-    var cb = ir.new_inst(g_cur_block, 31, -1)
-    ir.add_operand(cb, cne, 0)
-    ir.add_operand(cb, body_blk, 1)
-    ir.add_operand(cb, exit_blk, 1)
-    g_cur_block = body_blk
-    var cv2 = s21_load(vs_v, T64)
-    var d = ir.new_inst(g_cur_block, 47, T64)  // urem i64
-    ir.add_operand(d, cv2, 0)
-    ir.add_operand(d, ten, 0)
-    var dv = ir.get_value(d)
-    var q = ir.new_inst(g_cur_block, 46, T64)  // udiv i64
-    ir.add_operand(q, cv2, 0)
-    ir.add_operand(q, ten, 0)
-    var qv = ir.get_value(q)
-    s21_store(vs_v, qv, T64)
-    var idx1 = s21_load(idx_v, T64)
-    var bp = s21_gep(buf, idx1, false)
-    var d8 = ir.new_inst(g_cur_block, 37, T8)  // trunc i64 → i8
-    ir.add_operand(d8, T64, 2)
-    ir.add_operand(d8, dv, 0)
-    var ch = ir.new_inst(g_cur_block, 0, T8)  // add i8
-    ir.add_operand(ch, ir.get_value(d8), 0)
-    ir.add_operand(ch, 48, 2)  // '0'
-    s21_store(bp, ir.get_value(ch), T8)
-    // idx -= 1
-    s21_store(idx_v, s21_bin(1, idx1, tig_int_lit(1)), T64)
-    var bb2 = ir.new_inst(g_cur_block, 30, -1)  // br cond
-    ir.add_operand(bb2, cond_blk, 1)
-    g_cur_block = exit_blk
-    // 5. 0 值：循环未执行（idx 仍 23）→ 填 '0'，idx = 22
-    var z0_blk = ir.new_block(g_cur_func, interner.intern("i64s.zero"))
-    var z1_blk = ir.new_block(g_cur_func, interner.intern("i64s.ze"))
-    var idx4 = s21_load(idx_v, T64)
-    var isz = tig_icmp_c(idx4, tig_int_lit(23), 0)  // eq
-    var cbz = ir.new_inst(g_cur_block, 31, -1)
-    ir.add_operand(cbz, isz, 0)
-    ir.add_operand(cbz, z0_blk, 1)
-    ir.add_operand(cbz, z1_blk, 1)
-    g_cur_block = z0_blk
-    s21_store(s21_gep(buf, tig_int_lit(23), false), tig_int_lit_ty(48, T8), T8)  // '0'
-    s21_store(idx_v, tig_int_lit(22), T64)
-    var brz = ir.new_inst(g_cur_block, 30, -1)
-    ir.add_operand(brz, z1_blk, 1)
-    g_cur_block = z1_blk
-    // 6. 符号位（signed）：if neg: buf[idx] = '-'; idx -= 1
+    // 2. 位数与总长（含符号位）
+    var nd = tig_dec_digits(vabs)
+    var off = z64
+    var total = nd
+    if is_signed {
+        var one = tig_int_lit_ty(1, T64)
+        off = tig_select_i(neg, one, z64, T64)
+        total = s21_bin(0, nd, off)
+    }
+    // 3. 分配 + 长度头 + 数字区（负号占首位）
+    var buf = s21_sso_alloc(total)
+    s21_store(s21_gep(buf, 0, true), total, T64)
+    var d0 = s21_gep(buf, 8, true)
+    var dg = d0
+    if is_signed {
+        dg = s21_gep(d0, off, false)
+    }
+    tig_emit_dec(dg, nd, vabs)
     if is_signed {
         var st = ir.new_block(g_cur_func, interner.intern("i64s.sgn"))
         var se = ir.new_block(g_cur_func, interner.intern("i64s.sge"))
@@ -98,27 +142,69 @@ func tig_i64_to_str(v: i64, is_signed: bool) -> i64 {
         ir.add_operand(cb2, st, 1)
         ir.add_operand(cb2, se, 1)
         g_cur_block = st
-        var idx3 = s21_load(idx_v, T64)
-        s21_store(s21_gep(buf, idx3, false), tig_int_lit_ty(45, T8), T8)  // '-'
-        s21_store(idx_v, s21_bin(1, idx3, tig_int_lit(1)), T64)
+        s21_store(d0, tig_int_lit_ty(45, T8), T8)  // '-'
         var brs = ir.new_inst(g_cur_block, 30, -1)
         ir.add_operand(brs, se, 1)
         g_cur_block = se
     }
-    // 7. 构造带头字符串：len = 23 - idx；SSO 分配（短串走池 / 长串 malloc
-    //    len+41：8 头 + 1 \0 + 32 填充）；写头；拷数据；NUL
-    var idx5 = s21_load(idx_v, T64)
-    var len = s21_bin(1, tig_int_lit(23), idx5)  // sub
-    var out = s21_sso_alloc(len)
-    s21_store(s21_gep(out, 0, true), len, T64)  // 长度头
-    var d0 = s21_gep(out, 8, true)  // 数据起始
-    var src = s21_gep(buf, s21_bin(0, idx5, tig_int_lit(1)), false)  // buf + idx + 1
-    s21_memcpy_if(d0, src, len)
-    s21_store(s21_gep(d0, len, false), tig_int_lit_ty(0, T8), T8)  // 尾 \0
-    // 包装为 TK_STR 类型
+    // 4. 尾 \0；ptrtoint + inttoptr 包成 TK_STR
+    s21_store(s21_gep(d0, total, false), tig_int_lit_ty(0, T8), T8)
     var pi = ir.new_inst(g_cur_block, 24, T64)  // ptrtoint
     ir.add_operand(pi, d0, 0)
     var ip = ir.new_inst(g_cur_block, 25, types.named(TK_STR))  // inttoptr → ptr
+    ir.add_operand(ip, ir.get_value(pi), 0)
+    return ir.get_value(ip)
+}
+
+// prefix + 十进制整数 → 单次分配：total = len(prefix) + 位数 (+1 符号)。
+// 语义等价于 str_cat(prefix, to_string(iv))，省掉中间数字串的一次分配、
+// 一次拷贝与一次释放（"k" + to_string(i) 一类键构造的主开销）。
+func tig_str_cat_i64(prefix: i64, iv: i64, is_signed: bool) -> i64 {
+    var T64 = types.named(TK_I64)
+    var T8 = types.named(TK_I8)
+    var z64 = tig_int_lit_ty(0, T64)
+    var neg: i64 = -1
+    var vabs: i64 = iv
+    if is_signed {
+        var negc = tig_icmp_c(iv, z64, 2)  // slt
+        var sub = ir.new_inst(g_cur_block, 1, T64)
+        ir.add_operand(sub, z64, 0)
+        ir.add_operand(sub, iv, 0)
+        vabs = tig_select_i(negc, ir.get_value(sub), iv, T64)
+        neg = negc
+    }
+    var nd = tig_dec_digits(vabs)
+    var n1 = s21_str_head_len(prefix)
+    var off = z64
+    var total = s21_bin(0, n1, nd)
+    if is_signed {
+        var one = tig_int_lit_ty(1, T64)
+        off = tig_select_i(neg, one, z64, T64)
+        total = s21_bin(0, total, off)
+    }
+    var buf = s21_sso_alloc(total)
+    s21_store(s21_gep(buf, 0, true), total, T64)
+    var d0 = s21_gep(buf, 8, true)
+    s21_memcpy_if(d0, prefix, n1)  // 前缀原样
+    var dg = s21_gep(d0, s21_bin(0, n1, off), false)  // 数字区（负号在 dg-1）
+    tig_emit_dec(dg, nd, vabs)
+    if is_signed {
+        var st = ir.new_block(g_cur_func, interner.intern("cat.sgn"))
+        var se = ir.new_block(g_cur_func, interner.intern("cat.sge"))
+        var cb2 = ir.new_inst(g_cur_block, 31, -1)
+        ir.add_operand(cb2, neg, 0)
+        ir.add_operand(cb2, st, 1)
+        ir.add_operand(cb2, se, 1)
+        g_cur_block = st
+        s21_store(s21_gep(dg, -1, true), tig_int_lit_ty(45, T8), T8)  // '-'
+        var brs = ir.new_inst(g_cur_block, 30, -1)
+        ir.add_operand(brs, se, 1)
+        g_cur_block = se
+    }
+    s21_store(s21_gep(d0, total, false), tig_int_lit_ty(0, T8), T8)  // 尾 \0
+    var pi = ir.new_inst(g_cur_block, 24, T64)  // ptrtoint
+    ir.add_operand(pi, d0, 0)
+    var ip = ir.new_inst(g_cur_block, 25, types.named(TK_STR))
     ir.add_operand(ip, ir.get_value(pi), 0)
     return ir.get_value(ip)
 }
