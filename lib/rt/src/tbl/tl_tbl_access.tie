@@ -129,11 +129,12 @@ k = k + 1
 return -1
 }
 
-// ==================== 向量化扫描家族（i64 元素表） ====================
-// 与 tbl_vec_find_i64 同构的块扫描变体：8 元素块归约 + 块内标法定点 + 标量收尾。
-// 比较变体的归约用无分支算术 min/max（min(a,b) = b + ((a-b) & ((a-b)>>63))，
-// max(a,b) = a - ((a-b) & ((a-b)>>63))；tie 的 >> 对 i64 是 ashr，符号位传播成立），
-// 树形结构（两级两两归约 + 一级汇合）保证 SLP 可合并。
+// ==================== 向量化扫描家族：两段式「无分支块归约 + 命中块定点」 ====================
+// 块循环全程无分支：8 元素比较树（三目，LLVM 折叠为 select 后 SLP 合并）+ 命中
+// 贡献（命中块贡献块首/块尾下标，未命中贡献哨兵）+ 跨块 min/max 归约（差值均为
+// 非负/有界，算术归约无溢出）。循环后仅在命中块内做 ≤ 8 步标法定点。
+// 哨兵：前向族用 INT64_MAX = 9223372036854775807（块首下标恒 ≥ 0，差值无溢出）；
+// 反向族用 -1（块尾下标恒 ≥ 0 > -1）。
 
 // 反向等值检索：data[0..count) 中最后一个 v == x 的下标（从尾向头块扫描）；无则 -1。
 pub unsafe fn tbl_rfind_i64(data: ptr<i64>, count: i64, x: i64) -> i64 {
@@ -174,7 +175,9 @@ return -1
 pub unsafe fn tbl_scan_ge_i64(data: ptr<i64>, start: i64, count: i64, x: i64) -> i64 {
 var k: i64 = start
 var end: i64 = start + count
-while k + 8 <= end {
+var first: i64 = 9223372036854775807
+var trips: i64 = count / 8
+while trips > 0 {
 var a0 = deref(ptr_add(data, k))
 var a1 = deref(ptr_add(data, k + 1))
 var a2 = deref(ptr_add(data, k + 2))
@@ -183,28 +186,24 @@ var a4 = deref(ptr_add(data, k + 4))
 var a5 = deref(ptr_add(data, k + 5))
 var a6 = deref(ptr_add(data, k + 6))
 var a7 = deref(ptr_add(data, k + 7))
-var d01 = a0 - a1
-var M01 = a0 - (d01 & (d01 >> 63))
-var d23 = a2 - a3
-var M23 = a2 - (d23 & (d23 >> 63))
-var d45 = a4 - a5
-var M45 = a4 - (d45 & (d45 >> 63))
-var d67 = a6 - a7
-var M67 = a6 - (d67 & (d67 >> 63))
-var d0123 = M01 - M23
-var M0123 = M01 - (d0123 & (d0123 >> 63))
-var d4567 = M45 - M67
-var M4567 = M45 - (d4567 & (d4567 >> 63))
-var dfin = M0123 - M4567
-var mx = M0123 - (dfin & (dfin >> 63))
-if mx >= x {
-// 块内标法定点（≤ 8 步）
-while deref(ptr_add(data, k)) < x {
-k = k + 1
-}
-return k
-}
+var M01 = a0 > a1 ? a0 : a1
+var M23 = a2 > a3 ? a2 : a3
+var M45 = a4 > a5 ? a4 : a5
+var M67 = a6 > a7 ? a6 : a7
+var M0123 = M01 > M23 ? M01 : M23
+var M4567 = M45 > M67 ? M45 : M67
+var mx = M0123 > M4567 ? M0123 : M4567
+var contrib = mx >= x ? k : 9223372036854775807
+first = contrib < first ? contrib : first
 k = k + 8
+trips = trips - 1
+}
+if first != 9223372036854775807 {
+var k2: i64 = first
+while deref(ptr_add(data, k2)) < x {
+k2 = k2 + 1
+}
+return k2
 }
 while k < end {
 if deref(ptr_add(data, k)) >= x {
@@ -215,11 +214,11 @@ k = k + 1
 return end
 }
 
-// 前向阈值扫描（<）：data[start..start+count) 中首个 v < x 的下标；
-// 无则返回 start + count。
-pub unsafe fn tbl_scan_lt_i64(data: ptr<i64>, start: i64, count: i64, x: i64) -> i64 {
+// 前向阈值扫描（>）：首个 v > x；无则返回 start + count。
+pub unsafe fn tbl_scan_gt_i64(data: ptr<i64>, start: i64, count: i64, x: i64) -> i64 {
 var k: i64 = start
 var end: i64 = start + count
+var first: i64 = 9223372036854775807
 while k + 8 <= end {
 var a0 = deref(ptr_add(data, k))
 var a1 = deref(ptr_add(data, k + 1))
@@ -229,28 +228,64 @@ var a4 = deref(ptr_add(data, k + 4))
 var a5 = deref(ptr_add(data, k + 5))
 var a6 = deref(ptr_add(data, k + 6))
 var a7 = deref(ptr_add(data, k + 7))
-var d01 = a0 - a1
-var m01 = a1 + (d01 & (d01 >> 63))
-var d23 = a2 - a3
-var m23 = a3 + (d23 & (d23 >> 63))
-var d45 = a4 - a5
-var m45 = a5 + (d45 & (d45 >> 63))
-var d67 = a6 - a7
-var m67 = a7 + (d67 & (d67 >> 63))
-var d0123 = m01 - m23
-var m0123 = m23 + (d0123 & (d0123 >> 63))
-var d4567 = m45 - m67
-var m4567 = m67 + (d4567 & (d4567 >> 63))
-var dfin = m0123 - m4567
-var mn = m4567 + (dfin & (dfin >> 63))
-if mn < x {
-// 块内标法定点（≤ 8 步）
-while deref(ptr_add(data, k)) >= x {
-k = k + 1
+var M01 = a0 > a1 ? a0 : a1
+var M23 = a2 > a3 ? a2 : a3
+var M45 = a4 > a5 ? a4 : a5
+var M67 = a6 > a7 ? a6 : a7
+var M0123 = M01 > M23 ? M01 : M23
+var M4567 = M45 > M67 ? M45 : M67
+var mx = M0123 > M4567 ? M0123 : M4567
+var contrib = mx > x ? k : 9223372036854775807
+first = contrib < first ? contrib : first
+k = k + 8
 }
+if first != 9223372036854775807 {
+var k2: i64 = first
+while deref(ptr_add(data, k2)) <= x {
+k2 = k2 + 1
+}
+return k2
+}
+while k < end {
+if deref(ptr_add(data, k)) > x {
 return k
 }
+k = k + 1
+}
+return end
+}
+
+// 前向阈值扫描（<）：首个 v < x；无则返回 start + count。
+pub unsafe fn tbl_scan_lt_i64(data: ptr<i64>, start: i64, count: i64, x: i64) -> i64 {
+var k: i64 = start
+var end: i64 = start + count
+var first: i64 = 9223372036854775807
+while k + 8 <= end {
+var a0 = deref(ptr_add(data, k))
+var a1 = deref(ptr_add(data, k + 1))
+var a2 = deref(ptr_add(data, k + 2))
+var a3 = deref(ptr_add(data, k + 3))
+var a4 = deref(ptr_add(data, k + 4))
+var a5 = deref(ptr_add(data, k + 5))
+var a6 = deref(ptr_add(data, k + 6))
+var a7 = deref(ptr_add(data, k + 7))
+var m01 = a0 < a1 ? a0 : a1
+var m23 = a2 < a3 ? a2 : a3
+var m45 = a4 < a5 ? a4 : a5
+var m67 = a6 < a7 ? a6 : a7
+var m0123 = m01 < m23 ? m01 : m23
+var m4567 = m45 < m67 ? m45 : m67
+var mn = m0123 < m4567 ? m0123 : m4567
+var contrib = mn < x ? k : 9223372036854775807
+first = contrib < first ? contrib : first
 k = k + 8
+}
+if first != 9223372036854775807 {
+var k2: i64 = first
+while deref(ptr_add(data, k2)) >= x {
+k2 = k2 + 1
+}
+return k2
 }
 while k < end {
 if deref(ptr_add(data, k)) < x {
@@ -260,3 +295,173 @@ k = k + 1
 }
 return end
 }
+
+// 前向阈值扫描（≤）：首个 v <= x；无则返回 start + count。
+pub unsafe fn tbl_scan_le_i64(data: ptr<i64>, start: i64, count: i64, x: i64) -> i64 {
+var k: i64 = start
+var end: i64 = start + count
+var first: i64 = 9223372036854775807
+while k + 8 <= end {
+var a0 = deref(ptr_add(data, k))
+var a1 = deref(ptr_add(data, k + 1))
+var a2 = deref(ptr_add(data, k + 2))
+var a3 = deref(ptr_add(data, k + 3))
+var a4 = deref(ptr_add(data, k + 4))
+var a5 = deref(ptr_add(data, k + 5))
+var a6 = deref(ptr_add(data, k + 6))
+var a7 = deref(ptr_add(data, k + 7))
+var m01 = a0 < a1 ? a0 : a1
+var m23 = a2 < a3 ? a2 : a3
+var m45 = a4 < a5 ? a4 : a5
+var m67 = a6 < a7 ? a6 : a7
+var m0123 = m01 < m23 ? m01 : m23
+var m4567 = m45 < m67 ? m45 : m67
+var mn = m0123 < m4567 ? m0123 : m4567
+var contrib = mn <= x ? k : 9223372036854775807
+first = contrib < first ? contrib : first
+k = k + 8
+}
+if first != 9223372036854775807 {
+var k2: i64 = first
+while deref(ptr_add(data, k2)) > x {
+k2 = k2 + 1
+}
+return k2
+}
+while k < end {
+if deref(ptr_add(data, k)) <= x {
+return k
+}
+k = k + 1
+}
+return end
+}
+
+// 前向异值扫描（≠）：首个 v != x；无则返回 start + count。
+// 归约：8 元素异或的 OR 树（z != 0 ⇔ 块内任一元素异于 x）。
+pub unsafe fn tbl_find_ne_i64(data: ptr<i64>, start: i64, count: i64, x: i64) -> i64 {
+var k: i64 = start
+var end: i64 = start + count
+var first: i64 = 9223372036854775807
+while k + 8 <= end {
+var a0 = deref(ptr_add(data, k)) ^ x
+var a1 = deref(ptr_add(data, k + 1)) ^ x
+var a2 = deref(ptr_add(data, k + 2)) ^ x
+var a3 = deref(ptr_add(data, k + 3)) ^ x
+var a4 = deref(ptr_add(data, k + 4)) ^ x
+var a5 = deref(ptr_add(data, k + 5)) ^ x
+var a6 = deref(ptr_add(data, k + 6)) ^ x
+var a7 = deref(ptr_add(data, k + 7)) ^ x
+var z01 = a0 | a1
+var z23 = a2 | a3
+var z45 = a4 | a5
+var z67 = a6 | a7
+var z0123 = z01 | z23
+var z4567 = z45 | z67
+var z = z0123 | z4567
+var contrib = z != 0 ? k : 9223372036854775807
+first = contrib < first ? contrib : first
+k = k + 8
+}
+if first != 9223372036854775807 {
+var k2: i64 = first
+while deref(ptr_add(data, k2)) == x {
+k2 = k2 + 1
+}
+return k2
+}
+while k < end {
+if deref(ptr_add(data, k)) != x {
+return k
+}
+k = k + 1
+}
+return end
+}
+
+// 反向阈值扫描（≥）：data[0..count) 中最后一个 v >= x 的下标；无则 -1。
+// 块循环前向遍历、贡献块尾下标、跨块 max 归约（命中块的下标恒 ≥ 0 > -1 哨兵，
+// max 归约用三目避免极值差溢出）；命中后块内从尾向回定点（≤ 8 步）。
+pub unsafe fn tbl_rscan_ge_i64(data: ptr<i64>, count: i64, x: i64) -> i64 {
+var k: i64 = 0
+var last: i64 = -1
+while k + 8 <= count {
+var a0 = deref(ptr_add(data, k))
+var a1 = deref(ptr_add(data, k + 1))
+var a2 = deref(ptr_add(data, k + 2))
+var a3 = deref(ptr_add(data, k + 3))
+var a4 = deref(ptr_add(data, k + 4))
+var a5 = deref(ptr_add(data, k + 5))
+var a6 = deref(ptr_add(data, k + 6))
+var a7 = deref(ptr_add(data, k + 7))
+var M01 = a0 > a1 ? a0 : a1
+var M23 = a2 > a3 ? a2 : a3
+var M45 = a4 > a5 ? a4 : a5
+var M67 = a6 > a7 ? a6 : a7
+var M0123 = M01 > M23 ? M01 : M23
+var M4567 = M45 > M67 ? M45 : M67
+var mx = M0123 > M4567 ? M0123 : M4567
+var contrib = mx >= x ? (k + 7) : -1
+last = contrib > last ? contrib : last
+k = k + 8
+}
+if last >= 0 {
+var j: i64 = last
+while deref(ptr_add(data, j)) < x {
+j = j - 1
+}
+return j
+}
+// 标量收尾：余数区 [k, count) 从尾向头
+var j: i64 = count
+while j > k {
+if deref(ptr_add(data, j - 1)) >= x {
+return j - 1
+}
+j = j - 1
+}
+return -1
+}
+
+// 反向阈值扫描（<）：data[0..count) 中最后一个 v < x 的下标；无则 -1。
+pub unsafe fn tbl_rscan_lt_i64(data: ptr<i64>, count: i64, x: i64) -> i64 {
+var k: i64 = 0
+var last: i64 = -1
+while k + 8 <= count {
+var a0 = deref(ptr_add(data, k))
+var a1 = deref(ptr_add(data, k + 1))
+var a2 = deref(ptr_add(data, k + 2))
+var a3 = deref(ptr_add(data, k + 3))
+var a4 = deref(ptr_add(data, k + 4))
+var a5 = deref(ptr_add(data, k + 5))
+var a6 = deref(ptr_add(data, k + 6))
+var a7 = deref(ptr_add(data, k + 7))
+var m01 = a0 < a1 ? a0 : a1
+var m23 = a2 < a3 ? a2 : a3
+var m45 = a4 < a5 ? a4 : a5
+var m67 = a6 < a7 ? a6 : a7
+var m0123 = m01 < m23 ? m01 : m23
+var m4567 = m45 < m67 ? m45 : m67
+var mn = m0123 < m4567 ? m0123 : m4567
+var contrib = mn < x ? (k + 7) : -1
+last = contrib > last ? contrib : last
+k = k + 8
+}
+if last >= 0 {
+var j: i64 = last
+while deref(ptr_add(data, j)) >= x {
+j = j - 1
+}
+return j
+}
+// 标量收尾：余数区 [k, count) 从尾向头
+var j: i64 = count
+while j > k {
+if deref(ptr_add(data, j - 1)) < x {
+return j - 1
+}
+j = j - 1
+}
+return -1
+}
+

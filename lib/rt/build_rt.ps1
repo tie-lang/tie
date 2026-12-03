@@ -62,9 +62,10 @@ New-Item -ItemType Directory -Force $build | Out-Null
 # 成员定义：Entry=聚合入口；StripTbl=剥除内联的 tl_tbl$* 定义；
 # Exports=需要保持 external 的符号前缀（其余定义 internal + GlobalDCE）。
 $members = @(
-    # tbl 成员用 -O2：SLP 向量化（-O2 起）是 tbl_vec_find_i64 块扫描的前提，
-    # -O1 管线不跑 SLP，8 装载+异或+与归约保持标量。其余成员维持 -O1。
-    @{ Name = "tbl";  Entry = "src/rt_tbl.tie";  StripTbl = $false; Exports = $null; Opt = "O2" },
+    # tbl 成员用 -O2 + -march=native：向量化扫描家族（tbl_vec_find_i64/rfind/scan_*）
+    # 需要 SLP/LoopVec（-O2 起）与宿主向量宽度（-march=native）——通用 x86-64 的
+    # 成本模型会判「向量化不划算」而拒绝。其余成员维持 -O1。
+    @{ Name = "tbl";  Entry = "src/rt_tbl.tie";  StripTbl = $false; Exports = $null; Opt = "O2"; March = "native" },
     @{ Name = "sync"; Entry = "src/rt_sync.tie"; StripTbl = $false; Exports = $null },
     @{ Name = "vec";  Entry = "src/rt_vec.tie";  StripTbl = $false; Exports = @("tl_vec$") },
     @{ Name = "exec"; Entry = "src/rt_exec.tie"; StripTbl = $true;  Exports = @("trm_lite_sched$", "trm_lite_gc$", "trm_lite_ppool$") },
@@ -120,7 +121,9 @@ foreach ($m in $members) {
     $obj = Join-Path $build "$name.obj"
     $optLevel = "O1"
     if ($m.Opt) { $optLevel = $m.Opt }
-    & $Clang "-$optLevel" -c $ll -o $obj
+    $marchArgs = @()
+    if ($m.March) { $marchArgs = @("-march=$($m.March)") }
+    & $Clang "-$optLevel" @marchArgs -c $ll -o $obj
     if ($LASTEXITCODE -ne 0) { throw "clang 编译 $name.obj 失败" }
     $objs += $obj
     $objNames += "$name.obj"
