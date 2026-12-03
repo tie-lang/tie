@@ -405,20 +405,21 @@ var contrib = mx >= x ? (k + 7) : -1
 last = contrib > last ? contrib : last
 k = k + 8
 }
-if last >= 0 {
-var j: i64 = last
-while deref(ptr_add(data, j)) < x {
-j = j - 1
-}
-return j
-}
-// 标量收尾：余数区 [k, count) 从尾向头
+// 余数区 [k, count) 的下标高于所有块，反向语义下必须先从尾向头扫；
+// 尾部无命中才回到命中块内从块尾向回定点（块与尾双命中时曾漏掉尾部）。
 var j: i64 = count
 while j > k {
 if deref(ptr_add(data, j - 1)) >= x {
 return j - 1
 }
 j = j - 1
+}
+if last >= 0 {
+var j2: i64 = last
+while deref(ptr_add(data, j2)) < x {
+j2 = j2 - 1
+}
+return j2
 }
 return -1
 }
@@ -447,20 +448,425 @@ var contrib = mn < x ? (k + 7) : -1
 last = contrib > last ? contrib : last
 k = k + 8
 }
-if last >= 0 {
-var j: i64 = last
-while deref(ptr_add(data, j)) >= x {
-j = j - 1
-}
-return j
-}
-// 标量收尾：余数区 [k, count) 从尾向头
+// 余数区 [k, count) 的下标高于所有块，反向语义下必须先从尾向头扫；
+// 尾部无命中才回到命中块内从块尾向回定点（块与尾双命中时曾漏掉尾部）。
 var j: i64 = count
 while j > k {
 if deref(ptr_add(data, j - 1)) < x {
 return j - 1
 }
 j = j - 1
+}
+if last >= 0 {
+var j2: i64 = last
+while deref(ptr_add(data, j2)) >= x {
+j2 = j2 - 1
+}
+return j2
+}
+return -1
+}
+
+// ==================== 向量化扫描家族：f64 变体 ====================
+// 浮点比较沿用 tie 语言的 ordered fcmp（oeq/one/olt/ogt/ole/oge）：NaN 与任何值
+// 比较均为 false，因此 NaN 元素不命中任何扫描（含异值扫描）；+0.0 与 -0.0 数值
+// 相等。归约不用 min/max 值树——NaN 会在值 min/max 中传播并吞掉同块其它通道的
+// 命中——改用「比较 + select 到哨兵下标」的树：命中通道贡献自己的下标，未命中
+// 贡献哨兵，跨块取 min（前向）/max（反向），块内无需定点。返回约定与 i64 家族
+// 逐字一致：前向阈值/异值未命中返回 start+count，等值/反向未命中返回 -1。
+
+// 前向等值检索（==）：首个 v == x；无则 -1。
+pub unsafe fn tbl_vec_find_f64(data: ptr<f64>, start: i64, count: i64, x: f64) -> i64 {
+var k: i64 = start
+var end: i64 = start + count
+while k + 8 <= end {
+var a0 = deref(ptr_add(data, k))
+var a1 = deref(ptr_add(data, k + 1))
+var a2 = deref(ptr_add(data, k + 2))
+var a3 = deref(ptr_add(data, k + 3))
+var a4 = deref(ptr_add(data, k + 4))
+var a5 = deref(ptr_add(data, k + 5))
+var a6 = deref(ptr_add(data, k + 6))
+var a7 = deref(ptr_add(data, k + 7))
+var c0 = a0 == x ? k : 9223372036854775807
+var c1 = a1 == x ? (k + 1) : 9223372036854775807
+var c2 = a2 == x ? (k + 2) : 9223372036854775807
+var c3 = a3 == x ? (k + 3) : 9223372036854775807
+var c4 = a4 == x ? (k + 4) : 9223372036854775807
+var c5 = a5 == x ? (k + 5) : 9223372036854775807
+var c6 = a6 == x ? (k + 6) : 9223372036854775807
+var c7 = a7 == x ? (k + 7) : 9223372036854775807
+var m01 = c0 < c1 ? c0 : c1
+var m23 = c2 < c3 ? c2 : c3
+var m45 = c4 < c5 ? c4 : c5
+var m67 = c6 < c7 ? c6 : c7
+var m0123 = m01 < m23 ? m01 : m23
+var m4567 = m45 < m67 ? m45 : m67
+var mn = m0123 < m4567 ? m0123 : m4567
+if mn != 9223372036854775807 {
+return mn
+}
+k = k + 8
+}
+while k < end {
+if deref(ptr_add(data, k)) == x {
+return k
+}
+k = k + 1
+}
+return -1
+}
+
+// 反向等值检索（==）：最后一个 v == x；无则 -1。
+pub unsafe fn tbl_rfind_f64(data: ptr<f64>, count: i64, x: f64) -> i64 {
+var k: i64 = count - 8
+while k >= 0 {
+var a0 = deref(ptr_add(data, k))
+var a1 = deref(ptr_add(data, k + 1))
+var a2 = deref(ptr_add(data, k + 2))
+var a3 = deref(ptr_add(data, k + 3))
+var a4 = deref(ptr_add(data, k + 4))
+var a5 = deref(ptr_add(data, k + 5))
+var a6 = deref(ptr_add(data, k + 6))
+var a7 = deref(ptr_add(data, k + 7))
+var c0 = a0 == x ? k : -1
+var c1 = a1 == x ? (k + 1) : -1
+var c2 = a2 == x ? (k + 2) : -1
+var c3 = a3 == x ? (k + 3) : -1
+var c4 = a4 == x ? (k + 4) : -1
+var c5 = a5 == x ? (k + 5) : -1
+var c6 = a6 == x ? (k + 6) : -1
+var c7 = a7 == x ? (k + 7) : -1
+var M01 = c0 > c1 ? c0 : c1
+var M23 = c2 > c3 ? c2 : c3
+var M45 = c4 > c5 ? c4 : c5
+var M67 = c6 > c7 ? c6 : c7
+var M0123 = M01 > M23 ? M01 : M23
+var M4567 = M45 > M67 ? M45 : M67
+var mx = M0123 > M4567 ? M0123 : M4567
+if mx >= 0 {
+return mx
+}
+k = k - 8
+}
+var j: i64 = k + 8
+while j > 0 {
+j = j - 1
+if deref(ptr_add(data, j)) == x {
+return j
+}
+}
+return -1
+}
+
+// 前向阈值扫描（>=）：首个 v >= x；无则返回 start + count。
+pub unsafe fn tbl_scan_ge_f64(data: ptr<f64>, start: i64, count: i64, x: f64) -> i64 {
+var k: i64 = start
+var end: i64 = start + count
+var first: i64 = 9223372036854775807
+while k + 8 <= end {
+var a0 = deref(ptr_add(data, k))
+var a1 = deref(ptr_add(data, k + 1))
+var a2 = deref(ptr_add(data, k + 2))
+var a3 = deref(ptr_add(data, k + 3))
+var a4 = deref(ptr_add(data, k + 4))
+var a5 = deref(ptr_add(data, k + 5))
+var a6 = deref(ptr_add(data, k + 6))
+var a7 = deref(ptr_add(data, k + 7))
+var c0 = a0 >= x ? k : 9223372036854775807
+var c1 = a1 >= x ? (k + 1) : 9223372036854775807
+var c2 = a2 >= x ? (k + 2) : 9223372036854775807
+var c3 = a3 >= x ? (k + 3) : 9223372036854775807
+var c4 = a4 >= x ? (k + 4) : 9223372036854775807
+var c5 = a5 >= x ? (k + 5) : 9223372036854775807
+var c6 = a6 >= x ? (k + 6) : 9223372036854775807
+var c7 = a7 >= x ? (k + 7) : 9223372036854775807
+var m01 = c0 < c1 ? c0 : c1
+var m23 = c2 < c3 ? c2 : c3
+var m45 = c4 < c5 ? c4 : c5
+var m67 = c6 < c7 ? c6 : c7
+var m0123 = m01 < m23 ? m01 : m23
+var m4567 = m45 < m67 ? m45 : m67
+var mn = m0123 < m4567 ? m0123 : m4567
+first = mn < first ? mn : first
+k = k + 8
+}
+if first != 9223372036854775807 {
+return first
+}
+while k < end {
+if deref(ptr_add(data, k)) >= x {
+return k
+}
+k = k + 1
+}
+return end
+}
+
+// 前向阈值扫描（>）：首个 v > x；无则返回 start + count。
+pub unsafe fn tbl_scan_gt_f64(data: ptr<f64>, start: i64, count: i64, x: f64) -> i64 {
+var k: i64 = start
+var end: i64 = start + count
+var first: i64 = 9223372036854775807
+while k + 8 <= end {
+var a0 = deref(ptr_add(data, k))
+var a1 = deref(ptr_add(data, k + 1))
+var a2 = deref(ptr_add(data, k + 2))
+var a3 = deref(ptr_add(data, k + 3))
+var a4 = deref(ptr_add(data, k + 4))
+var a5 = deref(ptr_add(data, k + 5))
+var a6 = deref(ptr_add(data, k + 6))
+var a7 = deref(ptr_add(data, k + 7))
+var c0 = a0 > x ? k : 9223372036854775807
+var c1 = a1 > x ? (k + 1) : 9223372036854775807
+var c2 = a2 > x ? (k + 2) : 9223372036854775807
+var c3 = a3 > x ? (k + 3) : 9223372036854775807
+var c4 = a4 > x ? (k + 4) : 9223372036854775807
+var c5 = a5 > x ? (k + 5) : 9223372036854775807
+var c6 = a6 > x ? (k + 6) : 9223372036854775807
+var c7 = a7 > x ? (k + 7) : 9223372036854775807
+var m01 = c0 < c1 ? c0 : c1
+var m23 = c2 < c3 ? c2 : c3
+var m45 = c4 < c5 ? c4 : c5
+var m67 = c6 < c7 ? c6 : c7
+var m0123 = m01 < m23 ? m01 : m23
+var m4567 = m45 < m67 ? m45 : m67
+var mn = m0123 < m4567 ? m0123 : m4567
+first = mn < first ? mn : first
+k = k + 8
+}
+if first != 9223372036854775807 {
+return first
+}
+while k < end {
+if deref(ptr_add(data, k)) > x {
+return k
+}
+k = k + 1
+}
+return end
+}
+
+// 前向阈值扫描（<）：首个 v < x；无则返回 start + count。
+pub unsafe fn tbl_scan_lt_f64(data: ptr<f64>, start: i64, count: i64, x: f64) -> i64 {
+var k: i64 = start
+var end: i64 = start + count
+var first: i64 = 9223372036854775807
+while k + 8 <= end {
+var a0 = deref(ptr_add(data, k))
+var a1 = deref(ptr_add(data, k + 1))
+var a2 = deref(ptr_add(data, k + 2))
+var a3 = deref(ptr_add(data, k + 3))
+var a4 = deref(ptr_add(data, k + 4))
+var a5 = deref(ptr_add(data, k + 5))
+var a6 = deref(ptr_add(data, k + 6))
+var a7 = deref(ptr_add(data, k + 7))
+var c0 = a0 < x ? k : 9223372036854775807
+var c1 = a1 < x ? (k + 1) : 9223372036854775807
+var c2 = a2 < x ? (k + 2) : 9223372036854775807
+var c3 = a3 < x ? (k + 3) : 9223372036854775807
+var c4 = a4 < x ? (k + 4) : 9223372036854775807
+var c5 = a5 < x ? (k + 5) : 9223372036854775807
+var c6 = a6 < x ? (k + 6) : 9223372036854775807
+var c7 = a7 < x ? (k + 7) : 9223372036854775807
+var m01 = c0 < c1 ? c0 : c1
+var m23 = c2 < c3 ? c2 : c3
+var m45 = c4 < c5 ? c4 : c5
+var m67 = c6 < c7 ? c6 : c7
+var m0123 = m01 < m23 ? m01 : m23
+var m4567 = m45 < m67 ? m45 : m67
+var mn = m0123 < m4567 ? m0123 : m4567
+first = mn < first ? mn : first
+k = k + 8
+}
+if first != 9223372036854775807 {
+return first
+}
+while k < end {
+if deref(ptr_add(data, k)) < x {
+return k
+}
+k = k + 1
+}
+return end
+}
+
+// 前向阈值扫描（<=）：首个 v <= x；无则返回 start + count。
+pub unsafe fn tbl_scan_le_f64(data: ptr<f64>, start: i64, count: i64, x: f64) -> i64 {
+var k: i64 = start
+var end: i64 = start + count
+var first: i64 = 9223372036854775807
+while k + 8 <= end {
+var a0 = deref(ptr_add(data, k))
+var a1 = deref(ptr_add(data, k + 1))
+var a2 = deref(ptr_add(data, k + 2))
+var a3 = deref(ptr_add(data, k + 3))
+var a4 = deref(ptr_add(data, k + 4))
+var a5 = deref(ptr_add(data, k + 5))
+var a6 = deref(ptr_add(data, k + 6))
+var a7 = deref(ptr_add(data, k + 7))
+var c0 = a0 <= x ? k : 9223372036854775807
+var c1 = a1 <= x ? (k + 1) : 9223372036854775807
+var c2 = a2 <= x ? (k + 2) : 9223372036854775807
+var c3 = a3 <= x ? (k + 3) : 9223372036854775807
+var c4 = a4 <= x ? (k + 4) : 9223372036854775807
+var c5 = a5 <= x ? (k + 5) : 9223372036854775807
+var c6 = a6 <= x ? (k + 6) : 9223372036854775807
+var c7 = a7 <= x ? (k + 7) : 9223372036854775807
+var m01 = c0 < c1 ? c0 : c1
+var m23 = c2 < c3 ? c2 : c3
+var m45 = c4 < c5 ? c4 : c5
+var m67 = c6 < c7 ? c6 : c7
+var m0123 = m01 < m23 ? m01 : m23
+var m4567 = m45 < m67 ? m45 : m67
+var mn = m0123 < m4567 ? m0123 : m4567
+first = mn < first ? mn : first
+k = k + 8
+}
+if first != 9223372036854775807 {
+return first
+}
+while k < end {
+if deref(ptr_add(data, k)) <= x {
+return k
+}
+k = k + 1
+}
+return end
+}
+
+// 前向异值扫描（!=）：首个 v != x；无则返回 start + count。
+pub unsafe fn tbl_find_ne_f64(data: ptr<f64>, start: i64, count: i64, x: f64) -> i64 {
+var k: i64 = start
+var end: i64 = start + count
+var first: i64 = 9223372036854775807
+while k + 8 <= end {
+var a0 = deref(ptr_add(data, k))
+var a1 = deref(ptr_add(data, k + 1))
+var a2 = deref(ptr_add(data, k + 2))
+var a3 = deref(ptr_add(data, k + 3))
+var a4 = deref(ptr_add(data, k + 4))
+var a5 = deref(ptr_add(data, k + 5))
+var a6 = deref(ptr_add(data, k + 6))
+var a7 = deref(ptr_add(data, k + 7))
+var c0 = a0 != x ? k : 9223372036854775807
+var c1 = a1 != x ? (k + 1) : 9223372036854775807
+var c2 = a2 != x ? (k + 2) : 9223372036854775807
+var c3 = a3 != x ? (k + 3) : 9223372036854775807
+var c4 = a4 != x ? (k + 4) : 9223372036854775807
+var c5 = a5 != x ? (k + 5) : 9223372036854775807
+var c6 = a6 != x ? (k + 6) : 9223372036854775807
+var c7 = a7 != x ? (k + 7) : 9223372036854775807
+var m01 = c0 < c1 ? c0 : c1
+var m23 = c2 < c3 ? c2 : c3
+var m45 = c4 < c5 ? c4 : c5
+var m67 = c6 < c7 ? c6 : c7
+var m0123 = m01 < m23 ? m01 : m23
+var m4567 = m45 < m67 ? m45 : m67
+var mn = m0123 < m4567 ? m0123 : m4567
+first = mn < first ? mn : first
+k = k + 8
+}
+if first != 9223372036854775807 {
+return first
+}
+while k < end {
+if deref(ptr_add(data, k)) != x {
+return k
+}
+k = k + 1
+}
+return end
+}
+
+// 反向阈值扫描（>=）：最后一个 v >= x；无则 -1。
+pub unsafe fn tbl_rscan_ge_f64(data: ptr<f64>, count: i64, x: f64) -> i64 {
+var k: i64 = 0
+var last: i64 = -1
+while k + 8 <= count {
+var a0 = deref(ptr_add(data, k))
+var a1 = deref(ptr_add(data, k + 1))
+var a2 = deref(ptr_add(data, k + 2))
+var a3 = deref(ptr_add(data, k + 3))
+var a4 = deref(ptr_add(data, k + 4))
+var a5 = deref(ptr_add(data, k + 5))
+var a6 = deref(ptr_add(data, k + 6))
+var a7 = deref(ptr_add(data, k + 7))
+var c0 = a0 >= x ? k : -1
+var c1 = a1 >= x ? (k + 1) : -1
+var c2 = a2 >= x ? (k + 2) : -1
+var c3 = a3 >= x ? (k + 3) : -1
+var c4 = a4 >= x ? (k + 4) : -1
+var c5 = a5 >= x ? (k + 5) : -1
+var c6 = a6 >= x ? (k + 6) : -1
+var c7 = a7 >= x ? (k + 7) : -1
+var M01 = c0 > c1 ? c0 : c1
+var M23 = c2 > c3 ? c2 : c3
+var M45 = c4 > c5 ? c4 : c5
+var M67 = c6 > c7 ? c6 : c7
+var M0123 = M01 > M23 ? M01 : M23
+var M4567 = M45 > M67 ? M45 : M67
+var mx = M0123 > M4567 ? M0123 : M4567
+last = mx > last ? mx : last
+k = k + 8
+}
+// 余数区 [k, count) 的下标高于所有块，反向语义下必须先扫尾部；
+// 尾部无命中才采用块内命中的最大下标。
+var j: i64 = count
+while j > k {
+if deref(ptr_add(data, j - 1)) >= x {
+return j - 1
+}
+j = j - 1
+}
+if last >= 0 {
+return last
+}
+return -1
+}
+
+// 反向阈值扫描（<）：最后一个 v < x；无则 -1。
+pub unsafe fn tbl_rscan_lt_f64(data: ptr<f64>, count: i64, x: f64) -> i64 {
+var k: i64 = 0
+var last: i64 = -1
+while k + 8 <= count {
+var a0 = deref(ptr_add(data, k))
+var a1 = deref(ptr_add(data, k + 1))
+var a2 = deref(ptr_add(data, k + 2))
+var a3 = deref(ptr_add(data, k + 3))
+var a4 = deref(ptr_add(data, k + 4))
+var a5 = deref(ptr_add(data, k + 5))
+var a6 = deref(ptr_add(data, k + 6))
+var a7 = deref(ptr_add(data, k + 7))
+var c0 = a0 < x ? k : -1
+var c1 = a1 < x ? (k + 1) : -1
+var c2 = a2 < x ? (k + 2) : -1
+var c3 = a3 < x ? (k + 3) : -1
+var c4 = a4 < x ? (k + 4) : -1
+var c5 = a5 < x ? (k + 5) : -1
+var c6 = a6 < x ? (k + 6) : -1
+var c7 = a7 < x ? (k + 7) : -1
+var M01 = c0 > c1 ? c0 : c1
+var M23 = c2 > c3 ? c2 : c3
+var M45 = c4 > c5 ? c4 : c5
+var M67 = c6 > c7 ? c6 : c7
+var M0123 = M01 > M23 ? M01 : M23
+var M4567 = M45 > M67 ? M45 : M67
+var mx = M0123 > M4567 ? M0123 : M4567
+last = mx > last ? mx : last
+k = k + 8
+}
+// 余数区 [k, count) 的下标高于所有块，反向语义下必须先扫尾部；
+// 尾部无命中才采用块内命中的最大下标。
+var j: i64 = count
+while j > k {
+if deref(ptr_add(data, j - 1)) < x {
+return j - 1
+}
+j = j - 1
+}
+if last >= 0 {
+return last
 }
 return -1
 }

@@ -403,7 +403,49 @@ if nm == "map_get_or" {
 }
 }
 
-// 内置 `table_find(t, x)`：i64 元素表的向量化等值检索。发射
+// 扫描家族元素类型判定：返回元素类型 id（-1 = 未知）。推断链对齐 table_pop：
+// tblvar_get（irgen 自维护，table_new_f64 变量靠它）→ 作用域完整类型 →
+// node_types → sinfer 兜底。
+func scan_elem_ty(tn: i64) -> i64 {
+var tnid = interner.intern(sstate.name_str(tn))
+var tv_own = tblvar_get(tnid)
+if tv_own >= 0 {
+return tv_own
+}
+if scope_get(tnid) >= 0 && types.is_table(g_lookup_ty) {
+var le = types.table_elem(g_lookup_ty)
+if le > 0 {
+return le
+}
+}
+var aty = ast.node_type(tn)
+if types.is_table(aty) && !types.is_map(aty) && aty != types.named(TK_TABLE) {
+var ale = types.table_elem(aty)
+if ale > 0 {
+return ale
+}
+}
+var te = sinfer.var_table_elem(tnid)
+if te >= 0 {
+return te
+}
+return -1
+}
+
+// f64 表扫描的值实参：整数表达式按 sitofp 提升为 f64（与 sqrt(4) 等数学内置
+// 同款），已是浮点直传；isf=0（i64 表）不做转换。
+func scan_x_value(x1: i64, an: i64, isf: i64) -> i64 {
+if isf == 0 {
+return x1
+}
+var xt = ast.node_type(an)
+if xt >= 0 && types.is_int(xt) {
+return tig_to_f64(x1, xt)
+}
+return x1
+}
+
+// 内置 `table_find(t, x)`：i64/f64 元素表的向量化等值检索。发射
 // tl_tbl$tbl_vec_find_i64(data, 0, len, x)——运行库成员以 8 元素块 AND-XOR
 // 归约 + 块内标法定点实现（deref(ptr<i64>) 为真正的 8 字节装载，SLP 合并）。
 // 读取范围 [0, len) 由运行库按 count 边界自持，内存安全不依赖调用方钳制。
@@ -411,17 +453,13 @@ if nm == "map_get_or" {
 pub func bi_table_find(nm: string, id: i64) -> i64 {
 if nm == "table_find" {
 var tn = call_arg(id, 0)
-var ty = ast.node_type(tn)
-var el = -1
-if ty > 0 && types.is_table(ty) { el = types.table_elem(ty) }
-if el == -1 { el = sinfer.var_table_elem(tn) }
-if el == -1 && ast.s_tag(tn) == 6 && scope_get(interner.intern(sstate.name_str(tn))) >= 0 {
-    el = types.table_elem(g_lookup_ty)
-}
-if el != -1 && el != types.named(TK_I64) {
-sm_err_msg = "table_find() 仅支持 table<i64>（块扫描按 8 字节元素归约）"
+var el = scan_elem_ty(tn)
+if el != -1 && el != types.named(TK_I64) && el != types.named(TK_F64) {
+sm_err_msg = "table_find() 仅支持 table<i64> 或 table<f64>（块扫描按 8 字节元素归约）"
 return -1
 }
+var isf: i64 = 0
+if el == types.named(TK_F64) { isf = 1 }
 var t1 = tig_expr(tn)
 if t1 < 0 {
 return -1
@@ -430,8 +468,11 @@ var x1 = tig_expr(call_arg(id, 1))
 if x1 < 0 {
 return -1
 }
+x1 = scan_x_value(x1, call_arg(id, 1), isf)
 var lenv = s21_table_len(t1)
 var dp = s21_load(s21_gep(t1, RT_TBL_OFF_DATA, true), types.named(TK_STR))
+var xty = types.named(TK_I64)
+if isf == 1 { xty = types.named(TK_F64) }
 var ats: table<i64> = table_new_i64()
 var avs: table<i64> = table_new_i64()
 table_push(ats, types.named(TK_STR))
@@ -440,19 +481,28 @@ table_push(ats, types.named(TK_I64))
 table_push(avs, tig_int_lit(0))
 table_push(ats, types.named(TK_I64))
 table_push(avs, lenv)
-table_push(ats, types.named(TK_I64))
+table_push(ats, xty)
 table_push(avs, x1)
-g_builtin_res = tig_trmlite_call("tl_tbl$tbl_vec_find_i64", ats, avs, types.named(TK_I64))
+var sym = "tl_tbl$tbl_vec_find_i64"
+if isf == 1 { sym = "tl_tbl$tbl_vec_find_f64" }
+g_builtin_res = tig_trmlite_call(sym, ats, avs, types.named(TK_I64))
 return 0
 }
 }
 
-// 内置 `table_rfind(t, x)`：i64 元素表的向量化反向等值检索（块扫描家族）。
-// 发射 tl_tbl$tbl_rfind_i64(data, len, x)：运行库从尾向头按 8 元素块 AND-XOR
-// 归约扫描。返回最后一个 v == x 的下标，无则 -1。
+// 内置 `table_rfind(t, x)`：i64/f64 元素表的向量化反向等值检索（块扫描家族）。
+// i64 走 XOR/AND 归约，f64 走比较+哨兵下标 max 树。返回最后一个 v == x 的
+// 下标，无则 -1。
 pub func bi_table_rfind(nm: string, id: i64) -> i64 {
 if nm == "table_rfind" {
 var tn = call_arg(id, 0)
+var el = scan_elem_ty(tn)
+if el != -1 && el != types.named(TK_I64) && el != types.named(TK_F64) {
+sm_err_msg = "table_rfind() 仅支持 table<i64> 或 table<f64>（块扫描按 8 字节元素归约）"
+return -1
+}
+var isf: i64 = 0
+if el == types.named(TK_F64) { isf = 1 }
 var t1 = tig_expr(tn)
 if t1 < 0 {
 return -1
@@ -461,29 +511,40 @@ var x1 = tig_expr(call_arg(id, 1))
 if x1 < 0 {
 return -1
 }
+x1 = scan_x_value(x1, call_arg(id, 1), isf)
 var lenv = s21_table_len(t1)
 var dp = s21_load(s21_gep(t1, RT_TBL_OFF_DATA, true), types.named(TK_STR))
+var xty = types.named(TK_I64)
+if isf == 1 { xty = types.named(TK_F64) }
 var ats: table<i64> = table_new_i64()
 var avs: table<i64> = table_new_i64()
 table_push(ats, types.named(TK_STR))
 table_push(avs, dp)
 table_push(ats, types.named(TK_I64))
 table_push(avs, lenv)
-table_push(ats, types.named(TK_I64))
+table_push(ats, xty)
 table_push(avs, x1)
-g_builtin_res = tig_trmlite_call("tl_tbl$tbl_rfind_i64", ats, avs, types.named(TK_I64))
+var sym = "tl_tbl$tbl_rfind_i64"
+if isf == 1 { sym = "tl_tbl$tbl_rfind_f64" }
+g_builtin_res = tig_trmlite_call(sym, ats, avs, types.named(TK_I64))
 return 0
 }
 }
 
-// 内置 `table_scan_ge(t, start, x)`：i64 元素表的向量化阈值扫描（≥）。
-// 发射 tl_tbl$tbl_scan_ge_i64(data, start, len-start, x)：运行库按 8 元素块
-// 无分支 max 树归约（块内最大值 >= x ⇒ 命中，块内标法定点）。count 由
-// len - start 计算，读取恒在界内；start 超界时按「扫描出界」返回 len。
-// 返回首个 v >= x 的下标，无则 len(t)。
+// 内置 `table_scan_ge(t, start, x)`：i64/f64 元素表的向量化阈值扫描（≥）。
+// i64 走 max 值树，f64 走比较+哨兵下标 min 树。count 由 len - start 计算，
+// 读取恒在界内；start 超界时按「扫描出界」返回 len。返回首个 v >= x 的下标，
+// 无则 len(t)。
 pub func bi_table_scan_ge(nm: string, id: i64) -> i64 {
 if nm == "table_scan_ge" {
 var tn = call_arg(id, 0)
+var el = scan_elem_ty(tn)
+if el != -1 && el != types.named(TK_I64) && el != types.named(TK_F64) {
+sm_err_msg = "table_scan_ge() 仅支持 table<i64> 或 table<f64>（块扫描按 8 字节元素归约）"
+return -1
+}
+var isf: i64 = 0
+if el == types.named(TK_F64) { isf = 1 }
 var t1 = tig_expr(tn)
 if t1 < 0 {
 return -1
@@ -496,9 +557,12 @@ var x1 = tig_expr(call_arg(id, 2))
 if x1 < 0 {
 return -1
 }
+x1 = scan_x_value(x1, call_arg(id, 2), isf)
 var lenv = s21_table_len(t1)
 var dp = s21_load(s21_gep(t1, RT_TBL_OFF_DATA, true), types.named(TK_STR))
 var cnt = s21_bin(1, lenv, sv)
+var xty = types.named(TK_I64)
+if isf == 1 { xty = types.named(TK_F64) }
 var ats: table<i64> = table_new_i64()
 var avs: table<i64> = table_new_i64()
 table_push(ats, types.named(TK_STR))
@@ -507,20 +571,28 @@ table_push(ats, types.named(TK_I64))
 table_push(avs, sv)
 table_push(ats, types.named(TK_I64))
 table_push(avs, cnt)
-table_push(ats, types.named(TK_I64))
+table_push(ats, xty)
 table_push(avs, x1)
-g_builtin_res = tig_trmlite_call("tl_tbl$tbl_scan_ge_i64", ats, avs, types.named(TK_I64))
+var sym = "tl_tbl$tbl_scan_ge_i64"
+if isf == 1 { sym = "tl_tbl$tbl_scan_ge_f64" }
+g_builtin_res = tig_trmlite_call(sym, ats, avs, types.named(TK_I64))
 return 0
 }
 }
 
-// 内置 `table_scan_lt(t, start, x)`：i64 元素表的向量化阈值扫描（<）。
-// 发射 tl_tbl$tbl_scan_lt_i64(data, start, len-start, x)：运行库按 8 元素块
-// 无分支 min 树归约（块内最小值 < x ⇒ 命中，块内标法定点）。count 由
-// len - start 计算，读取恒在界内。返回首个 v < x 的下标，无则 len(t)。
+// 内置 `table_scan_lt(t, start, x)`：i64/f64 元素表的向量化阈值扫描（<）。
+// i64 走 min 值树，f64 走比较+哨兵下标 min 树。count 由 len - start 计算，
+// 读取恒在界内。返回首个 v < x 的下标，无则 len(t)。
 pub func bi_table_scan_lt(nm: string, id: i64) -> i64 {
 if nm == "table_scan_lt" {
 var tn = call_arg(id, 0)
+var el = scan_elem_ty(tn)
+if el != -1 && el != types.named(TK_I64) && el != types.named(TK_F64) {
+sm_err_msg = "table_scan_lt() 仅支持 table<i64> 或 table<f64>（块扫描按 8 字节元素归约）"
+return -1
+}
+var isf: i64 = 0
+if el == types.named(TK_F64) { isf = 1 }
 var t1 = tig_expr(tn)
 if t1 < 0 {
 return -1
@@ -533,9 +605,12 @@ var x1 = tig_expr(call_arg(id, 2))
 if x1 < 0 {
 return -1
 }
+x1 = scan_x_value(x1, call_arg(id, 2), isf)
 var lenv = s21_table_len(t1)
 var dp = s21_load(s21_gep(t1, RT_TBL_OFF_DATA, true), types.named(TK_STR))
 var cnt = s21_bin(1, lenv, sv)
+var xty = types.named(TK_I64)
+if isf == 1 { xty = types.named(TK_F64) }
 var ats: table<i64> = table_new_i64()
 var avs: table<i64> = table_new_i64()
 table_push(ats, types.named(TK_STR))
@@ -544,17 +619,26 @@ table_push(ats, types.named(TK_I64))
 table_push(avs, sv)
 table_push(ats, types.named(TK_I64))
 table_push(avs, cnt)
-table_push(ats, types.named(TK_I64))
+table_push(ats, xty)
 table_push(avs, x1)
-g_builtin_res = tig_trmlite_call("tl_tbl$tbl_scan_lt_i64", ats, avs, types.named(TK_I64))
+var sym = "tl_tbl$tbl_scan_lt_i64"
+if isf == 1 { sym = "tl_tbl$tbl_scan_lt_f64" }
+g_builtin_res = tig_trmlite_call(sym, ats, avs, types.named(TK_I64))
 return 0
 }
 }
 
-// 内置 `table_scan_gt`：向量化扫描家族（与 table_find/scan_ge 同构，块扫描）。
+// 内置 `table_scan_gt`：i64/f64 元素表的向量化阈值扫描（>，块扫描家族）。
 pub func bi_table_scan_gt(nm: string, id: i64) -> i64 {
 if nm == "table_scan_gt" {
 var tn = call_arg(id, 0)
+var el = scan_elem_ty(tn)
+if el != -1 && el != types.named(TK_I64) && el != types.named(TK_F64) {
+sm_err_msg = "table_scan_gt() 仅支持 table<i64> 或 table<f64>（块扫描按 8 字节元素归约）"
+return -1
+}
+var isf: i64 = 0
+if el == types.named(TK_F64) { isf = 1 }
 var t1 = tig_expr(tn)
 if t1 < 0 {
 return -1
@@ -567,9 +651,12 @@ var x1 = tig_expr(call_arg(id, 2))
 if x1 < 0 {
 return -1
 }
+x1 = scan_x_value(x1, call_arg(id, 2), isf)
 var lenv = s21_table_len(t1)
 var dp = s21_load(s21_gep(t1, RT_TBL_OFF_DATA, true), types.named(TK_STR))
 var cnt = s21_bin(1, lenv, sv)
+var xty = types.named(TK_I64)
+if isf == 1 { xty = types.named(TK_F64) }
 var ats: table<i64> = table_new_i64()
 var avs: table<i64> = table_new_i64()
 table_push(ats, types.named(TK_STR))
@@ -578,17 +665,26 @@ table_push(ats, types.named(TK_I64))
 table_push(avs, sv)
 table_push(ats, types.named(TK_I64))
 table_push(avs, cnt)
-table_push(ats, types.named(TK_I64))
+table_push(ats, xty)
 table_push(avs, x1)
-g_builtin_res = tig_trmlite_call("tl_tbl$tbl_scan_gt_i64", ats, avs, types.named(TK_I64))
+var sym = "tl_tbl$tbl_scan_gt_i64"
+if isf == 1 { sym = "tl_tbl$tbl_scan_gt_f64" }
+g_builtin_res = tig_trmlite_call(sym, ats, avs, types.named(TK_I64))
 return 0
 }
 }
 
-// 内置 `table_scan_le`：向量化扫描家族（与 table_find/scan_ge 同构，块扫描）。
+// 内置 `table_scan_le`：i64/f64 元素表的向量化阈值扫描（<=，块扫描家族）。
 pub func bi_table_scan_le(nm: string, id: i64) -> i64 {
 if nm == "table_scan_le" {
 var tn = call_arg(id, 0)
+var el = scan_elem_ty(tn)
+if el != -1 && el != types.named(TK_I64) && el != types.named(TK_F64) {
+sm_err_msg = "table_scan_le() 仅支持 table<i64> 或 table<f64>（块扫描按 8 字节元素归约）"
+return -1
+}
+var isf: i64 = 0
+if el == types.named(TK_F64) { isf = 1 }
 var t1 = tig_expr(tn)
 if t1 < 0 {
 return -1
@@ -601,9 +697,12 @@ var x1 = tig_expr(call_arg(id, 2))
 if x1 < 0 {
 return -1
 }
+x1 = scan_x_value(x1, call_arg(id, 2), isf)
 var lenv = s21_table_len(t1)
 var dp = s21_load(s21_gep(t1, RT_TBL_OFF_DATA, true), types.named(TK_STR))
 var cnt = s21_bin(1, lenv, sv)
+var xty = types.named(TK_I64)
+if isf == 1 { xty = types.named(TK_F64) }
 var ats: table<i64> = table_new_i64()
 var avs: table<i64> = table_new_i64()
 table_push(ats, types.named(TK_STR))
@@ -612,17 +711,26 @@ table_push(ats, types.named(TK_I64))
 table_push(avs, sv)
 table_push(ats, types.named(TK_I64))
 table_push(avs, cnt)
-table_push(ats, types.named(TK_I64))
+table_push(ats, xty)
 table_push(avs, x1)
-g_builtin_res = tig_trmlite_call("tl_tbl$tbl_scan_le_i64", ats, avs, types.named(TK_I64))
+var sym = "tl_tbl$tbl_scan_le_i64"
+if isf == 1 { sym = "tl_tbl$tbl_scan_le_f64" }
+g_builtin_res = tig_trmlite_call(sym, ats, avs, types.named(TK_I64))
 return 0
 }
 }
 
-// 内置 `table_find_ne`：向量化扫描家族（与 table_find/scan_ge 同构，块扫描）。
+// 内置 `table_find_ne`：i64/f64 元素表的向量化异值扫描（!=，块扫描家族）。
 pub func bi_table_find_ne(nm: string, id: i64) -> i64 {
 if nm == "table_find_ne" {
 var tn = call_arg(id, 0)
+var el = scan_elem_ty(tn)
+if el != -1 && el != types.named(TK_I64) && el != types.named(TK_F64) {
+sm_err_msg = "table_find_ne() 仅支持 table<i64> 或 table<f64>（块扫描按 8 字节元素归约）"
+return -1
+}
+var isf: i64 = 0
+if el == types.named(TK_F64) { isf = 1 }
 var t1 = tig_expr(tn)
 if t1 < 0 {
 return -1
@@ -631,8 +739,11 @@ var x1 = tig_expr(call_arg(id, 1))
 if x1 < 0 {
 return -1
 }
+x1 = scan_x_value(x1, call_arg(id, 1), isf)
 var lenv = s21_table_len(t1)
 var dp = s21_load(s21_gep(t1, RT_TBL_OFF_DATA, true), types.named(TK_STR))
+var xty = types.named(TK_I64)
+if isf == 1 { xty = types.named(TK_F64) }
 var ats: table<i64> = table_new_i64()
 var avs: table<i64> = table_new_i64()
 table_push(ats, types.named(TK_STR))
@@ -641,17 +752,26 @@ table_push(ats, types.named(TK_I64))
 table_push(avs, tig_int_lit(0))
 table_push(ats, types.named(TK_I64))
 table_push(avs, lenv)
-table_push(ats, types.named(TK_I64))
+table_push(ats, xty)
 table_push(avs, x1)
-g_builtin_res = tig_trmlite_call("tl_tbl$tbl_find_ne_i64", ats, avs, types.named(TK_I64))
+var sym = "tl_tbl$tbl_find_ne_i64"
+if isf == 1 { sym = "tl_tbl$tbl_find_ne_f64" }
+g_builtin_res = tig_trmlite_call(sym, ats, avs, types.named(TK_I64))
 return 0
 }
 }
 
-// 内置 `table_rscan_ge`：向量化扫描家族（与 table_find/scan_ge 同构，块扫描）。
+// 内置 `table_rscan_ge`：i64/f64 元素表的向量化反向阈值扫描（>=，块扫描家族）。
 pub func bi_table_rscan_ge(nm: string, id: i64) -> i64 {
 if nm == "table_rscan_ge" {
 var tn = call_arg(id, 0)
+var el = scan_elem_ty(tn)
+if el != -1 && el != types.named(TK_I64) && el != types.named(TK_F64) {
+sm_err_msg = "table_rscan_ge() 仅支持 table<i64> 或 table<f64>（块扫描按 8 字节元素归约）"
+return -1
+}
+var isf: i64 = 0
+if el == types.named(TK_F64) { isf = 1 }
 var t1 = tig_expr(tn)
 if t1 < 0 {
 return -1
@@ -660,25 +780,37 @@ var x1 = tig_expr(call_arg(id, 1))
 if x1 < 0 {
 return -1
 }
+x1 = scan_x_value(x1, call_arg(id, 1), isf)
 var lenv = s21_table_len(t1)
 var dp = s21_load(s21_gep(t1, RT_TBL_OFF_DATA, true), types.named(TK_STR))
+var xty = types.named(TK_I64)
+if isf == 1 { xty = types.named(TK_F64) }
 var ats: table<i64> = table_new_i64()
 var avs: table<i64> = table_new_i64()
 table_push(ats, types.named(TK_STR))
 table_push(avs, dp)
 table_push(ats, types.named(TK_I64))
 table_push(avs, lenv)
-table_push(ats, types.named(TK_I64))
+table_push(ats, xty)
 table_push(avs, x1)
-g_builtin_res = tig_trmlite_call("tl_tbl$tbl_rscan_ge_i64", ats, avs, types.named(TK_I64))
+var sym = "tl_tbl$tbl_rscan_ge_i64"
+if isf == 1 { sym = "tl_tbl$tbl_rscan_ge_f64" }
+g_builtin_res = tig_trmlite_call(sym, ats, avs, types.named(TK_I64))
 return 0
 }
 }
 
-// 内置 `table_rscan_lt`：向量化扫描家族（与 table_find/scan_ge 同构，块扫描）。
+// 内置 `table_rscan_lt`：i64/f64 元素表的向量化反向阈值扫描（<，块扫描家族）。
 pub func bi_table_rscan_lt(nm: string, id: i64) -> i64 {
 if nm == "table_rscan_lt" {
 var tn = call_arg(id, 0)
+var el = scan_elem_ty(tn)
+if el != -1 && el != types.named(TK_I64) && el != types.named(TK_F64) {
+sm_err_msg = "table_rscan_lt() 仅支持 table<i64> 或 table<f64>（块扫描按 8 字节元素归约）"
+return -1
+}
+var isf: i64 = 0
+if el == types.named(TK_F64) { isf = 1 }
 var t1 = tig_expr(tn)
 if t1 < 0 {
 return -1
@@ -687,17 +819,22 @@ var x1 = tig_expr(call_arg(id, 1))
 if x1 < 0 {
 return -1
 }
+x1 = scan_x_value(x1, call_arg(id, 1), isf)
 var lenv = s21_table_len(t1)
 var dp = s21_load(s21_gep(t1, RT_TBL_OFF_DATA, true), types.named(TK_STR))
+var xty = types.named(TK_I64)
+if isf == 1 { xty = types.named(TK_F64) }
 var ats: table<i64> = table_new_i64()
 var avs: table<i64> = table_new_i64()
 table_push(ats, types.named(TK_STR))
 table_push(avs, dp)
 table_push(ats, types.named(TK_I64))
 table_push(avs, lenv)
-table_push(ats, types.named(TK_I64))
+table_push(ats, xty)
 table_push(avs, x1)
-g_builtin_res = tig_trmlite_call("tl_tbl$tbl_rscan_lt_i64", ats, avs, types.named(TK_I64))
+var sym = "tl_tbl$tbl_rscan_lt_i64"
+if isf == 1 { sym = "tl_tbl$tbl_rscan_lt_f64" }
+g_builtin_res = tig_trmlite_call(sym, ats, avs, types.named(TK_I64))
 return 0
 }
 }
