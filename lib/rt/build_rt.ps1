@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Tiec = "",
     [string]$Out = "trm_lite.a",
     [string]$LlvmBin = "",
@@ -62,7 +62,9 @@ New-Item -ItemType Directory -Force $build | Out-Null
 # 成员定义：Entry=聚合入口；StripTbl=剥除内联的 tl_tbl$* 定义；
 # Exports=需要保持 external 的符号前缀（其余定义 internal + GlobalDCE）。
 $members = @(
-    @{ Name = "tbl";  Entry = "src/rt_tbl.tie";  StripTbl = $false; Exports = $null },
+    # tbl 成员用 -O2：SLP 向量化（-O2 起）是 tbl_vec_find_i64 块扫描的前提，
+    # -O1 管线不跑 SLP，8 装载+异或+与归约保持标量。其余成员维持 -O1。
+    @{ Name = "tbl";  Entry = "src/rt_tbl.tie";  StripTbl = $false; Exports = $null; Opt = "O2" },
     @{ Name = "sync"; Entry = "src/rt_sync.tie"; StripTbl = $false; Exports = $null },
     @{ Name = "vec";  Entry = "src/rt_vec.tie";  StripTbl = $false; Exports = @("tl_vec$") },
     @{ Name = "exec"; Entry = "src/rt_exec.tie"; StripTbl = $true;  Exports = @("trm_lite_sched$", "trm_lite_gc$", "trm_lite_ppool$") },
@@ -116,7 +118,9 @@ foreach ($m in $members) {
     }
 
     $obj = Join-Path $build "$name.obj"
-    & $Clang -O1 -c $ll -o $obj
+    $optLevel = "O1"
+    if ($m.Opt) { $optLevel = $m.Opt }
+    & $Clang "-$optLevel" -c $ll -o $obj
     if ($LASTEXITCODE -ne 0) { throw "clang 编译 $name.obj 失败" }
     $objs += $obj
     $objNames += "$name.obj"

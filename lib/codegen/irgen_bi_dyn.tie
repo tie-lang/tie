@@ -403,6 +403,50 @@ if nm == "map_get_or" {
 }
 }
 
+// 内置 `table_find(t, x)`：i64 元素表的向量化等值检索。发射
+// tl_tbl$tbl_vec_find_i64(data, 0, len, x)——运行库成员以 8 元素块 AND-XOR
+// 归约 + 块内标法定点实现（deref(ptr<i64>) 为真正的 8 字节装载，SLP 合并）。
+// 读取范围 [0, len) 由运行库按 count 边界自持，内存安全不依赖调用方钳制。
+// 返回首个 v == x 的下标，无则 -1。仅 i64 元素表（归约按 8 字节宽设计）。
+pub func bi_table_find(nm: string, id: i64) -> i64 {
+if nm == "table_find" {
+var tn = call_arg(id, 0)
+var ty = ast.node_type(tn)
+var el = -1
+if ty > 0 && types.is_table(ty) { el = types.table_elem(ty) }
+if el == -1 { el = sinfer.var_table_elem(tn) }
+if el == -1 && ast.s_tag(tn) == 6 && scope_get(interner.intern(sstate.name_str(tn))) >= 0 {
+    el = types.table_elem(g_lookup_ty)
+}
+if el != -1 && el != types.named(TK_I64) {
+sm_err_msg = "table_find() 仅支持 table<i64>（块扫描按 8 字节元素归约）"
+return -1
+}
+var t1 = tig_expr(tn)
+if t1 < 0 {
+return -1
+}
+var x1 = tig_expr(call_arg(id, 1))
+if x1 < 0 {
+return -1
+}
+var lenv = s21_table_len(t1)
+var dp = s21_load(s21_gep(t1, RT_TBL_OFF_DATA, true), types.named(TK_STR))
+var ats: table<i64> = table_new_i64()
+var avs: table<i64> = table_new_i64()
+table_push(ats, types.named(TK_STR))
+table_push(avs, dp)
+table_push(ats, types.named(TK_I64))
+table_push(avs, tig_int_lit(0))
+table_push(ats, types.named(TK_I64))
+table_push(avs, lenv)
+table_push(ats, types.named(TK_I64))
+table_push(avs, x1)
+g_builtin_res = tig_trmlite_call("tl_tbl$tbl_vec_find_i64", ats, avs, types.named(TK_I64))
+return 0
+}
+}
+
 pub func bi_map_contains(nm: string, id: i64) -> i64 {
 if nm == "map_contains" {
     var m1 = tig_expr(call_arg(id, 0))

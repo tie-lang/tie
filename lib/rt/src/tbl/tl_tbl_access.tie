@@ -92,3 +92,39 @@ pub unsafe fn tbl_set_nl(h: i64, i: i64, src: i64) -> i64 {
 
 // 免锁追加：语义与 tbl_push 完全一致（同扩容规则、同 len 提交）。
 
+
+// ==================== 向量化等值检索（i64 元素表） ====================
+// 块扫描：8 元素块 AND-XOR 归约（z == 0 ⇔ 块内任一元素等于 x）+ 块内标法定点 +
+// 标量收尾。deref(ptr<i64>) 发射真正的 8 字节装载（8 个连续装载由 SLP 合并成
+// 向量比较）；count 由调用方按 len - start 计算，读取恒在界内。
+// 仅用于 i64 元素表（归约按 8 字节宽设计）。返回首个 v == x 的下标，无则 -1。
+pub unsafe fn tbl_vec_find_i64(data: ptr<i64>, start: i64, count: i64, x: i64) -> i64 {
+var k: i64 = start
+var end: i64 = start + count
+while k + 8 <= end {
+var a0 = deref(ptr_add(data, k)) ^ x
+var a1 = deref(ptr_add(data, k + 1)) ^ x
+var a2 = deref(ptr_add(data, k + 2)) ^ x
+var a3 = deref(ptr_add(data, k + 3)) ^ x
+var a4 = deref(ptr_add(data, k + 4)) ^ x
+var a5 = deref(ptr_add(data, k + 5)) ^ x
+var a6 = deref(ptr_add(data, k + 6)) ^ x
+var a7 = deref(ptr_add(data, k + 7)) ^ x
+var z = a0 & a1 & a2 & a3 & a4 & a5 & a6 & a7
+if z == 0 {
+// 块内标法定点（≤ 8 步）
+while deref(ptr_add(data, k)) != x {
+k = k + 1
+}
+return k
+}
+k = k + 8
+}
+while k < end {
+if deref(ptr_add(data, k)) == x {
+return k
+}
+k = k + 1
+}
+return -1
+}
