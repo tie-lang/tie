@@ -200,6 +200,67 @@ func s21_sso_alloc(n: i64) -> i64 {
     return ir.get_value(rip)
 }
 
+// 栈临时字符串块（map 查找键专用）：alloca [96 x i8]——8 头 + ≤55 数据 +
+// NUL + 32 尾部填充（与 SSO 块布局逐字节一致）。total ≤ 55 → 栈块；
+// total > 55 → 回退 s21_sso_alloc。返回块基址（头位置，语义同 s21_sso_alloc）。
+// 仅由「查找键的顶层构造」调用：结果只在本次查找内被读，绝不 store 进容器/
+// 返回/跨调用存活，故栈生命周期充分。alloca 由 llvmgen 统一提升到 entry，
+// 同一站点在循环内复用同一块（不随迭代增长栈）。
+func s21_stack_str_block(total: i64) -> i64 {
+    var T64 = types.named(TK_I64)
+    var T8 = types.named(TK_I8)
+    var TS = types.named(TK_STR)
+    var arr = types.array_of(T8, 96)
+    var sa_i = ir.new_inst(g_cur_block, 20, arr)  // alloca [96 x i8]
+    ir.add_operand(sa_i, arr, 2)
+    var sa = ir.get_value(sa_i)
+    var slot_a = ir.new_inst(g_cur_block, 20, TS)
+    ir.add_operand(slot_a, TS, 2)
+    var slot_p = ir.get_value(slot_a)
+    var small = tig_icmp_c(total, tig_int_lit(55), 4)  // total <= 55
+    var bt = ir.new_block(g_cur_func, interner.intern("sk.t"))
+    var be = ir.new_block(g_cur_func, interner.intern("sk.e"))
+    var mg = ir.new_block(g_cur_func, interner.intern("sk.m"))
+    var cb = ir.new_inst(g_cur_block, 31, -1)
+    ir.add_operand(cb, small, 0)
+    ir.add_operand(cb, bt, 1)
+    ir.add_operand(cb, be, 1)
+    // then：栈块基址 → TK_STR 值形态（与 s21_raw_alloc_str 包法同构）
+    g_cur_block = bt
+    var pi = ir.new_inst(g_cur_block, 24, T64)  // ptrtoint alloca → i64
+    ir.add_operand(pi, sa, 0)
+    var ip = ir.new_inst(g_cur_block, 25, TS)   // inttoptr → TK_STR
+    ir.add_operand(ip, ir.get_value(pi), 0)
+    s21_store(slot_p, ir.get_value(ip), TS)
+    var b1 = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(b1, mg, 1)
+    // else：SSO 池 / malloc 回退
+    g_cur_block = be
+    var buf = s21_sso_alloc(total)
+    s21_store(slot_p, buf, TS)
+    var b2 = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(b2, mg, 1)
+    g_cur_block = mg
+    return s21_load(slot_p, TS)
+}
+
+// 栈原始缓冲（map 查找键的 f64 格式化临时区）：alloca [64 x i8]，无长度头
+// （与 _gcvt 的 raw char* 契约一致）。仅栈键模式使用，释放由调用方跳过。
+func s21_stack_raw64() -> i64 {
+    var T64 = types.named(TK_I64)
+    var T8 = types.named(TK_I8)
+    var TS = types.named(TK_STR)
+    var arr = types.array_of(T8, 64)
+    var sa_i = ir.new_inst(g_cur_block, 20, arr)  // alloca [64 x i8]
+    ir.add_operand(sa_i, arr, 2)
+    var sa = ir.get_value(sa_i)
+    var pi = ir.new_inst(g_cur_block, 24, T64)  // ptrtoint
+    ir.add_operand(pi, sa, 0)
+    var ip = ir.new_inst(g_cur_block, 25, TS)   // inttoptr → TK_STR
+    ir.add_operand(ip, ir.get_value(pi), 0)
+    return ir.get_value(ip)
+}
+
 // 字符串长度头读取：len(s) = load i64, gep(i8, s, -8)——O(1)
 func s21_str_head_len(s: i64) -> i64 {
     var hp = s21_gep(s, -8, true)

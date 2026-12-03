@@ -102,6 +102,16 @@ func tig_emit_dec(dg: i64, nd: i64, vabs: i64) {
 // 块布局沿用 {len 头, 数据, \0, 32 填充}：s21_sso_alloc(nd [+1 符号]) 一次分配，
 // 无临时堆缓冲、无二次拷贝（旧实现 malloc(24)+除法回填+memcpy+free）。
 func tig_i64_to_str(v: i64, is_signed: bool) -> i64 {
+    return tig_i64_to_str_mode(v, is_signed, 0)
+}
+
+// 栈键变体：map 查找键的顶层 to_string 结果写入 96B 栈块（total ≤ 55），
+// 免去 SSO 池的原子 bump 与池增长；超出 55 字节回退 SSO 池。
+func tig_i64_to_str_stack(v: i64, is_signed: bool) -> i64 {
+    return tig_i64_to_str_mode(v, is_signed, 1)
+}
+
+func tig_i64_to_str_mode(v: i64, is_signed: bool, stack_ok: i64) -> i64 {
     var T64 = types.named(TK_I64)
     var T8 = types.named(TK_I8)
     var z64 = tig_int_lit_ty(0, T64)
@@ -126,7 +136,12 @@ func tig_i64_to_str(v: i64, is_signed: bool) -> i64 {
         total = s21_bin(0, nd, off)
     }
     // 3. 分配 + 长度头 + 数字区（负号占首位）
-    var buf = s21_sso_alloc(total)
+    var buf: i64 = 0
+    if stack_ok == 1 {
+        buf = s21_stack_str_block(total)
+    } else {
+        buf = s21_sso_alloc(total)
+    }
     s21_store(s21_gep(buf, 0, true), total, T64)
     var d0 = s21_gep(buf, 8, true)
     var dg = d0
@@ -160,6 +175,16 @@ func tig_i64_to_str(v: i64, is_signed: bool) -> i64 {
 // 语义等价于 str_cat(prefix, to_string(iv))，省掉中间数字串的一次分配、
 // 一次拷贝与一次释放（"k" + to_string(i) 一类键构造的主开销）。
 func tig_str_cat_i64(prefix: i64, iv: i64, is_signed: bool) -> i64 {
+    return tig_str_cat_i64_mode(prefix, iv, is_signed, 0)
+}
+
+// 栈键变体：map 查找键的顶层 "前缀 + to_string(整数)" 直接写 96B 栈块
+// （total ≤ 55），免 SSO 池 bump；超出回退 SSO 池。
+func tig_str_cat_i64_stack(prefix: i64, iv: i64, is_signed: bool) -> i64 {
+    return tig_str_cat_i64_mode(prefix, iv, is_signed, 1)
+}
+
+func tig_str_cat_i64_mode(prefix: i64, iv: i64, is_signed: bool, stack_ok: i64) -> i64 {
     var T64 = types.named(TK_I64)
     var T8 = types.named(TK_I8)
     var z64 = tig_int_lit_ty(0, T64)
@@ -182,7 +207,12 @@ func tig_str_cat_i64(prefix: i64, iv: i64, is_signed: bool) -> i64 {
         off = tig_select_i(neg, one, z64, T64)
         total = s21_bin(0, total, off)
     }
-    var buf = s21_sso_alloc(total)
+    var buf: i64 = 0
+    if stack_ok == 1 {
+        buf = s21_stack_str_block(total)
+    } else {
+        buf = s21_sso_alloc(total)
+    }
     s21_store(s21_gep(buf, 0, true), total, T64)
     var d0 = s21_gep(buf, 8, true)
     s21_memcpy_if(d0, prefix, n1)  // 前缀原样

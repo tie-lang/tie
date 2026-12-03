@@ -773,6 +773,132 @@ func sb_scan(body: i64, cond: i64) -> table<i64> {
     return out
 }
 
+// ==================== 栈临时键：块内 string 变量的逃逸核对 ====================
+// 目标：`var key = "k" + to_string(i)` 这类先绑定局部变量、再用于 map 查找的
+// 键构造也走 96B 栈块（map 存键指针 ⇒ 仅当键不逃逸时才可栈化）。
+// 判据（保守，宁可漏优化）：
+//   1. 变量在块内以 var 声明、初值表达式静态类型为 string；
+//   2. 块内对该名的**全部**引用只出现在查找键白名单位置：
+//      · map_get_or / map_contains 的第 1 实参
+//      · m[k] 读的下标（S_N_INDEX 第 1 子节点；下标赋值 tag 116 不在白名单）
+//      · len( ) 的第 0 实参
+//   3. 无同名 S_N_ASSIGN（写）；无闭包捕获（发现同名引用即拒）。
+
+// 名 id 是否在候选表
+func sk_find(nid: i64) -> i64 {
+    var i: i64 = 0
+    while i < len(g_sk_keys) {
+        if g_sk_keys[i] == nid {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// 截断候选表到 n（出块撤销本层登记，外层保留）
+func sk_trunc(n: i64) {
+    if n >= len(g_sk_keys) {
+        return
+    }
+    var t = table_new_i64()
+    var i: i64 = 0
+    while i < n {
+        table_push(t, g_sk_keys[i])
+        i = i + 1
+    }
+    g_sk_keys = t
+}
+
+// 收集块内 var 声明且初值为 string 的名（不进入嵌套函数/闭包体——它们各自
+// 是独立函数，块内声明不属于本帧）。
+func sk_collect(st: i64, ref out: table<i64>) {
+    if st < 0 {
+        return
+    }
+    var tg = ast.s_tag(st)
+    if tg == 100 {
+        var init = sstate.child(st, 1)
+        if init >= 0 && ast.node_type(init) == types.named(TK_STR) {
+            var nm = ast.s_name(st)
+            if nm > 0 && !sb_contains(out, nm) {
+                table_push(out, nm)
+            }
+        }
+    }
+    if tg == 101 || tg == 132 {
+        return
+    }
+    var n = sstate.nchild(st)
+    var i: i64 = 0
+    while i < n {
+        sk_collect(sstate.child(st, i), out)
+        i = i + 1
+    }
+}
+
+// 引用核对：st 子树中 target 名的每次出现都必须落在查找键白名单；返回
+// true = 全部合法。parent/idx = 当前节点的父与子序（根传 -1/-1）。
+func sk_uses_ok(st: i64, parent: i64, idx: i64, target: i64) -> bool {
+    if st < 0 {
+        return true
+    }
+    var tg = ast.s_tag(st)
+    if tg == 6 && ast.s_name(st) == target {
+        if parent < 0 {
+            return false
+        }
+        var pt = ast.s_tag(parent)
+        if pt == 13 && idx == 1 {
+            return true  // m[key] 读（下标赋值 tag 116 不在此列）
+        }
+        if pt == 7 {
+            var pn = sstate.name_str(parent)
+            if (pn == "map_get_or" || pn == "map_contains") && call_arg(parent, 1) == st {
+                return true
+            }
+            if pn == "len" && call_arg(parent, 0) == st {
+                return true
+            }
+        }
+        return false
+    }
+    if tg == 103 && ast.s_name(st) == target {
+        return false  // 同名赋值（写）
+    }
+    if tg == 101 {
+        return true  // 命名函数体独立，不捕获局部
+    }
+    if tg == 132 {
+        // 闭包：内部出现同名引用即视为捕获逃逸
+        return len(find_var_refs(st, target)) == 0
+    }
+    var n = sstate.nchild(st)
+    var i: i64 = 0
+    while i < n {
+        if !sk_uses_ok(sstate.child(st, i), st, i, target) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// 扫描一个语句块：返回可栈化的 string 变量名 id 表。
+func sk_scan(blk: i64) -> table<i64> {
+    var names = table_new_i64()
+    sk_collect(blk, names)
+    var out = table_new_i64()
+    var i: i64 = 0
+    while i < len(names) {
+        if sk_uses_ok(blk, -1, -1, names[i]) {
+            table_push(out, names[i])
+        }
+        i = i + 1
+    }
+    return out
+}
+
 // 收集所有「out 作为赋值目标但非自加」的写（其它写 → 提升不安全）
 func collect_other_writes(st: i64, ref w_nid: table<i64>, ref w_has: table<i64>) {
     if st < 0 {

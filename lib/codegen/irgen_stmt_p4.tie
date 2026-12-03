@@ -177,6 +177,16 @@ func cbs_scan(body: i64, cond: i64) -> table<i64> {
 // 后仍有语句时，新开承接块存放后续死代码——LLVM 不允许 terminator 后跟指令，
 // 死块由 opt DCE 清理（设计 §7.1.5：goto 后不可达代码 opt 清理，不报错）。
 func tig_block_stmts(blk: i64) -> i64 {
+    // 栈临时键预扫（见 sk_scan）：块内声明的 string 变量若全部引用仅限
+    // map 查找键白名单、无其它赋值/闭包捕获，则登记到候选帧；其初始化
+    // 构造写函数级 96B 栈块。出块截断本层登记（嵌套块各自压栈/弹栈）。
+    var sk_cands = sk_scan(blk)
+    var sk_base = len(g_sk_keys)
+    var skx: i64 = 0
+    while skx < len(sk_cands) {
+        table_push(g_sk_keys, sk_cands[skx])
+        skx = skx + 1
+    }
     g_block_lvl = g_block_lvl + 1
     scope_push()
     var n = sstate.nchild(blk)
@@ -211,6 +221,7 @@ func tig_block_stmts(blk: i64) -> i64 {
     }
     scope_pop()
     g_block_lvl = g_block_lvl - 1
+    sk_trunc(sk_base)
     return 0
 }
 

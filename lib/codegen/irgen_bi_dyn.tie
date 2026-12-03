@@ -93,6 +93,23 @@ if nm == "cstr_to_string" {
 }
 }
 
+// to_string 的整数 → 字符串：node 正是当前 map 查找键的顶层节点时写 96B
+// 栈块（仅本次查找读取），否则走 SSO 池。
+func tig_str_key_or_pool(v: i64, is_signed: bool, node: i64) -> i64 {
+    if g_stack_key_node == node {
+        return tig_i64_to_str_stack(v, is_signed)
+    }
+    return tig_i64_to_str(v, is_signed)
+}
+
+// to_string(f64) 同上（栈模式连 _gcvt 的 64B 临时区一起搬到栈）。
+func tig_f64_key_or_pool(v: i64, node: i64) -> i64 {
+    if g_stack_key_node == node {
+        return tig_f64_to_str_stack(v)
+    }
+    return tig_f64_to_str(v)
+}
+
 // 动态加载原语（std/sqlite：winsqlite3.dll C ABI 桥）
 // 内置 `to_string`
 pub func bi_to_string(nm: string, id: i64) -> i64 {
@@ -141,23 +158,23 @@ if nm == "to_string" {
         if vt == types.named(TK_F32) {
             fv = tig_coerce(v, types.named(TK_F32), types.named(TK_F64))  // fpext → f64
         }
-        g_builtin_res = tig_f64_to_str(fv)
+        g_builtin_res = tig_f64_key_or_pool(fv, id)
     } else if vt == types.named(TK_I128) || vt == types.named(TK_U128) {
         // 内联除法循环生成十进制串
         g_builtin_res = tig_i128_to_str(v, vt == types.named(TK_I128))
     } else if vt == types.named(TK_I64) {
-        g_builtin_res = tig_i64_to_str(v, true)
+        g_builtin_res = tig_str_key_or_pool(v, true, id)
     } else if vt == types.named(TK_U64) {
-        g_builtin_res = tig_i64_to_str(v, false)
+        g_builtin_res = tig_str_key_or_pool(v, false, id)
     } else if vt < 0 {
-        g_builtin_res = tig_i64_to_str(v, false)
+        g_builtin_res = tig_str_key_or_pool(v, false, id)
     } else {
         // 窄类型（trit/char/i8/i16/i32/u8/u16/u32 等）：sext → i64
         var sv = tig_sext(v, vt, types.named(TK_I64))
         if sv < 0 {
             return -1
         }
-        g_builtin_res = tig_i64_to_str(sv, true)
+        g_builtin_res = tig_str_key_or_pool(sv, true, id)
     }
     return 0
 }
@@ -384,7 +401,11 @@ if nm == "map_get_or" {
     if m1 < 0 {
         return -1
     }
-    var k1 = tig_expr(call_arg(id, 1))
+    var kn = call_arg(id, 1)
+    var ksave = g_stack_key_node
+    g_stack_key_node = kn
+    var k1 = tig_expr(kn)
+    g_stack_key_node = ksave
     if k1 < 0 {
         return -1
     }
@@ -845,7 +866,11 @@ if nm == "map_contains" {
     if m1 < 0 {
         return -1
     }
-    var k1 = tig_expr(call_arg(id, 1))
+    var kn = call_arg(id, 1)
+    var ksave = g_stack_key_node
+    g_stack_key_node = kn
+    var k1 = tig_expr(kn)
+    g_stack_key_node = ksave
     if k1 < 0 {
         return -1
     }

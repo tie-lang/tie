@@ -14,6 +14,16 @@ namespace irgen;
 //（3.14→"3.1400000000000001" 含 "3.14"、1e100→"1.e+100" 含 "e+100"、1.0→去尾点"1"）。
 // 签名 v:f64 → 带头字符串数据指针 {len头,数据,\0}。全直线式（无块图 → 无重编号风险）。
 func tig_f64_to_str(v: i64) -> i64 {
+    return tig_f64_to_str_mode(v, 0)
+}
+
+// 栈键变体：_gcvt 临时区改用 64B 栈缓冲（省 malloc+free），结果串写 96B
+// 栈块（len ≤ 55，超出回退 SSO 池）。仅 map 查找键的顶层 to_string 使用。
+func tig_f64_to_str_stack(v: i64) -> i64 {
+    return tig_f64_to_str_mode(v, 1)
+}
+
+func tig_f64_to_str_mode(v: i64, stack_ok: i64) -> i64 {
     var T64 = types.named(TK_I64)
     var T8 = types.named(TK_I8)
     var I32 = types.named(TK_I32)
@@ -23,7 +33,12 @@ func tig_f64_to_str(v: i64) -> i64 {
     var one64 = tig_int_lit_ty(1, T64)
     // 1. raw 缓冲 64B（K_PTR 返回绕 op36 对 TK_STR 的 strlen 扫描——漏洞 A 类隐患）。
     // 原先从不 free：循环内 to_string(f64) 每次泄漏 64B+malloc 头；用完显式释放。
-    var buf = s21_raw_alloc_str(tig_int_lit(64))
+    var buf: i64 = 0
+    if stack_ok == 1 {
+        buf = s21_stack_raw64()  // 栈键模式：64B 栈临时区，无需 free
+    } else {
+        buf = s21_raw_alloc_str(tig_int_lit(64))
+    }
     // 2. _gcvt(v, 17, buf) → %g 风格写入 buf（返回 char* 忽略；非变参，参数直传正确）
     var ats: table<i64> = table_new_i64()
     var avs: table<i64> = table_new_i64()
@@ -38,8 +53,13 @@ func tig_f64_to_str(v: i64) -> i64 {
     var lastb = s21_zext(s21_load(lastp, T8), T8)
     var isdot = tig_icmp_c(lastb, cdot, 0)  // eq '.'
     var len2 = tig_select_i(isdot, s21_bin(1, len, one64), len, T64)
-    // 5. 构造带头串：SSO 分配 len2、写头、拷数据、尾 \0
-    var out = s21_sso_alloc(len2)
+    // 5. 构造带头串：栈块（≤55）或 SSO 分配 len2、写头、拷数据、尾 \0
+    var out: i64 = 0
+    if stack_ok == 1 {
+        out = s21_stack_str_block(len2)
+    } else {
+        out = s21_sso_alloc(len2)
+    }
     s21_store(s21_gep(out, 0, true), len2, T64)  // 长度头
     var d0 = s21_gep(out, 8, true)
     s21_memcpy_if(d0, buf, len2)
@@ -48,7 +68,9 @@ func tig_f64_to_str(v: i64) -> i64 {
     ir.add_operand(pi, d0, 0)
     var ip = ir.new_inst(g_cur_block, 25, types.named(TK_STR))  // inttoptr → ptr
     ir.add_operand(ip, ir.get_value(pi), 0)
-    tig_ext_call1("free", buf, types.named(TK_STR), -1)  // 释放 64B 临时缓冲
+    if stack_ok == 0 {
+        tig_ext_call1("free", buf, types.named(TK_STR), -1)  // 释放 64B 临时缓冲（栈模式无）
+    }
     return ir.get_value(ip)
 }
 // 字符串 → f64，替代 Rust 桥 tie_parse_float。签名 s:string + ok 出参槽（caller

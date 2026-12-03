@@ -105,8 +105,10 @@ func tig_div_zero_check(rv: i64, rty: i64) -> i64 {
 
 // 模式匹配 `string + to_string(<整数>)`：命中则一次分配直写十进制（前缀拷贝 +
 // 数字直填），返回 TK_STR 值；不命中返回 -2；生成失败返回 -1。
+// node = 该 `+` 节点 id：若它正是当前 map 查找键的顶层节点（g_stack_key_node），
+// 结果写 96B 栈临时块（键只被本次查找读取），否则走 SSO 池。
 // 只在左侧已确定为 string 时调用（拼接结果类型为 string）。
-func tig_fused_int_cat(lhs: i64, rhs: i64) -> i64 {
+func tig_fused_int_cat(node: i64, lhs: i64, rhs: i64) -> i64 {
     if ast.s_tag(rhs) != sstate.S_N_CALL {
         return -2
     }
@@ -135,10 +137,13 @@ func tig_fused_int_cat(lhs: i64, rhs: i64) -> i64 {
             return -1
         }
     }
+    if g_stack_key_node == node {
+        return tig_str_cat_i64_stack(lv, iv, stype.is_signed(at))
+    }
     return tig_str_cat_i64(lv, iv, stype.is_signed(at))
 }
 
-func tig_binary(op: i64, lhs: i64, rhs: i64) -> i64 {
+func tig_binary(node: i64, op: i64, lhs: i64, rhs: i64) -> i64 {
     // 数据流箭头：非算术/比较——`x <- data` / `data -> x`（裸 Var 目标）。
     // 目标 = 函数 → 传参（data 作唯一实参）；= 变量 → 赋值 store + 值。
     if op == B_ARROW_FWD || op == B_ARROW_REV {
@@ -197,7 +202,7 @@ func tig_binary(op: i64, lhs: i64, rhs: i64) -> i64 {
     // 必须在求值 rhs 之前判定——命中后 to_string 不再单独生成（否则先造出
     // 中间数字串再丢弃）。不命中返回 -2，落回通用路径。
     if op == 0 && ast.node_type(lhs) == types.named(TK_STR) {
-        var fz = tig_fused_int_cat(lhs, rhs)
+        var fz = tig_fused_int_cat(node, lhs, rhs)
         if fz != -2 {
             return fz
         }
@@ -240,6 +245,9 @@ func tig_binary(op: i64, lhs: i64, rhs: i64) -> i64 {
                 iv0 = tig_widen(rv, rhs_t, types.named(TK_I64))
             }
             if iv0 >= 0 {
+                if g_stack_key_node == node {
+                    return tig_str_cat_i64_stack(lv, iv0, stype.is_signed(rhs_t))
+                }
                 return tig_str_cat_i64(lv, iv0, stype.is_signed(rhs_t))
             }
         }
