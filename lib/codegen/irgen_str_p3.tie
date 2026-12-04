@@ -30,9 +30,27 @@ func s21_map_hash_set(m: i64, key: i64, val: i64, vty: i64) {
     ir.add_operand(cb, lf, 0)
     ir.add_operand(cb, rh, 1)
     ir.add_operand(cb, pl, 1)
-    // rehash：newcap = cap*2（容量恒为 2^k，取模走掩码；倍增比 1.5x 少一轮搬迁）
+    // rehash：容量恒为 2^k（取模走掩码）。cap ≤ 8192 时 ×4——20k 规模少两轮
+    // 全量迁移（终点容量不变）；更大表仍 ×2，限制瞬时峰值（旧表 + 新表并存）。
     g_cur_block = rh
-    var newcap = s21_bin(2, cap, tig_int_lit(2))
+    var gm_a = ir.new_inst(g_cur_block, 20, T64)
+    ir.add_operand(gm_a, T64, 2)
+    var gm_p = ir.get_value(gm_a)
+    s21_store(gm_p, tig_int_lit(2), T64)
+    var gm_small = tig_icmp_c(cap, tig_int_lit(8192), 4)  // cap <= 8192
+    var gm_b4 = ir.new_block(g_cur_func, interner.intern("mhs.g4"))
+    var gm_e = ir.new_block(g_cur_func, interner.intern("mhs.gx"))
+    var gm_cb = ir.new_inst(g_cur_block, 31, -1)
+    ir.add_operand(gm_cb, gm_small, 0)
+    ir.add_operand(gm_cb, gm_b4, 1)
+    ir.add_operand(gm_cb, gm_e, 1)
+    g_cur_block = gm_b4
+    s21_store(gm_p, tig_int_lit(4), T64)
+    var gm_bb = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(gm_bb, gm_e, 1)
+    g_cur_block = gm_e
+    var gm = s21_load(gm_p, T64)
+    var newcap = s21_bin(2, cap, gm)
     var nhtab = s21_raw_alloc_str(s21_bin(2, newcap, tig_int_lit(16)))
     // 清零 key（memset 向量化；逐槽 store 慢一个量级）
     s21_memset0(nhtab, s21_bin(2, newcap, tig_int_lit(16)))
