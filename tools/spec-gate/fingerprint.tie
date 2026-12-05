@@ -1,0 +1,341 @@
+type tie<logic>
+// tools/spec-gate/fingerprint.tie —— 规范本体指纹：生成与比对
+// ============================================================
+// 规范文档（tie-spec）不定义文法，语法本体是编译器前端。本体里可机器抽取的
+// 只有两张数据表：
+//   · 记号表   lib/front/lex_tokdefs.tie 的 `pub const lex_*: i64 = N`
+//   · 保留字表 lib/front/lex_symtab.tie  的 k/v 两数组（词 → tag）
+// 本程序把它们规范化成定序文本、取 SHA-256，再与规范 §15.9 钉住的值比对。
+//
+// 为什么只钉数据表、不钉源文件：源文件里注释与实现细节每轮都在动，钉文件会让
+// 门禁天天红；钉数据则「加/删/改一个记号或关键字」必红。灵敏度只落在真正需要
+// 对齐的地方。
+//
+// 覆盖边界（诚实声明）：上下文关键字的识别位置、优先级与结合性、自动分号规则
+// 由解析器的控制流决定，没有可抽取的表，不在指纹范围内——它们由一致性语料管。
+//
+// 用法（工作目录 = tie 仓根）：
+//   fingerprint.exe           比对；不一致打印差异并返回 1
+//   fingerprint.exe --print   只打印规范化文本与摘要（用于初始化文档）
+
+import "/std/fs.tie"
+import "/std/string.tie"
+import "/std/sha256.tie"
+import "/std/args.tie"
+
+const SPEC: string = "../tie-spec/source/20262/tie-20262.tdoc";
+const TOKDEFS: string = "lib/front/lex_tokdefs.tie";
+const SYMS: string = "lib/front/lex_symtab.tie";
+const FMT: string = "format spec-fingerprint/1";
+const TOK_TAG: string = "pub const lex_";
+const DIGITS: string = "0123456789";
+
+// 抽取结果放顶层表全局（表不能作形参/返回值）。
+var tok_n: table<string>;
+var tok_v: table<i64>;
+var sym_n: table<string>;
+var sym_v: table<i64>;
+
+func is_digit_ch(c: string) -> bool {
+    return str.contains(DIGITS, c)
+}
+
+// 取字符串前导数字串（遇到非数字即停）。
+func leading_num(s: string) -> string {
+    var out: string = ""
+    var i: i64 = 0
+    var n: i64 = str_len(s)
+    while i < n {
+        var c: string = str_char(s, i)
+        if !is_digit_ch(c) {
+            break
+        }
+        out = out + c
+        i = i + 1
+    }
+    return out
+}
+
+// ---------- 记号表 ----------
+
+// 逐行扫 lex_tokdefs.tie。命中 `pub const lex_` 后取冒号前的名字，
+// 再取 `: i64 =` 之后的前导数字。同一行写两处声明时靠切尾继续。
+func build_tokens(src: string) -> i64 {
+    tok_n = table_new_string()
+    tok_v = table_new_i64()
+    var lines: table<string> = str.split(src, "\n")
+    var li: i64 = 0
+    while li < len(lines) {
+        var cur: string = lines[li]
+        var at: i64 = str.find(cur, TOK_TAG)
+        while at >= 0 {
+            var rest: string = str.slice(cur, at + str_len(TOK_TAG), str_len(cur))
+            var colon: i64 = str.find(rest, ": i64 = ")
+            if colon >= 0 {
+                var name: string = str.slice(rest, 0, colon)
+                var after: string = str.slice(rest, colon + 8, str_len(rest))
+                var dstr: string = leading_num(after)
+                if str_len(name) > 0 && str_len(dstr) > 0 {
+                    table_push(tok_n, name)
+                    table_push(tok_v, to_i64(dstr))
+                }
+            }
+            // 继续在本行右侧找下一处声明
+            cur = str.slice(cur, at + str_len(TOK_TAG), str_len(cur))
+            at = str.find(cur, TOK_TAG)
+        }
+        li = li + 1
+    }
+    return len(tok_n)
+}
+
+// ---------- 保留字表 ----------
+
+// 按行状态机取 k 数组里的字符串字面量与 v 数组里的整数。
+// 状态：0 = 未进入，1 = 在 k 数组内，2 = 在 v 数组内。
+var sym_state: i64 = 0
+// 文件里有两组同名数组（保留字表 k/v 与运算符符号表 k/v）：只吃第一组，
+// 即 build_kw() 里那对——运算符表属于另一类契约，不进指纹。
+var k_done: i64 = 0
+var v_done: i64 = 0
+
+func build_symbols(src: string) -> i64 {
+    sym_n = table_new_string()
+    sym_v = table_new_i64()
+    var lines: table<string> = str.split(src, "\n")
+    var li: i64 = 0
+    while li < len(lines) {
+        var ln: string = lines[li]
+        if k_done == 0 && str.contains(ln, "var k: table<string> = [") {
+            sym_state = 1
+            ln = str.slice(ln, str.find(ln, "var k: table<string> = [") + 24, str_len(ln))
+        } else if v_done == 0 && str.contains(ln, "var v: table<i64> = [") {
+            sym_state = 2
+            ln = str.slice(ln, str.find(ln, "var v: table<i64> = [") + 21, str_len(ln))
+        }
+        if sym_state == 0 {
+            li = li + 1
+            continue
+        }
+        // 到本行右括号为止（括号之后是下一段代码）
+        var rb: i64 = str.find(ln, "]")
+        if rb >= 0 {
+            ln = str.slice(ln, 0, rb)
+        }
+        if sym_state == 1 {
+            // 引号切分：奇数段即字面量内容
+            var parts: table<string> = str.split(ln, "\"")
+            var i: i64 = 1
+            while i < len(parts) {
+                if str_len(parts[i]) > 0 {
+                    table_push(sym_n, parts[i])
+                }
+                i = i + 2
+            }
+        } else if sym_state == 2 {
+            var parts: table<string> = str.split(ln, ",")
+            var i: i64 = 0
+            while i < len(parts) {
+                var p: string = str.trim(parts[i])
+                var dstr: string = leading_num(p)
+                if str_len(dstr) > 0 {
+                    table_push(sym_v, to_i64(dstr))
+                }
+                i = i + 1
+            }
+        }
+        if rb >= 0 {
+            if sym_state == 1 {
+                k_done = 1
+            }
+            if sym_state == 2 {
+                v_done = 1
+            }
+            sym_state = 0
+        }
+        li = li + 1
+    }
+    return len(sym_n)
+}
+
+// ---------- 规范化与摘要 ----------
+
+// 插入排序（就地，按名字升序）——不依赖内置排序的比较语义，保持可复现。
+func sort_pairs() {
+    var j: i64 = 1
+    while j < len(tok_n) {
+        var key: string = tok_n[j]
+        var val: i64 = tok_v[j]
+        var k: i64 = j - 1
+        while k >= 0 && tok_n[k] > key {
+            tok_n[k + 1] = tok_n[k]
+            tok_v[k + 1] = tok_v[k]
+            k = k - 1
+        }
+        tok_n[k + 1] = key
+        tok_v[k + 1] = val
+        j = j + 1
+    }
+    j = 1
+    while j < len(sym_n) {
+        var key2: string = sym_n[j]
+        var val2: i64 = sym_v[j]
+        var k2: i64 = j - 1
+        while k2 >= 0 && sym_n[k2] > key2 {
+            sym_n[k2 + 1] = sym_n[k2]
+            sym_v[k2 + 1] = sym_v[k2]
+            k2 = k2 - 1
+        }
+        sym_n[k2 + 1] = key2
+        sym_v[k2 + 1] = val2
+        j = j + 1
+    }
+}
+
+func canon_tokens() -> string {
+    var out: string = ""
+    var i: i64 = 0
+    while i < len(tok_n) {
+        out = out + "tok " + tok_n[i] + "=" + to_string(tok_v[i]) + "\n"
+        i = i + 1
+    }
+    return out
+}
+
+func canon_syms() -> string {
+    var out: string = ""
+    var i: i64 = 0
+    while i < len(sym_n) {
+        out = out + "sym " + sym_n[i] + "=" + to_string(sym_v[i]) + "\n"
+        i = i + 1
+    }
+    return out
+}
+
+// ---------- 读文件 ----------
+
+func load_text(path: string) -> string {
+    var r = fs.read_text(path)
+    switch r {
+        case Ok(v): return v
+        case Err(e):
+            println("fingerprint: 读不到 " + path + " (" + e + ")")
+            return ""
+    }
+}
+
+// ---------- 文档侧声明值 ----------
+
+var doc_tok: string = ""
+var doc_sym: string = ""
+
+func hex_after(s: string, key: string) -> string {
+    var at: i64 = str.find(s, key)
+    if at < 0 {
+        return ""
+    }
+    var out: string = ""
+    var i: i64 = at + str_len(key)
+    var n: i64 = str_len(s)
+    var hexdig: string = "0123456789abcdef"
+    while i < n && str_len(out) < 64 {
+        var c: string = str_char(s, i)
+        if !str.contains(hexdig, c) {
+            break
+        }
+        out = out + c
+        i = i + 1
+    }
+    return out
+}
+
+func parse_declared(doc: string) -> i64 {
+    var at: i64 = str.find(doc, FMT)
+    if at < 0 {
+        println("fingerprint: 文档里找不到格式标记「" + FMT + "」")
+        return -1
+    }
+    var win: i64 = at + 400
+    if win > str_len(doc) {
+        win = str_len(doc)
+    }
+    var tail: string = str.slice(doc, at, win)
+    doc_tok = hex_after(tail, "tokens ")
+    doc_sym = hex_after(tail, "symbols ")
+    if str_len(doc_tok) != 64 || str_len(doc_sym) != 64 {
+        println("fingerprint: 文档侧摘要行不完整（tokens=" + to_string(str_len(doc_tok)) + " symbols=" + to_string(str_len(doc_sym)) + "）")
+        return -1
+    }
+    return 0
+}
+
+// ---------- 主流程 ----------
+
+func main() -> i64 {
+    var want_print: bool = arg_count() >= 1 && arg_string(0) == "--print"
+
+    var tok_src: string = load_text(TOKDEFS)
+    var sym_src: string = load_text(SYMS)
+    if str_len(tok_src) == 0 || str_len(sym_src) == 0 {
+        return 1
+    }
+    var nt: i64 = build_tokens(tok_src)
+    var ns: i64 = build_symbols(sym_src)
+    if nt <= 0 || ns <= 0 {
+        println("fingerprint: 抽取为空（记号 " + to_string(nt) + " / 词 " + to_string(ns) + "）")
+        return 1
+    }
+    if len(sym_n) != len(sym_v) {
+        println("fingerprint: 保留字表两张数组长度不一致（" + to_string(len(sym_n)) + " vs " + to_string(len(sym_v)) + "）")
+        return 1
+    }
+    sort_pairs()
+
+    var ctok: string = FMT + "\n" + canon_tokens()
+    var csym: string = FMT + "\n" + canon_syms()
+    var htok: string = sha.sha256(ctok)
+    var hsym: string = sha.sha256(csym)
+
+    if want_print {
+        println(ctok)
+        println(csym)
+        println("tokens  " + htok)
+        println("symbols " + hsym)
+        return 0
+    }
+
+    var doc: string = load_text(SPEC)
+    if str_len(doc) == 0 {
+        return 1
+    }
+    if parse_declared(doc) != 0 {
+        return 1
+    }
+
+    var bad: i64 = 0
+    if htok != doc_tok {
+        println("MISMATCH tokens")
+        println("  文档  " + doc_tok)
+        println("  实际  " + htok)
+        println("  实际记号表（按名字升序，供比对）：")
+        println(ctok)
+        bad = bad + 1
+    } else {
+        println("tokens  = OK (" + to_string(nt) + " 处声明)")
+    }
+    if hsym != doc_sym {
+        println("MISMATCH symbols")
+        println("  文档  " + doc_sym)
+        println("  实际  " + hsym)
+        println("  实际保留字表（按词升序，供比对）：")
+        println(csym)
+        bad = bad + 1
+    } else {
+        println("symbols = OK (" + to_string(ns) + " 个保留字)")
+    }
+    if bad > 0 {
+        println("指纹不一致：本体已变，规范 §15.9 需要同步修订。")
+        return 1
+    }
+    return 0
+}

@@ -1,0 +1,184 @@
+type tie<tsh>
+// tools/spec-gate/gate.tsh.tie —— 规范一致性门禁
+// ============================================================
+// 两件事，对应规范 §15.9 的两层约束：
+//   ① 指纹：从编译器前端的两张数据表重算摘要，与规范文档钉住的值比对。
+//   ② 语料：`<规范仓>/source/20262/corpus/*.tie` 每条都是一个完整可编译
+//      单元，文件头部第二行用注释声明期望：
+//        //@expect ok        编译通过且运行退出码为 0
+//        //@expect run-fail  编译通过、运行非零退出（可见失败）
+//        //@expect E01234    编译失败，且诊断输出含该编号
+//      缺声明的文件按失败处理——语料不许「无期望地存在」。
+//
+// 用法（工作目录 = tie 仓根）：
+//   <tsh> -f tools/spec-gate/gate.tsh.tie [tiec路径]
+//   退出码：0 全通过；1 有失败项；2 环境不满足（找不到编译器/规范仓）
+//
+// 约定：tiec 编译瞬间独占（不并发）；临时产物落系统 TEMP，不落源码树。
+
+var root = cwd()
+var tiec = "_local_only\\bin\\tiec.exe"
+if arg_count() >= 1 && !is_empty(arg_at(0)) {
+    tiec = arg_at(0)
+}
+if !file_exists(tiec) {
+    println("error: 找不到编译器 " + tiec)
+    exit(2)
+}
+
+// 规范仓：默认与 tie 仓并列的兄弟目录
+var spec = root + "\\..\\tie-spec"
+if !file_exists(spec + "\\source\\20262\\tie-20262.tdoc") {
+    println("error: 找不到规范仓 " + spec)
+    exit(2)
+}
+var corpus = spec + "\\source\\20262\\corpus"
+var temp = get_env("TEMP")
+if is_empty(temp) {
+    println("error: 环境变量 TEMP 为空，无法放临时产物")
+    exit(2)
+}
+
+var fail = 0
+
+// ---------- 环境：编译器需要运行时静态库 ----------
+set_env("TIE_LIB_ROOT", root)
+if is_empty(get_env("TIE_TRM_LITE_LIB")) {
+    var lib = root + "\\lib\\rt\\trm_lite.a"
+    if file_exists(lib) {
+        set_env("TIE_TRM_LITE_LIB", lib)
+    } else {
+        println("warning: 未找到 trm_lite.a，含表容器的单元可能链接失败")
+    }
+}
+
+println("===== 规范一致性门禁 =====")
+println("tie 仓 : " + root)
+println("规范仓 : " + spec)
+println("编译器 : " + tiec)
+println("")
+
+// ---------- ① 指纹 ----------
+println("[1/2] 指纹（记号表 + 保留字表）")
+var fsrc = root + "\\tools\\spec-gate\\fingerprint.tie"
+var fexe = temp + "\\spec_fingerprint.exe"
+var frc = exec_code("cmd /c " + tiec + " --no-cache " + fsrc + " -o " + fexe + " >nul 2>&1")
+if frc != 0 {
+    println("FAIL 指纹工具编译失败（exit " + to_string(frc) + "），单独运行看诊断：")
+    println("     " + tiec + " --no-cache " + fsrc)
+    fail = fail + 1
+} else {
+    var flog = temp + "\\spec_fingerprint_log.txt"
+    var lrc = exec_code(fexe + " > " + flog + " 2>&1")
+    println(file_read(flog))
+    if lrc != 0 {
+        println("FAIL 指纹与规范不一致（见上表的实际两表）")
+        fail = fail + 1
+    }
+}
+println("")
+
+// ---------- ② 语料 ----------
+println("[2/2] 一致性语料")
+var names = sort_strings(list_dir(corpus))
+var total = 0
+var pass = 0
+for fn in names {
+    if !has_suffix(fn, ".tie") { continue }
+    total = total + 1
+    var path = corpus + "\\" + fn
+    var body = file_read(path)
+    var expect = ""
+    var lines = split_lines(body)
+    var li: i64 = 0
+    while li < len(lines) {
+        var ln = lines[li]
+        if has_prefix(ln, "//@expect ") {
+            expect = replace_all(ln, "//@expect ", "")
+            expect = replace_all(expect, " ", "")
+            break
+        }
+        li = li + 1
+    }
+    if is_empty(expect) {
+        println("FAIL " + fn + " -> 缺 //@expect 声明")
+        fail = fail + 1
+        continue
+    }
+    var exe = temp + "\\spec_corpus_" + replace_all(fn, ".tie", ".exe")
+    var log = temp + "\\spec_corpus_log.txt"
+    var crc = exec_code("cmd /c " + tiec + " --no-cache " + path + " -o " + exe + " > " + log + " 2>&1")
+    var out = file_read(log)
+
+    if has_prefix(expect, "E") {
+        if crc == 0 {
+            println("FAIL " + fn + " -> 期望诊断 " + expect + "，实际编译通过")
+            fail = fail + 1
+            continue
+        }
+        if !contains(out, "[" + expect + "]") {
+            println("FAIL " + fn + " -> 期望诊断 " + expect + "，实际输出不含该编号")
+            println("     " + first_line(out))
+            fail = fail + 1
+            continue
+        }
+        println("PASS " + fn + " (" + expect + ")")
+        pass = pass + 1
+        continue
+    }
+
+    if crc != 0 {
+        println("FAIL " + fn + " -> 期望编译通过，实际失败")
+        println("     " + first_line(out))
+        fail = fail + 1
+        continue
+    }
+    var runrc = exec_code("cmd /c " + exe + " > " + log + " 2>&1")
+    if expect == "ok" {
+        if runrc != 0 {
+            println("FAIL " + fn + " -> 期望运行成功，实际 exit " + to_string(runrc))
+            println("     " + first_line(file_read(log)))
+            fail = fail + 1
+            continue
+        }
+    } else if expect == "run-fail" {
+        if runrc == 0 {
+            println("FAIL " + fn + " -> 期望运行失败，实际成功")
+            fail = fail + 1
+            continue
+        }
+    } else {
+        println("FAIL " + fn + " -> 无法识别的期望值 " + expect)
+        fail = fail + 1
+        continue
+    }
+    println("PASS " + fn + " (" + expect + ")")
+    pass = pass + 1
+}
+
+println("")
+println("语料 " + to_string(total) + " 条：通过 " + to_string(pass) + " / 失败 " + to_string(total - pass))
+if fail > 0 {
+    println("result: FAILED (" + to_string(fail) + " 项)")
+    exit(1)
+}
+println("result: OK")
+exit(0)
+
+// 取日志首行（诊断首行即可判读，避免刷屏）。
+func first_line(s: string) -> string {
+    var lines = split_lines(s)
+    if len(lines) == 0 { return "" }
+    var i: i64 = 0
+    while i < len(lines) {
+        if !is_empty(str_trim(lines[i])) {
+            return lines[i]
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+func str_trim(s: string) -> string {
+    return replace_all(replace_all(s, "\r", ""), "\n", "")
+}
