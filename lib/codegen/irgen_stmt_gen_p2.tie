@@ -4,6 +4,104 @@ type tie<class>
 // 由 split_parts.py 按行数贪心分片：只搬函数与紧邻注释，
 // 顶层全局 var 与 import 树仍留在 irgen_stmt_gen.tie。
 namespace irgen;
+
+// 子树里是否含调用（tag 7 直接调用 / 148 间接调用）。用于保守闸：循环体里除
+// push 语句外还有函数调用时不做 push 快路径——该形态本就被调用开销主导，
+// 提升收益有限，而内联展开会放大代码体积、扰动周边热点布局。
+func pf_has_call(st: i64) -> bool {
+    if st < 0 {
+        return false
+    }
+    var tg = ast.s_tag(st)
+    if tg == 7 || tg == 148 {
+        return true
+    }
+    if tg == 101 || tg == 132 {
+        return false  // 独立函数/闭包体不展开
+    }
+    var n = sstate.nchild(st)
+    var i: i64 = 0
+    while i < n {
+        if pf_has_call(sstate.child(st, i)) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// 语句恰为 `table_push(...)` 调用时返回调用节点，否则 -1。
+func pf_stmt_push(st: i64) -> i64 {
+    if st < 0 || ast.s_tag(st) != 102 || sstate.nchild(st) != 1 {  // EXPR_STMT
+        return -1
+    }
+    var call = sstate.child(st, 0)
+    if call < 0 || ast.s_tag(call) != 7 {  // CALL（间接调用 148 不算）
+        return -1
+    }
+    if sstate.name_str(call) != "table_push" {
+        return -1
+    }
+    return call
+}
+
+// 单 push 循环识别：body 里恰有一条 `table_push(t, expr)`（t 为裸局部表变量），
+// 其余语句与循环条件都不引用 t，且 expr 也不引用 t（不能自读）。
+// 满足则返回表变量节点 id；否则 -1。独占判定仍由 push 处的 esc_take 单独完成。
+func pf_scan(cond: i64, body: i64) -> i64 {
+    if body < 0 || ast.s_tag(body) != 122 {  // STMTLIST
+        return -1
+    }
+    var nb = sstate.nchild(body)
+    if nb <= 0 {
+        return -1
+    }
+    var tn = -1
+    var i: i64 = 0
+    while i < nb {
+        var st = sstate.child(body, i)
+        var call = pf_stmt_push(st)
+        if call >= 0 {
+            if tn >= 0 {
+                return -1  // 多条 push：否决
+            }
+            tn = call_arg(call, 0)
+            if tn < 0 || ast.s_tag(tn) != 6 {  // 裸变量
+                return -1
+            }
+            var vx = call_arg(call, 1)
+            if vx < 0 {
+                return -1
+            }
+            if len(find_var_refs(vx, interner.intern(sstate.name_str(tn)))) > 0 {
+                return -1
+            }
+        }
+        i = i + 1
+    }
+    if tn < 0 {
+        return -1
+    }
+    var tnid = interner.intern(sstate.name_str(tn))
+    if len(find_var_refs(cond, tnid)) > 0 {
+        return -1
+    }
+    i = 0
+    while i < nb {
+        var st2 = sstate.child(body, i)
+        if pf_stmt_push(st2) < 0 {
+            if len(find_var_refs(st2, tnid)) > 0 {
+                return -1  // 其它语句引用该表
+            }
+            if pf_has_call(st2) {
+                return -1  // 其它语句含调用：保守跳过（见 pf_has_call）
+            }
+        }
+        i = i + 1
+    }
+    return tn
+}
+
 pub func tig_stmt_b_106_While(id: i64) -> i64 {
     var tag = ast.s_tag(id)
         // While：children=[cond, body]。cond_br 回边 + 循环上下文
@@ -85,6 +183,45 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
             tig_clamp_act_enter()
         }
         loop_push(label, exit_blk, cond_blk)
+        // 单 push 循环快路径：循环前把表头 cap/data/len 提到局部槽。push 处若
+        // esc 判独占则改写局部槽、不碰表头；出循环回写 len。非独占表不使用槽
+        //（push 走原路径），也就不回写。
+        var pf_tn = pf_scan(cond, body)
+        var pf_t = -1
+        var pf_cap = -1
+        var pf_data = -1
+        var pf_len = -1
+        var pf_this_used: i64 = 0
+        var sv_pf_nid = g_pf_nid
+        var sv_pf_cap = g_pf_cap
+        var sv_pf_data = g_pf_data
+        var sv_pf_len = g_pf_len
+        var sv_pf_used = g_pf_used
+        if pf_tn >= 0 {
+            pf_t = tig_expr(pf_tn)
+            if pf_t < 0 {
+                return -1
+            }
+            var pfT64 = types.named(TK_I64)
+            var pfTS = types.named(TK_STR)
+            var pa1 = ir.new_inst(g_cur_block, 20, pfT64)
+            ir.add_operand(pa1, pfT64, 2)
+            pf_cap = ir.get_value(pa1)
+            s21_store(pf_cap, s21_load(s21_gep(pf_t, RT_TBL_OFF_CAP, true), pfT64), pfT64)
+            var pa2 = ir.new_inst(g_cur_block, 20, pfTS)
+            ir.add_operand(pa2, pfTS, 2)
+            pf_data = ir.get_value(pa2)
+            s21_store(pf_data, s21_load(s21_gep(pf_t, RT_TBL_OFF_DATA, true), pfTS), pfTS)
+            var pa3 = ir.new_inst(g_cur_block, 20, pfT64)
+            ir.add_operand(pa3, pfT64, 2)
+            pf_len = ir.get_value(pa3)
+            s21_store(pf_len, s21_load(s21_gep(pf_t, RT_TBL_OFF_LEN, true), pfT64), pfT64)
+            g_pf_nid = interner.intern(sstate.name_str(pf_tn))
+            g_pf_cap = pf_cap
+            g_pf_data = pf_data
+            g_pf_len = pf_len
+            g_pf_used = 0
+        }
         var b0 = ir.new_inst(g_cur_block, 30, -1)  // br cond
         ir.add_operand(b0, cond_blk, 1)
         // cond 块：条件 → body / exit（钳制时条件换成 iv < kend）
@@ -151,6 +288,15 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
             g_clamp_guard_form = sv_gform
             g_clamp_step = sv_step
         }
+        // 单 push 循环：记录本层是否实际走快路径，并恢复外层绑定。
+        if pf_tn >= 0 {
+            pf_this_used = g_pf_used
+            g_pf_nid = sv_pf_nid
+            g_pf_cap = sv_pf_cap
+            g_pf_data = sv_pf_data
+            g_pf_len = sv_pf_len
+            g_pf_used = sv_pf_used
+        }
         if kend >= 0 && !g_clamp_guard_form {
             // trip -= 步长（与体内末尾的 iv 自增同步，维持 trip = kend - iv）
             var tv1 = s21_load(tslot, types.named(TK_I64))
@@ -186,6 +332,11 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
             if drr2 < 0 {
                 return -1
             }
+        }
+        // 单 push 循环快路径收尾：本层实际用过局部 len 槽 → 回写表头（正常退出
+        // 与 break 都汇于 exit_blk；条件退出的语义等价）。未用过则表头本就正确。
+        if pf_this_used == 1 {
+            s21_store(s21_gep(pf_t, RT_TBL_OFF_LEN, true), s21_load(pf_len, types.named(TK_I64)), types.named(TK_I64))
         }
         // 提升候选在循环出口 build 回写 out 槽（break/条件 false 全部汇入
         // exit_blk → 任一出口都拿到最终拼接串；sb 登记同步移除）

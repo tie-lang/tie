@@ -130,6 +130,48 @@ func s21_table_push_ex(t: i64, elem_llvm_ty: i64, v: i64, excl: bool) {
     tl_void_2("tl_tbl$tbl_push", t21_ptri(t), t21_ptri(ir.get_value(slot)))
 }
 
+// 单 push 循环快路径（见 pf_scan）：cap/data 由循环外缓存，len 在局部槽内推进；
+// 仅当 len 用尽（需要增长）时先把 len 回写、走原 push 序列（增长 + 写 + 提交），
+// 再重载三槽。只在循环体是该表唯一写者（独占）时调用——否则别名会看到陈旧
+// 表头 len。语义与逐次 table_push 等价（扩容规则、len 提交、值写入相同）。
+func s21_table_push_fast(t: i64, elem_llvm_ty: i64, v: i64, bs: i64) {
+    var T64 = types.named(TK_I64)
+    var TSTR = types.named(TK_STR)
+    var capv = s21_load(g_pf_cap, T64)
+    var lenv = s21_load(g_pf_len, T64)
+    var room = tig_icmp_c(lenv, capv, 2)  // slt len, cap
+    var fb = ir.new_block(g_cur_func, interner.intern("pf.f"))
+    var sb = ir.new_block(g_cur_func, interner.intern("pf.s"))
+    var mg = ir.new_block(g_cur_func, interner.intern("pf.m"))
+    var cb = ir.new_inst(g_cur_block, 31, -1)
+    ir.add_operand(cb, room, 0)
+    ir.add_operand(cb, fb, 1)
+    ir.add_operand(cb, sb, 1)
+    // 快路径：data[len*bs] = v；len 槽 +1（不碰表头）
+    g_cur_block = fb
+    var data = s21_load(g_pf_data, TSTR)
+    var o = s21_bin(2, lenv, tig_int_lit(bs))
+    s21_store(s21_gep(data, o, false), v, elem_llvm_ty)
+    s21_store(g_pf_len, s21_bin(0, lenv, tig_int_lit(1)), T64)
+    var b1 = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(b1, mg, 1)
+    // 慢路径（冷）：先回写 len 供增长读取，走 out-of-line 的 tbl_push_nl
+    //（增长 + 写 + 提交 len；不把整段增长序列内联进循环体，避免代码膨胀
+    // 扰动周边热点布局），再重载三槽。
+    g_cur_block = sb
+    s21_store(s21_gep(t, RT_TBL_OFF_LEN, true), lenv, T64)
+    var slot = ir.new_inst(g_cur_block, 20, elem_llvm_ty)
+    ir.add_operand(slot, elem_llvm_ty, 2)
+    s21_store(ir.get_value(slot), v, elem_llvm_ty)
+    tl_void_2("tl_tbl$tbl_push_nl", t21_ptri(t), t21_ptri(ir.get_value(slot)))
+    s21_store(g_pf_cap, s21_load(s21_gep(t, RT_TBL_OFF_CAP, true), T64), T64)
+    s21_store(g_pf_data, s21_load(s21_gep(t, RT_TBL_OFF_DATA, true), TSTR), TSTR)
+    s21_store(g_pf_len, s21_load(s21_gep(t, RT_TBL_OFF_LEN, true), T64), T64)
+    var b2 = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(b2, mg, 1)
+    g_cur_block = mg
+}
+
 // 负下标统一裁决：i<0 属编程错误 → 运行时诊断（表 N 下标 N 越界），
 // 打印后 exit(1)（与「越界读必报错」的统一裁决对齐；负下标原为越界访存 UB、静默丢
 // 数据，现统一报错，不得静默也不得越界读/写）。noreturn；next_blk 供死 br 收尾
