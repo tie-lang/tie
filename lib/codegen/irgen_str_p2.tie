@@ -155,10 +155,27 @@ func s21_table_push_fast(t: i64, elem_llvm_ty: i64, v: i64, bs: i64) {
     s21_store(g_pf_len, s21_bin(0, lenv, tig_int_lit(1)), T64)
     var b1 = ir.new_inst(g_cur_block, 30, -1)
     ir.add_operand(b1, mg, 1)
-    // 慢路径（冷）：先回写 len 供增长读取，走 out-of-line 的 tbl_push_nl
-    //（增长 + 写 + 提交 len；不把整段增长序列内联进循环体，避免代码膨胀
-    // 扰动周边热点布局），再重载三槽。
+    // 慢路径（冷）：先判固定容量上限，再回写 len 供增长读取，走 out-of-line 的
+    // tbl_push_nl（增长 + 写 + 提交 len），最后重载三槽。
+    //
+    // 上限必须在**这条路上**判：grow 不读上限字段（见 lib/rt/src/tbl/tl_tbl_core.tie
+    // 的 grow 注释），tbl_push_nl 直接调 grow ⇒ 若不在此拦截，固定容量表在
+    // 单 push 循环里会静默扩容。进入慢路径意味着 len == cap，而固定表的上限恰等于
+    // cap（声明点 table_fix 把 cap 钉成 n），所以此处必然越限。
     g_cur_block = sb
+    var fixc = tl_i64_1("tl_tbl$tbl_fix_lim", t21_ptri(t))
+    var hasf = tig_icmp_c(fixc, tig_int_lit(0), 3)   // sgt fixc, 0
+    var okb = ir.new_block(g_cur_func, interner.intern("pf.g"))
+    var failb = ir.new_block(g_cur_func, interner.intern("pf.x"))
+    var cbh = ir.new_inst(g_cur_block, 31, -1)
+    ir.add_operand(cbh, hasf, 0)
+    ir.add_operand(cbh, failb, 1)
+    ir.add_operand(cbh, okb, 1)
+    g_cur_block = failb
+    tl_void_2("tie_fix_fail", lenv, fixc)   // 越界下标 = lenv（== cap == 上限）
+    var bf = ir.new_inst(g_cur_block, 30, -1)   // 失败入口不返回；死 br 收尾
+    ir.add_operand(bf, okb, 1)
+    g_cur_block = okb
     s21_store(s21_gep(t, RT_TBL_OFF_LEN, true), lenv, T64)
     var slot = ir.new_inst(g_cur_block, 20, elem_llvm_ty)
     ir.add_operand(slot, elem_llvm_ty, 2)
