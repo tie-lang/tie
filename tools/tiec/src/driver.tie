@@ -44,6 +44,9 @@ import "./tdzd.tie"
 // 诊断标号：error[E#####]/warning[W#####] 渲染（driver 打印入口）
 import "../../../lib/support/diag/diagcode.tie"
 import "../../../lib/support/diag/locale.tie"
+// 工具链自身诊断（CW/CE）：码由发射点显式给出，文案三层回落至内置英文。
+import "../../../lib/support/diag/selfcat.tie"
+import "../../../lib/support/diag/toolcontract.tie"
 import "/std/string.tie"
 import "../../../lib/front/context.tie"
 // #cfg 条件编译预处理（词法前按行裁剪；driver 读文件后、头部扫描/
@@ -88,6 +91,9 @@ unsafe extern fn clock() -> i64;
 // 直接用；形参按其 `i64` 调用，避免同一符号出现两种推导签名。
 
 // ==================== 全局 ====================
+// 原始语言标签：norm_lang 归一失败时记下（如 ja_JP.UTF-8 / POSIX 之外的未知值），
+// 供 driver 报 CW0003「无法识别的语言标签，改用默认语言」。归一成功时保持空串。
+pub var g_lang_raw: string = "";
 pub var g_input: string = "";
 pub var g_output: string = "";        // -o 指定（空 = 默认）
 pub var g_llvm_opt: i64 = 2;          // -l LLVM/clang 轴（g_llvm_set 显式时生效；p.9.20 双轴）
@@ -299,9 +305,33 @@ func main() -> i64 {
         if str_len(g_lib_root_cli) > 0 {
             locale.set_pack_dir(g_lib_root_cli + "/data/locale")
         }
-        var hx = locale.help_for(g_explain)
+        // CW/CE 的说明在编译进二进制的常量表里，不经语言包（理由见 selfcat 头注释：
+        // 这类诊断的触发场景本身就是环境不完整，读盘不可靠）。locale 层不能反向
+        // 依赖 selfcat（会成环），故分流放在这里。
+        var hx = ""
+        var is_tc = 0
+        if str_len(g_explain) >= 2 {
+            var pre = str.slice(g_explain, 0, 2)
+            if pre == "CW" || pre == "CE" {
+                is_tc = 1
+                if selfcat.known(g_explain) == 1 {
+                    // 查询模式没有现场值，槽位按「占位符本身」展示更诚实：
+                    // 把 <detail>/<lang> 换成该槽位代表什么，而不是留一个光秃秃的尖括号。
+                    hx = selfcat.render(g_explain, selfcat.slot_hints())
+                } else {
+                    hx = "未知的工具链诊断码 '" + g_explain + "'；用 --explain=CW0001 / --explain=CE0001 这类形式查询，CW0001–CW0012 与 CE0001–CE0018 均有说明。"
+                }
+            }
+        }
+        if is_tc == 0 {
+            hx = locale.help_for(g_explain)
+        }
         if diagcode.diag_json_enabled() != 0 {
             dbg_txt(diagcode.explain_json(g_explain, hx))
+        } else if is_tc == 1 {
+            // CW/CE 的渲染结果是一整块（自带尾换行）：按行送出去，
+            // 整块丢给 dbg_txt 会多出空行。
+            say_block(hx)
         } else {
             dbg_txt(hx)
         }
@@ -325,7 +355,15 @@ func main() -> i64 {
         return driver.run_compile_serve()
     }
     // 单编译单元执行体（服务模式同源；见 driver/unit.tie）
-    return driver.run_unit()
+    var rc = driver.run_unit()
+    // 工具链自身故障（CE）在交互式终端里等一次回车：双击运行或从没有控制台
+    // 的窗口启动时，进程一退出窗口就关，用户根本没机会看到排查方案。
+    // 只在真有 CE 时才等，且 should_pause 已排除脚本/CI（stdin 非终端）。
+    if rc != 0 && selfcat.ce_count() > 0 && selfcat.should_pause() == 1 {
+        dbg_txt("按回车键继续…")
+        var w = read_line()
+    }
+    return rc
 }
 
 

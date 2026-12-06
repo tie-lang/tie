@@ -1,0 +1,41 @@
+type tie<class>
+// lib/support/diag/toolcontract.tie —— 工具链内部「契约版本」
+// ============================================================
+// 目的：让「工具链里几个工具互不兼容」这件事**可被检测**，而不是靠猜。
+//
+// 为什么不能用现成的构建戳：`g_tiec_build_stamp` 是「编译器自身源码集指纹」，
+// 改一个注释就变。拿它判跨工具兼容性会把「重建过但契约没变」误判为不兼容，
+// 噪声大到没法用。跨工具的兼容性只取决于**双方约定的那几件事**有没有变：
+//   · trm-lite 的表句柄字段偏移与函数符号（codegen 直接 gep/load/store）
+//   · JIT 垫片的 ABI（既有做法：tj_abi_version() == 4）
+//   · 生成器与目录的文本形态（diagcodes / toolcodes 的键值形状）
+// 这些变了才叫不兼容。故本文件定义一组**小整数**，每个工具各自声明自己
+// 认哪个版本，加载时比对。
+//
+// 版本号怎么读：编码进**符号名**。trm-lite 导出 tl_contract_v3 这样的符号，
+// 编译器在 .a 的明文符号表里找它——不需要跑 nm、不需要执行二进制、不需要
+// 解析目标文件。找到 tl_contract_v3 即「这份 .a 认契约 3」；找不到任何
+// tl_contract_v* 即「这份 .a 太老，早于契约机制」。降级和升级两条路都能判。
+//
+// ⚠ 递增规则：只有当**上面列的那些约定真的变了**才递增。改了实现但符号
+// 与偏移不变，不递增——否则每天都在报不兼容。
+
+// trm-lite 表容器 / 运行时契约（当前 3）。
+// v1: 句柄字段 cap/len/data/esz/rc/lock/fix 的偏移定型
+// v2: table<T, N, fixed> 的 fix 字段（RT_TBL_OFF_FIX = 16）与 tbl_fix_lim
+// v3: 批量原语（tl_tbl$*_batch）与 slice 入口定型
+pub const CONTRACT_TRM: i64 = 3;
+
+// LLVM-C 垫片 ABI（与 lib/jit/llvmc.tie 的 tj_abi_version 对齐，那边是 4）。
+pub const CONTRACT_JIT: i64 = 4;
+
+// 诊断目录文本形态（diagcodes / toolcodes 的键值形状）。
+// v1: "<码>.<字段>" 扁平键值 + steps 用 US(0x1f) 连接的 td 形态
+pub const CONTRACT_DIAG: i64 = 1;
+
+// 把契约版本编码成 trm-lite 应导出的符号名（供生成与检测两侧共用）。
+// 符号名带命名空间前缀：trm-lite 的 contract_v3 声明在 namespace tl_tbl 内，
+// 编译后符号是 tl_tbl$contract_v3。检测方按此串搜归档明文。
+pub func trm_symbol(v: i64) -> string {
+    return "tl_tbl$contract_v" + to_string(v);
+}

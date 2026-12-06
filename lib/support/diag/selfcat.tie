@@ -1,0 +1,310 @@
+type tie<class>
+// lib/support/diag/selfcat.tie —— 工具链自身诊断（CW / CE）的渲染层
+// ============================================================
+// 与 diagcode.tie 的分工：
+//   · diagcode 管 E/W —— 「你的代码/输入有问题」，码由消息文本反查；
+//   · selfcat  管 CW/CE —— 「工具链自己出问题」，码由调用点**显式给出**
+//     （工具链问题的归属是代码位置决定的，不靠文本匹配，那样必错）。
+//
+// 为什么 CW/CE 必须是显式码：同一条消息字面在不同层归属完全不同。例如
+// 「导入文件 'x' 解析失败」是用户代码错（E），而「函数 f 参数类型解析失败」
+// 是 codegen 自己没兜住（CE）。按文本猜必然把两者归错，只能由发射点决定。
+//
+// ---- 码形态 ----
+// CW + 四位数字（降级：产物仍正确，继续编译，退出码不受影响）
+// CE + 四位数字（致命：产物不可信或产不出，立即终止）
+// 六位总宽，与 E00001 / W00001 同宽 ⇒ 脚本正则只需改字符类。
+//
+// ---- 三层文案回落（CE 场景下必须成立）----
+//   1) data/locale/<lang>.td      —— 正常路径
+//   2) data/locale/en-US.td       —— 当前语言缺包
+//   3) toolcat.gen.tie 内置英文   —— 盘上什么都没有（exe 被拷走、发行包缺 data/）
+// 第 3 层是根本：CE 的触发场景本身就是「环境不完整」，运行时读盘不可靠，
+// 所以最终兜底必须是编译进二进制的常量。toolcat.gen.tie 由
+// tools/tiec/scripts/gen-toolcodes.tie 从 data/locale/toolcodes.td 生成。
+//
+// ---- 输出形态（用户定稿）----
+//   前几行：码 + 消息
+//   后面：排查区（原因 / 排查步骤 / 常见成因），整体缩进两格
+// 首行仍以 error[ / warning[ 起头 ⇒ `^error\[` / `^warning\[` 的逐行解析
+// 契约不变，多行部分不会被误认成新的诊断。
+
+import "./toolcat.gen.tie"
+import "./locale.tie"
+import "/std/string.tie" as str
+
+// CRT 的终端判定（0 = stdin，1 = stdout）。与 tools/tshell/src/core/term.tie
+// 同一符号，Windows 与 Linux 的 CRT 都提供 isatty。
+unsafe extern fn isatty(fd: i32) -> i32;
+
+// --- 计数：CW 与 CE 分别记；driver 据此决定退出码与汇总行 ---
+var g_cw_count: i64 = 0;
+var g_ce_count: i64 = 0;
+// 是否已经把「工具链诊断」小标题打过（同一次运行只打一次，避免刷屏）
+var g_banner_done: bool = false;
+
+namespace selfcat;
+
+// 取第 i 条诊断的中文/英文段。zh=1 取中文，0 取英文。
+// 内置表两种语言都有，所以这里永远有值——这是三层回落的地板。
+func tc_name(i: i64, zh: i64) -> string {
+    if zh != 0 {
+        return toolcat.name_zh(i)
+    }
+    return toolcat.name_en(i)
+}
+func tc_cause(i: i64, zh: i64) -> string {
+    if zh != 0 {
+        return toolcat.cause_zh(i)
+    }
+    return toolcat.cause_en(i)
+}
+func tc_common(i: i64, zh: i64) -> string {
+    if zh != 0 {
+        return toolcat.common_zh(i)
+    }
+    return toolcat.common_en(i)
+}
+func tc_step(i: i64, k: i64, zh: i64) -> string {
+    if zh != 0 {
+        return toolcat.step(i, k, true)
+    }
+    return toolcat.step(i, k, false)
+}
+func tc_step_count(i: i64, zh: i64) -> i64 {
+    if zh != 0 {
+        return toolcat.step_count(i, true)
+    }
+    return toolcat.step_count(i, false)
+}
+
+// 当前该用中文还是英文？语言是 zh-CN / zh-TW 就用中文段，其余一律英文。
+// 注意这里**不查**语言包是否存在：内置表自带两种语言，不需要盘上文件。
+func want_zh() -> i64 {
+    var l = diagcode.cur_lang()
+    if l == "zh-CN" || l == "zh-TW" {
+        return 1
+    }
+    return 0
+}
+
+// 把模板里的 <名字> 占位符换成实参（字面替换，不转义）。
+func fill(t: string, k: string, v: string) -> string {
+    var out = ""
+    var n = str_len(t)
+    var i = 0
+    var pat = "<" + k + ">"
+    var m = str_len(pat)
+    while i < n {
+        if i + m <= n && str.slice(t, i, i + m) == pat {
+            out = out + v
+            i = i + m
+        } else {
+            out = out + str_char(t, i)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// 按扁平键值对逐个填槽：args = [k0, v0, k1, v1, …]。
+// 为什么要一对一对传，而不是固定的 (tool, path, lang) 三个参数：码表里的槽位
+// 是按各码实际需要写的（CW0001 要 <dir>+<lang>，CE0001 要 <lib-root>，
+// CW0006 只要 <detail>），固定的形参列表总有码用不上或不够用。
+// 提供几个就用几个，没提供的槽位原样留着 —— 看得见漏填，好过静默少信息。
+func fill_all(t: string, args: table<string>) -> string {
+    var out = t
+    var n = len(args)
+    var i = 0
+    while i + 1 < n {
+        out = fill(out, args[i], args[i + 1])
+        i = i + 2
+    }
+    return out
+}
+
+// 缩进：给多行块加两格前缀。返回 "  已缩进文本"（含前置换行）。
+func indented(s: string) -> string {
+    var out = ""
+    var n = str_len(s)
+    var i = 0
+    while i < n {
+        out = out + str_char(s, i)
+        if str_char(s, i) == "\n" {
+            out = out + "  "
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// 渲染一个 CW/CE 块。
+//   cd:   完整码（如 "CE0001"）
+//   args: 槽位填充值，扁平键值对（k0,v0, k1,v1, …）。按出现顺序逐个替换
+//         <k>；未提供的槽位保持原样（宁可显示出 <x> 让人看见漏填，
+//         也不要静默吞掉——静默吞掉会让「原因」读起来像句子但少了关键信息）。
+// 返回完整文本（含末尾换行）。**永不返回空串**——内置表是地板。
+pub func render(cd: string, args: table<string>) -> string {
+    var i = toolcat.idx(cd)
+    var zh = want_zh()
+    var sb = string_builder()
+    if i < 0 {
+        // 码没登记：这是工具链自身的登记错误。不静默、也不装死——
+        // 打一条明确的内部不一致，并把码原样给出（便于定位漏登记）。
+        sb_append(sb, "error[CE9999] @0:0: 工具链诊断码未登记：")
+        sb_append(sb, cd)
+        sb_append(sb, "\n  该码在 toolcat.gen.tie 里不存在，说明生成器与源码脱节。\n")
+        sb_append(sb, "  排查：重跑 tools/tiec/scripts/gen-toolcodes.tie 并重建编译器。\n")
+        return sb_build(sb)
+    }
+    var is_err = str.slice(cd, 0, 2) == "CE"
+    var nm = fill_all(tc_name(i, zh), args)
+    var cause = fill_all(tc_cause(i, zh), args)
+    var common = fill_all(tc_common(i, zh), args)
+    // ---- 首行：码 + 名称（保持既有单行骨架）----
+    if is_err {
+        sb_append(sb, "error[")
+    } else {
+        sb_append(sb, "warning[")
+    }
+    sb_append(sb, cd)
+    sb_append(sb, "] @0:0: ")
+    sb_append(sb, nm)
+    sb_append(sb, "\n")
+    // ---- 后面：排查区 ----
+    // 标签跟正文语言一致：英文正文配中文标签会中英混排，读起来别扭。
+    if str_len(cause) > 0 {
+        sb_append(sb, zh != 0 ? "  原因：" : "  Cause: ")
+        sb_append(sb, cause)
+        sb_append(sb, "\n")
+    }
+    var sc = tc_step_count(i, zh)
+    if sc > 0 {
+        sb_append(sb, zh != 0 ? "  排查：\n" : "  Try:\n")
+        var k: i64 = 0
+        while k < sc {
+            sb_append(sb, "    ")
+            sb_append(sb, to_string(k + 1))
+            sb_append(sb, ") ")
+            // 步骤也要填槽：CE0001 的步骤里就有 <lib-root>，漏填会把路径写成字面量。
+            sb_append(sb, fill_all(tc_step(i, k, zh), args))
+            sb_append(sb, "\n")
+            k = k + 1
+        }
+    }
+    if str_len(common) > 0 {
+        sb_append(sb, zh != 0 ? "  常见：" : "  Common: ")
+        sb_append(sb, common)
+        sb_append(sb, "\n")
+    }
+    return sb_build(sb)
+}
+
+// 发一条 CW（工具链降级，继续编译）。args 是扁平槽位键值对，可为空表。
+// **只计数并返回文本**，由调用方决定写到哪里：库层不能假设 stdout 可用
+// ——driver 有 --tink 帧流、--serve-compile 捕获等多种输出通道，把人读文本
+// 一律改道；库层直接 println 会污染帧流。故本函数返回字符串，不打印。
+pub func warn(cd: string, args: table<string>) -> string {
+    g_cw_count = g_cw_count + 1
+    return render(cd, args)
+}
+
+// 发一条 CE（工具链故障）。同样只计数并返回文本。
+// 终止由调用方负责（不同调用点收尾动作不同：清临时文件、等回车、设退出码）。
+pub func error(cd: string, args: table<string>) -> string {
+    g_ce_count = g_ce_count + 1
+    return render(cd, args)
+}
+
+// 单槽位的便捷形式：绝大多数码只有一个现场值（多数是文件路径）。
+pub func warn1(cd: string, k: string, v: string) -> string {
+    var a: table<string> = []
+    table_push(a, k)
+    table_push(a, v)
+    return warn(cd, a)
+}
+
+// 双槽位的便捷形式（如 CW0003 的 <lang> 与 <tag>，CW0001 的 <dir> 与 <lang>）。
+pub func warn2(cd: string, k1: string, v1: string, k2: string, v2: string) -> string {
+    var a: table<string> = []
+    table_push(a, k1)
+    table_push(a, v1)
+    table_push(a, k2)
+    table_push(a, v2)
+    return warn(cd, a)
+}
+
+// CE 的单槽位便捷形式。
+pub func error1(cd: string, k: string, v: string) -> string {
+    var a: table<string> = []
+    table_push(a, k)
+    table_push(a, v)
+    return error(cd, a)
+}
+
+// CE 终止前是否该等一次回车？判据刻意保守——只要不是明确的交互式终端
+// 就不暂停，否则 `make` 会被永久卡死。
+//   · TIEC_NO_PAUSE 存在 → 不暂停（脚本/CI 显式声明）
+//   · stdin 或 stdout 任一不是终端 → 不暂停
+// 为什么要同时看两个：Windows 的 CRT isatty 对 /dev/null 会返回真（实测），
+// 只看 stdin 会把「重定向了输入但输出到终端」的批处理也判成交互式。加上
+// stdout 这条后，真正的双击启动（三者同为控制台）仍成立，而重定向场景被排除。
+// 只做判定，不读、不打印：交互动作属调用方（driver 知道该往哪个通道写）。
+pub func should_pause() -> i64 {
+    if str_len(get_env("TIEC_NO_PAUSE")) > 0 {
+        return 0
+    }
+    var tin: i64 = 0
+    var tout: i64 = 0
+    unsafe {
+        tin = isatty(0)
+        tout = isatty(1)
+    }
+    if tin == 0 || tout == 0 {
+        return 0
+    }
+    return 1
+}
+
+// 查询模式（--explain）用的槽位提示：把各槽位名换成一个可读的中文/英文说明，
+// 而不是留个光秃秃的 <detail>。真实报错时由调用点填真值，这里只在「没有现场」
+// 的查询场景使用，告诉读者该槽位代表什么。
+pub func slot_hints() -> table<string> {
+    var a: table<string> = []
+    var zh = want_zh()
+    table_push(a, "detail")
+    table_push(a, zh != 0 ? "此处为现场值，即涉及的库或工具的路径" : "the path of the library or tool involved")
+    table_push(a, "tool")
+    table_push(a, zh != 0 ? "外部工具名，如 clang / opt / llvm-ar" : "the external tool name, e.g. clang / opt / llvm-ar")
+    table_push(a, "dir")
+    table_push(a, zh != 0 ? "此处为相关目录" : "the directory involved")
+    table_push(a, "lang")
+    table_push(a, zh != 0 ? "此处为语言标签" : "the language tag")
+    table_push(a, "tag")
+    table_push(a, zh != 0 ? "此处为版本号或标签" : "the version or tag")
+    return a
+}
+
+// 这个码在码表里存不存在？--explain 用它区分「码没登记」与「文案查不到」。
+pub func known(cd: string) -> i64 {
+    if toolcat.idx(cd) >= 0 {
+        return 1
+    }
+    return 0
+}
+
+// CW 计数（driver 用于汇总行）。
+pub func cw_count() -> i64 {
+    return g_cw_count
+}
+// CE 计数。
+pub func ce_count() -> i64 {
+    return g_ce_count
+}
+// 是否发生过工具链故障（driver 据此定退出码）。
+pub func had_error() -> i64 {
+    if g_ce_count > 0 {
+        return 1
+    }
+    return 0
+}

@@ -1,0 +1,541 @@
+type tie<logic>
+// tools/tiec/scripts/gen-toolcodes.tie —— 工具链诊断目录生成器
+// ============================================================
+// 读 data/locale/toolcodes.td（可编辑的文案源，键形如 "CE0001.cause"），
+// 产出 lib/support/diag/toolcat.gen.tie（编进二进制的常量表）。
+//
+// 为什么绕这一道：CW/CE 的适用场景本身就是「环境不完整」（exe 被拷走、
+// data/ 缺失、容器只挂二进制）。这种时候运行时读任何 .td 都可能失败，所以
+// 运行时**必须**用编译进二进制的常量。但常量不能手写——四段文案分散在
+// 两处必然漂移，故把可编辑源单独放，由本生成器单向同步。
+//
+// 步骤段（steps）用「偏移 + 计数 + 扁平表」编码，不拼分隔符：
+// 拼分隔符要么选一个正文里可能出现的字符（危险），要么做转义（易错）；
+// 扁平表直接绕开这个问题。
+//
+// 校验（不通过即非零退出，不产出半成品）：
+//   1. 码形态必须是 CW/CE 后跟四位数字（六位总宽，与 E00001/W00001 同宽）；
+//   2. 每个码的 name / cause / steps / common 四段双语齐全；
+//   3. steps 至少一条。
+//
+// 用法：
+//   tiec tools/tiec/scripts/gen-toolcodes.tie -o /tmp/gen-toolcodes.exe
+//   /tmp/gen-toolcodes.exe <RepoRoot>
+
+import "/std/fs.tie"
+import "/std/args.tie"
+
+var g_root: string = ""
+// 统一按「码」分组：codes 按首次出现顺序，其余为平行表。
+var g_codes: table<string>
+var g_name_en: table<string>
+var g_name_zh: table<string>
+var g_cause_en: table<string>
+var g_cause_zh: table<string>
+var g_common_en: table<string>
+var g_common_zh: table<string>
+// 步骤：扁平表 + 每码的 (偏移, 条数)
+var g_steps_en: table<string>
+var g_steps_zh: table<string>
+var g_off_en: table<i64>
+var g_off_zh: table<i64>
+var g_cnt_en: table<i64>
+var g_cnt_zh: table<i64>
+
+var g_err: table<string>
+
+// ---------- 字节级工具 ----------
+func t_slice(immut s: string, a: i64, b: i64) -> string {
+    var sb = string_builder()
+    var i: i64 = a
+    while i < b {
+        sb_append_byte(sb, str_byte(s, i))
+        i = i + 1
+    }
+    return sb_build(sb)
+}
+
+func t_find(immut s: string, immut sub: string, from: i64) -> i64 {
+    var n: i64 = len(s)
+    var m: i64 = len(sub)
+    if m == 0 {
+        return from
+    }
+    var i: i64 = from
+    while i <= n - m {
+        var j: i64 = 0
+        var matched: bool = true
+        while j < m && matched {
+            if str_byte(s, i + j) != str_byte(sub, j) {
+                matched = false
+            }
+            j = j + 1
+        }
+        if matched {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+func t_ws(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+// 从 i 处的 '"' 起读一个字符串字面量的**值**，处理 \\ \" \n \t \r 与 \u001f。
+// 成功返回结束引号之后的下标，失败 -1；读到的值由调用方从 out 取（ref 只支持表）。
+func t_read_str(immut s: string, i: i64, ref out: table<string>) -> i64 {
+    var n: i64 = len(s)
+    if i >= n || str_byte(s, i) != 34 {
+        return -1
+    }
+    var sb = string_builder()
+    var j: i64 = i + 1
+    while j < n {
+        var c = str_byte(s, j)
+        if c == 34 {
+            out[0] = sb_build(sb)
+            return j + 1
+        }
+        if c == 92 {
+            j = j + 1
+            if j >= n {
+                return -1
+            }
+            var e = str_byte(s, j)
+            if e == 110 {
+                sb_append_byte(sb, 10)
+            } else if e == 116 {
+                sb_append_byte(sb, 9)
+            } else if e == 114 {
+                sb_append_byte(sb, 13)
+            } else if e == 34 {
+                sb_append_byte(sb, 34)
+            } else if e == 92 {
+                sb_append_byte(sb, 92)
+            } else if e == 117 {
+                // \uXXXX：只支持 \u001f（步骤分隔符），其余原样保留以便体面报错
+                if j + 4 < n {
+                    var h1 = t_hex(str_byte(s, j + 1))
+                    var h2 = t_hex(str_byte(s, j + 2))
+                    var h3 = t_hex(str_byte(s, j + 3))
+                    var h4 = t_hex(str_byte(s, j + 4))
+                    if h1 >= 0 && h2 >= 0 && h3 >= 0 && h4 >= 0 {
+                        var v = h1 * 4096 + h2 * 256 + h3 * 16 + h4
+                        if v == 31 {
+                            sb_append_byte(sb, 31)
+                            j = j + 4
+                        } else {
+                            sb_append_byte(sb, 92)
+                            sb_append_byte(sb, 117)
+                        }
+                    } else {
+                        sb_append_byte(sb, 92)
+                        sb_append_byte(sb, 117)
+                    }
+                } else {
+                    sb_append_byte(sb, 92)
+                    sb_append_byte(sb, 117)
+                }
+            } else {
+                sb_append_byte(sb, e)
+            }
+            j = j + 1
+            continue
+        }
+        sb_append_byte(sb, c)
+        j = j + 1
+    }
+    return -1
+}
+
+func t_hex(b: i64) -> i64 {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55
+    }
+    return -1
+}
+
+// 码形态：CW 或 CE 后跟四位数字。
+func t_valid_code(immut cd: string) -> bool {
+    if len(cd) != 6 {
+        return false
+    }
+    if !(str_byte(cd, 0) == 67) {
+        return false
+    }
+    var c1 = str_byte(cd, 1)
+    if c1 != 87 && c1 != 69 {
+        return false
+    }
+    var i: i64 = 2
+    while i < 6 {
+        var b = str_byte(cd, i)
+        if b < 48 || b > 57 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// 在 g_codes 里查下标；无则 -1。
+func t_code_idx(immut cd: string) -> i64 {
+    var i: i64 = 0
+    while i < len(g_codes) {
+        if g_codes[i] == cd {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// 新登记的码：所有字段先占位空串 / 空步骤。
+// 返回新下标。
+func t_code_add(immut cd: string) -> i64 {
+    var idx = len(g_codes)
+    table_push(g_codes, cd)
+    table_push(g_name_en, "")
+    table_push(g_name_zh, "")
+    table_push(g_cause_en, "")
+    table_push(g_cause_zh, "")
+    table_push(g_common_en, "")
+    table_push(g_common_zh, "")
+    table_push(g_off_en, len(g_steps_en))
+    table_push(g_off_zh, len(g_steps_zh))
+    table_push(g_cnt_en, 0)
+    table_push(g_cnt_zh, 0)
+    return idx
+}
+
+// 把一行 steps 值按 US(0x1f) 切成若干条追加到 steps 表，并记条数。
+func t_add_steps(immut v: string, ref steps: table<string>, ref cnt: table<i64>, idx: i64) {
+    var n = len(v)
+    var start: i64 = 0
+    var i: i64 = 0
+    var c: i64 = 0
+    while i <= n {
+        if i == n || str_byte(v, i) == 31 {
+            table_push(steps, t_slice(v, start, i))
+            c = c + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    cnt[idx] = c
+}
+
+// ---------- 解析 toolcodes.td ----------
+func t_parse(immut txt: string) {
+    var n = len(txt)
+    var i: i64 = 0
+    // 定位第一个 '['（跳过头部声明与注释）
+    while i < n && str_byte(txt, i) != 91 {
+        i = i + 1
+    }
+    if i >= n {
+        table_push(g_err, "toolcodes.td 里找不到表字面量的 '['")
+        return
+    }
+    i = i + 1
+    while i < n {
+        // 跳过空白、逗号与 // 注释
+        var moved: bool = true
+        while moved && i < n {
+            moved = false
+            while i < n && (t_ws(str_byte(txt, i)) || str_byte(txt, i) == 44) {
+                i = i + 1
+                moved = true
+            }
+            if i + 1 < n && str_byte(txt, i) == 47 && str_byte(txt, i + 1) == 47 {
+                while i < n && str_byte(txt, i) != 10 {
+                    i = i + 1
+                }
+                moved = true
+            }
+        }
+        if i >= n || str_byte(txt, i) == 93 {
+            break
+        }
+        var kbuf: table<string> = table_new_string()
+        table_push(kbuf, "")
+        var k2 = t_read_str(txt, i, kbuf)
+        if k2 < 0 {
+            table_push(g_err, "toolcodes.td 第 " + to_string(i) + " 字节处键不是字符串")
+            return
+        }
+        var key = kbuf[0]
+        i = k2
+        while i < n && t_ws(str_byte(txt, i)) {
+            i = i + 1
+        }
+        if i >= n || str_byte(txt, i) != 58 {
+            table_push(g_err, "toolcodes.td 键 '" + key + "' 后缺冒号")
+            return
+        }
+        i = i + 1
+        while i < n && t_ws(str_byte(txt, i)) {
+            i = i + 1
+        }
+        var vbuf: table<string> = table_new_string()
+        table_push(vbuf, "")
+        var v2 = t_read_str(txt, i, vbuf)
+        if v2 < 0 {
+            table_push(g_err, "toolcodes.td 键 '" + key + "' 的值不是字符串")
+            return
+        }
+        var val = vbuf[0]
+        i = v2
+        t_put(key, val)
+    }
+}
+
+// 一条键值落位。
+func t_put(immut key: string, immut val: string) {
+    var dot = t_find(key, ".", 0)
+    if dot <= 0 {
+        table_push(g_err, "toolcodes.td 键 '" + key + "' 缺 '<码>.' 前缀")
+        return
+    }
+    var cd = t_slice(key, 0, dot)
+    var field = t_slice(key, dot + 1, len(key))
+    if !t_valid_code(cd) {
+        table_push(g_err, "码 '" + cd + "' 形态非法（应为 CW/CE + 四位数字）")
+        return
+    }
+    var idx = t_code_idx(cd)
+    if idx < 0 {
+        idx = t_code_add(cd)
+    }
+    if field == "name" {
+        g_name_en[idx] = val
+    } else if field == "name.zh" {
+        g_name_zh[idx] = val
+    } else if field == "cause" {
+        g_cause_en[idx] = val
+    } else if field == "cause.zh" {
+        g_cause_zh[idx] = val
+    } else if field == "common" {
+        g_common_en[idx] = val
+    } else if field == "common.zh" {
+        g_common_zh[idx] = val
+    } else if field == "steps" {
+        t_add_steps(val, g_steps_en, g_cnt_en, idx)
+    } else if field == "steps.zh" {
+        t_add_steps(val, g_steps_zh, g_cnt_zh, idx)
+    } else {
+        table_push(g_err, "码 '" + cd + "' 有未知字段 '" + field + "'")
+    }
+}
+
+// ---------- 校验 ----------
+func t_validate() {
+    var i: i64 = 0
+    while i < len(g_codes) {
+        var cd = g_codes[i]
+        if len(g_name_en[i]) == 0 {
+            table_push(g_err, cd + " 缺 name（英文短名必填）")
+        }
+        if len(g_name_zh[i]) == 0 {
+            table_push(g_err, cd + " 缺 name.zh")
+        }
+        if len(g_cause_en[i]) == 0 {
+            table_push(g_err, cd + " 缺 cause（英文原因必填）")
+        }
+        if len(g_cause_zh[i]) == 0 {
+            table_push(g_err, cd + " 缺 cause.zh")
+        }
+        if len(g_common_en[i]) == 0 {
+            table_push(g_err, cd + " 缺 common（英文常见成因必填）")
+        }
+        if len(g_common_zh[i]) == 0 {
+            table_push(g_err, cd + " 缺 common.zh")
+        }
+        if g_cnt_en[i] < 1 {
+            table_push(g_err, cd + " 缺 steps（至少一条排查步骤）")
+        }
+        if g_cnt_zh[i] < 1 {
+            table_push(g_err, cd + " 缺 steps.zh")
+        }
+        i = i + 1
+    }
+}
+
+// ---------- 输出 ----------
+// tie 字符串字面量转义：反斜杠与双引号。
+func t_esc(immut s: string) -> string {
+    var sb = string_builder()
+    var i: i64 = 0
+    while i < len(s) {
+        var b = str_byte(s, i)
+        if b == 92 {
+            sb_append(sb, "\\\\")
+        } else if b == 34 {
+            sb_append(sb, "\\\"")
+        } else {
+            sb_append_byte(sb, b)
+        }
+        i = i + 1
+    }
+    return sb_build(sb)
+}
+
+func t_gen() {
+    var sb = string_builder()
+    sb_append(sb, "type tie<class>\n")
+    sb_append(sb, "// lib/support/diag/toolcat.gen.tie —— 工具链诊断目录（生成文件，勿手改）\n")
+    sb_append(sb, "// 生成：tools/tiec/scripts/gen-toolcodes.tie；源：data/locale/toolcodes.td。\n")
+    sb_append(sb, "// 共 " + to_string(len(g_codes)) + " 条（CW " + to_string(t_count(87)) +
+        " / CE " + to_string(t_count(69)) + "）。\n")
+    sb_append(sb, "// 码形态：CW/CE + 四位数字（六位总宽，与 E00001/W00001 同宽）。\n")
+    sb_append(sb, "// 本文件的文案编进二进制，不读盘 —— CW/CE 的适用场景就是盘上文件缺失。\n")
+    sb_append(sb, "var tc_codes: table<string>\n")
+    sb_append(sb, "var tc_name_en: table<string>\n")
+    sb_append(sb, "var tc_name_zh: table<string>\n")
+    sb_append(sb, "var tc_cause_en: table<string>\n")
+    sb_append(sb, "var tc_cause_zh: table<string>\n")
+    sb_append(sb, "var tc_common_en: table<string>\n")
+    sb_append(sb, "var tc_common_zh: table<string>\n")
+    sb_append(sb, "var tc_steps_en: table<string>\n")
+    sb_append(sb, "var tc_steps_zh: table<string>\n")
+    sb_append(sb, "var tc_off_en: table<i64>\n")
+    sb_append(sb, "var tc_off_zh: table<i64>\n")
+    sb_append(sb, "var tc_cnt_en: table<i64>\n")
+    sb_append(sb, "var tc_cnt_zh: table<i64>\n")
+    sb_append(sb, "namespace toolcat {\n")
+    sb_append(sb, "pub func ensure() {\n")
+    sb_append(sb, "    if len(tc_codes) > 0 {\n")
+    sb_append(sb, "        return\n")
+    sb_append(sb, "    }\n")
+    sb_append(sb, "    tc_codes = table_new_string()\n")
+    sb_append(sb, "    tc_name_en = table_new_string()\n")
+    sb_append(sb, "    tc_name_zh = table_new_string()\n")
+    sb_append(sb, "    tc_cause_en = table_new_string()\n")
+    sb_append(sb, "    tc_cause_zh = table_new_string()\n")
+    sb_append(sb, "    tc_common_en = table_new_string()\n")
+    sb_append(sb, "    tc_common_zh = table_new_string()\n")
+    sb_append(sb, "    tc_steps_en = table_new_string()\n")
+    sb_append(sb, "    tc_steps_zh = table_new_string()\n")
+    sb_append(sb, "    tc_off_en = table_new_i64()\n")
+    sb_append(sb, "    tc_off_zh = table_new_i64()\n")
+    sb_append(sb, "    tc_cnt_en = table_new_i64()\n")
+    sb_append(sb, "    tc_cnt_zh = table_new_i64()\n")
+    var i: i64 = 0
+    while i < len(g_codes) {
+        sb_append(sb, "    table_push(tc_codes, \"" + g_codes[i] + "\")\n")
+        sb_append(sb, "    table_push(tc_name_en, \"" + t_esc(g_name_en[i]) + "\")\n")
+        sb_append(sb, "    table_push(tc_name_zh, \"" + t_esc(g_name_zh[i]) + "\")\n")
+        sb_append(sb, "    table_push(tc_cause_en, \"" + t_esc(g_cause_en[i]) + "\")\n")
+        sb_append(sb, "    table_push(tc_cause_zh, \"" + t_esc(g_cause_zh[i]) + "\")\n")
+        sb_append(sb, "    table_push(tc_common_en, \"" + t_esc(g_common_en[i]) + "\")\n")
+        sb_append(sb, "    table_push(tc_common_zh, \"" + t_esc(g_common_zh[i]) + "\")\n")
+        sb_append(sb, "    table_push(tc_off_en, " + to_string(g_off_en[i]) + ")\n")
+        sb_append(sb, "    table_push(tc_off_zh, " + to_string(g_off_zh[i]) + ")\n")
+        sb_append(sb, "    table_push(tc_cnt_en, " + to_string(g_cnt_en[i]) + ")\n")
+        sb_append(sb, "    table_push(tc_cnt_zh, " + to_string(g_cnt_zh[i]) + ")\n")
+        i = i + 1
+    }
+    // 步骤扁平表
+    i = 0
+    while i < len(g_steps_en) {
+        sb_append(sb, "    table_push(tc_steps_en, \"" + t_esc(g_steps_en[i]) + "\")\n")
+        i = i + 1
+    }
+    i = 0
+    while i < len(g_steps_zh) {
+        sb_append(sb, "    table_push(tc_steps_zh, \"" + t_esc(g_steps_zh[i]) + "\")\n")
+        i = i + 1
+    }
+    sb_append(sb, "}\n")
+    sb_append(sb, "pub func count() -> i64 { ensure(); return len(tc_codes) }\n")
+    sb_append(sb, "pub func code_at(i: i64) -> string { ensure(); return tc_codes[i] }\n")
+    sb_append(sb, "pub func idx(cd: string) -> i64 {\n")
+    sb_append(sb, "    ensure()\n")
+    sb_append(sb, "    var i: i64 = 0\n")
+    sb_append(sb, "    while i < len(tc_codes) {\n")
+    sb_append(sb, "        if tc_codes[i] == cd { return i }\n")
+    sb_append(sb, "        i = i + 1\n")
+    sb_append(sb, "    }\n")
+    sb_append(sb, "    return -1\n")
+    sb_append(sb, "}\n")
+    sb_append(sb, "pub func name_en(i: i64) -> string { ensure(); return tc_name_en[i] }\n")
+    sb_append(sb, "pub func name_zh(i: i64) -> string { ensure(); return tc_name_zh[i] }\n")
+    sb_append(sb, "pub func cause_en(i: i64) -> string { ensure(); return tc_cause_en[i] }\n")
+    sb_append(sb, "pub func cause_zh(i: i64) -> string { ensure(); return tc_cause_zh[i] }\n")
+    sb_append(sb, "pub func common_en(i: i64) -> string { ensure(); return tc_common_en[i] }\n")
+    sb_append(sb, "pub func common_zh(i: i64) -> string { ensure(); return tc_common_zh[i] }\n")
+    sb_append(sb, "pub func step_count(i: i64, zh: bool) -> i64 {\n")
+    sb_append(sb, "    ensure()\n")
+    sb_append(sb, "    if zh { return tc_cnt_zh[i] }\n")
+    sb_append(sb, "    return tc_cnt_en[i]\n")
+    sb_append(sb, "}\n")
+    sb_append(sb, "pub func step(i: i64, k: i64, zh: bool) -> string {\n")
+    sb_append(sb, "    ensure()\n")
+    sb_append(sb, "    if zh { return tc_steps_zh[tc_off_zh[i] + k] }\n")
+    sb_append(sb, "    return tc_steps_en[tc_off_en[i] + k]\n")
+    sb_append(sb, "}\n")
+    sb_append(sb, "}\n")
+    file_write(g_root + "\\lib\\support\\diag\\toolcat.gen.tie", sb_build(sb))
+}
+
+func t_count(severity: i64) -> i64 {
+    var i: i64 = 0
+    var c: i64 = 0
+    while i < len(g_codes) {
+        if str_byte(g_codes[i], 1) == severity {
+            c = c + 1
+        }
+        i = i + 1
+    }
+    return c
+}
+
+func main() -> i64 {
+    if args.count() > 0 {
+        g_root = args.get(0)
+    } else {
+        g_root = "."
+    }
+    g_codes = table_new_string()
+    g_name_en = table_new_string()
+    g_name_zh = table_new_string()
+    g_cause_en = table_new_string()
+    g_cause_zh = table_new_string()
+    g_common_en = table_new_string()
+    g_common_zh = table_new_string()
+    g_steps_en = table_new_string()
+    g_steps_zh = table_new_string()
+    g_off_en = table_new_i64()
+    g_off_zh = table_new_i64()
+    g_cnt_en = table_new_i64()
+    g_cnt_zh = table_new_i64()
+    g_err = table_new_string()
+
+    var src_path = g_root + "\\data\\locale\\toolcodes.td"
+    if !file_exists(src_path) {
+        println("[gen-toolcodes] 找不到文案源: " + src_path)
+        return 1
+    }
+    t_parse(file_read(src_path))
+    t_validate()
+    if len(g_err) > 0 {
+        println("[gen-toolcodes] 校验失败 " + to_string(len(g_err)) + " 项：")
+        var i: i64 = 0
+        while i < len(g_err) {
+            println("  " + g_err[i])
+            i = i + 1
+        }
+        return 1
+    }
+    t_gen()
+    println("[gen-toolcodes] 共 " + to_string(len(g_codes)) + " 条工具链诊断；生成 lib/support/diag/toolcat.gen.tie")
+    return 0
+}

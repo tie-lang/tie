@@ -6,17 +6,30 @@ type tie<class>
 // 顶层全局 var 与 import 树均留在 driver.tie 主文件，避免重复定义。
 // 风格 ns：函数在 `namespace driver` 内，一律 pub（driver 库 API 面）；
 // 主文件顶层 main() 以 driver.<名>() 调用。
+import "../../../../lib/support/diag/selfcat.tie"
 namespace driver;
 // 打印用法（--help）。返回 0。
-// 语言标签归一：接受 BCP 47 大小写与下划线变体，收敛到编译器内部的两个规范码。
-// 未知标签原样返回（渲染端只会命中已翻译的分支，其余回落到默认中文）。
-func norm_lang(v: string) -> string {
+// 语言标签归一：接受 BCP 47 大小写与下划线变体，收敛到编译器内部的三个规范码。
+//
+// 关键约束：返回值**必须**是 data/locale/<lang>.td 实际存在的文件名主干之一。
+// 历史实现把无法识别的标签原样返回，于是 LANG=C.UTF-8（容器与 CI 的常见默认）
+// 会拼成 data/locale/C.UTF-8.td —— 一个永不存在的路径，导致**所有**真实诊断文本
+// 被「语言包未载入」的兜底覆盖。这不是排版问题：它把真正的错误信息整段吞掉。
+// 故未知标签一律收敛到默认中文，并由 g_lang_raw 记下原始值供 CW0003 报告。
+// 归一化语言标签。返回值为 zh-CN / zh-TW / en-US 之一，永不为其他值。
+pub func norm_lang(v: string) -> string {
+    g_lang_raw = ""
     var raw = str.to_lower(v)
     // LANG/LC_ALL 常见写法 en_US.UTF-8：丢掉「.」之后的编码段再归一。
     var dot = str.find(raw, ".")
     var s = raw
     if dot >= 0 {
         s = str.slice(raw, 0, dot)
+    }
+    // "@" 之后是修饰段（如 sr_RS@latin），同样不属于语言标签主干。
+    var at = str.find(s, "@")
+    if at >= 0 {
+        s = str.slice(s, 0, at)
     }
     if s == "en" || s == "en-us" || s == "en_us" {
         return "en-US"
@@ -27,7 +40,16 @@ func norm_lang(v: string) -> string {
     if s == "zh-tw" || s == "zh_tw" || s == "zh-hk" || s == "zh-hant" {
         return "zh-TW"
     }
-    return v
+    // POSIX 与 C 是「无意指定语言」的占位值，不是「指定了别的语言」——
+    // 这类值不算错误配置，静默回落默认中文即可，不发警告。
+    if s == "c" || s == "posix" {
+        return "zh-CN"
+    }
+    // 非空且确实无法识别：记下原始值，让调用方报 CW0003 后再用默认语言。
+    if str_len(v) > 0 {
+        g_lang_raw = v
+    }
+    return "zh-CN"
 }
 pub func usage() -> i64 {
     dbg_txt("tiec —— tie 编译器")
@@ -482,6 +504,14 @@ pub func parse_args() -> i64 {
         // 常驻服务（--tink-serve 分析 / --serve-compile 编译）不吃命令行输入文件
         // ——参数经请求帧传入。--explain 只查码表，同样不需要输入文件。
         return -1
+    }
+    // 语言标签无法识别（CW0003）：norm_lang 已把 g_lang_raw 记为原始值并回落到
+    // 默认中文。此处**必须**说出来——静默换成另一种语言会让用户以为诊断文本
+    // 本来就该是那样，而真正被换掉的往往是整段错误信息。
+    // 判定放在参数循环之后：--lang= 的优先级高于环境变量，只有最终生效的那个
+    // 值才代表用户意图（循环内每次调用 norm_lang 都会重置 g_lang_raw）。
+    if str_len(g_lang_raw) > 0 {
+        say_block(selfcat.warn2("CW0003", "lang", g_lang_raw, "tag", g_lang_raw))
     }
     return 0
 }

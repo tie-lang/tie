@@ -1,5 +1,7 @@
 type tie<class>
 import "../../../../lib/backend/render.tie"
+import "../../../../lib/support/diag/selfcat.tie"
+import "/std/string.tie" as str
 // compiler/driver/pipeline.tie —— driver 编译管线（kpass 序列 / 后端驱动）子模块
 // ============================================================
 // 从 driver.tie 拆出（方法库化：driver 编排薄壳）。
@@ -915,7 +917,7 @@ pub func compile_logic(ir_path: string, opt_path: string, target: string) -> i64
         }
         var orc = tc.compile_object(opt_path, obj_out, target)
         if orc != 0 {
-            dbg_txt(diagcode.render_error(-1, -1, "后端失败: " + tc_err_msg))
+            report_backend_failure()
             return 1
         }
         cleanup_ir()
@@ -959,9 +961,12 @@ pub func compile_logic(ir_path: string, opt_path: string, target: string) -> i64
     }
     var bres = tc.link_exe(link_inputs, link_out, target, g_used_interp, g_used_trmlite, g_used_wsock)
     if bres != 0 {
-        dbg_txt(diagcode.render_error(-1, -1, "后端失败: " + tc_err_msg))
+        report_backend_failure()
         return 1
     }
+    // 后端发出的工具链警告（CW）在**成功路径**上输出：它们不致命，不该混进
+    // 错误分支；但也不能攒着忘了打——那等于静默降级。
+    flush_tc_warn()
     if link_out != exe_path {
         if !publish_artifact(link_out, exe_path) {
             dbg_txt(diagcode.render_error(-1, -1, "产物发布失败: " + exe_path))
@@ -973,6 +978,29 @@ pub func compile_logic(ir_path: string, opt_path: string, target: string) -> i64
     return 0
 }
 
+// 统一的「后端失败」报告。
+// 关键区分：工具链自身故障（契约不匹配、外部工具缺失）与用户代码/输入问题
+// 必须报成不同的码。前者归 CE 并附排查方案，后者仍走既有 E 通道。
+// 若一律报 E00888「后端失败」，用户会去翻自己的源码——方向完全是错的。
+pub func report_backend_failure() {
+    var ce = tc.take_ce()
+    if str_len(ce[0]) > 0 {
+        // ce[1] 是调用点给的现场值（当前都是库路径），统一按 <detail> 槽位填。
+        // 若某个新 CE 码用了别的槽位名，在这里加分支即可——宁可显示出未填的
+        // <x>，也不要静默把槽位漏掉（漏掉会让「原因」读起来通顺但缺关键信息）。
+        var t = selfcat.error1(ce[0], "detail", ce[1])
+        say_block(t)
+        return
+    }
+    dbg_txt(diagcode.render_error(-1, -1, "后端失败: " + tc_err_msg))
+}
+
+// 把后端攒下的工具链警告（CW）打到人读通道，然后清空，避免同一次运行重复输出。
+// 每个成功收尾点都调它：攒着不打的警告 = 静默降级，明令禁止。
+pub func flush_tc_warn() {
+    say_block(tc.take_warn())
+}
+
 // library：clang -c 目标文件 + llvm-ar 打包静态库；清理中间文件。
 pub func compile_library(ir_path: string, opt_path: string, target: string) -> i64 {
     var lib_path = g_output
@@ -982,12 +1010,12 @@ pub func compile_library(ir_path: string, opt_path: string, target: string) -> i
     var obj_path = replace_ext(g_input, "o")
     var crc = tc.compile_object(opt_path, obj_path, target)
     if crc != 0 {
-        dbg_txt(diagcode.render_error(-1, -1, "后端失败: " + tc_err_msg))
+        report_backend_failure()
         return 1
     }
     var arc = tc.archive(obj_path, lib_path)
     if arc != 0 {
-        dbg_txt(diagcode.render_error(-1, -1, "后端失败: " + tc_err_msg))
+        report_backend_failure()
         return 1
     }
     cleanup_ir()
@@ -1011,7 +1039,7 @@ pub func compile_shared(ir_path: string, opt_path: string, target: string) -> i6
     tc.set_rt_full(g_rt_full)
     var src = tc.link_shared(opt_path, dll_path, target, g_used_interp, g_used_trmlite, g_used_wsock)
     if src != 0 {
-        dbg_txt(diagcode.render_error(-1, -1, "后端失败: " + tc_err_msg))
+        report_backend_failure()
         return 1
     }
     cleanup_ir()
