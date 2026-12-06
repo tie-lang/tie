@@ -1,0 +1,159 @@
+type tie<class>
+// lib/support/diag/probe/sink.tie —— 判定的统一出口（探测器与渲染层之间唯一的接缝）
+// ============================================================
+// 这个文件只做一件事：**接收判定结果，落到诊断寄存器**。它不做判断，也不渲染。
+//
+// ---- 为什么需要这一层 ----
+// 判定（"这里的类型对不对"）和渲染（"这句话怎么排版、翻成哪种语言"）是两件
+// 不同的事，混在一起的代价在错误路径上最明显：判定点写 sm_err_code 时无法
+// 保证时序正确（谁先写、写没写全、上一条清没清），而这些错都不会编译报错，
+// 只会让诊断静默变形或漏报。
+//
+// 把出口收敛成一个函数后，未来做工业级编译器需要的东西都有地方挂：
+//   · 抑制（#cfg 关闭某类检查、--allow=...）
+//   · 分级（同一处按上下文报 E 还是 W）
+//   · 多诊断恢复（不 return -1，继续收集，最后一起报）
+//   · 去重（同一位置的同一码只报一次）
+//   · 计数与限额（错误超过 N 条就停止，避免刷屏）
+// 这些都不该散落在 667 个判定点里，而应集中在此。
+//
+// ---- 依赖约定（必须遵守，否则成环）----
+// 本文件只 import selftype.tie（纯常量，leaf），**不许 import front / sema / ast**。
+// 判定逻辑（probe_sem.tie 等）可以依赖 AST/类型表，但出口不行：出口若反向
+// 依赖判定层，就形成 probe → front → probe 的环。
+// 寄存器（sm_err_*）也不在此引用：它们定义在 lib/sema/sstate.tie，而 sema
+// 依赖 ast/ir；本文件若 import sema，则 driver 里任何只想拿计数的代码都会
+// 被迫拖进整个语义树。故本文件**只做决策记录与计数**，落寄存器由调用方完成。
+
+import "./selftype.tie"
+
+namespace sink;
+
+// ---- 诊断级别见 selftype.tie（LVL_*）----
+// 本文件不重复定义，避免两处数值漂移。
+
+// 已登记但尚未发射的诊断（多诊断恢复用：先把判定结果攒起来，最后统一报）。
+// 这是高级诊断的骨架——当前"判定即发射"的路径只往里写一条，读完即刻清空；
+// 将来改成恢复式检查时，只需让判定点不 return -1，本表自然累积。
+var g_pend_lvl: table<i64> = [];
+var g_pend_code: table<string> = [];
+var g_pend_line: table<i64> = [];
+var g_pend_col: table<i64> = [];
+var g_pend_msg: table<string> = [];
+
+// 计数：错误与警告分开记，供 driver 决定退出码与汇总行。
+var g_n_err: i64 = 0;
+var g_n_warn: i64 = 0;
+var g_n_cw: i64 = 0;
+var g_n_ce: i64 = 0;
+
+// 错误上限：超过就停止收集。0 = 不限。
+// 为什么要有上限：一个类型错误会级联出成百上千条衍生错误，把真正的原因淹掉。
+// 工业编译器的通行做法（clang 默认 20）是报够就停，并在末尾说明"还有更多"。
+var g_limit: i64 = 0;
+
+pub func set_limit(n: i64) {
+    g_limit = n
+}
+
+pub func at_limit() -> i64 {
+    if g_limit <= 0 {
+        return 0
+    }
+    if g_n_err >= g_limit {
+        return 1
+    }
+    return 0
+}
+
+// 登记一条诊断。判定点唯一该调的函数。
+// 返回 1 表示「已到上限，调用方应尽快停止」，0 表示可以继续。
+// 参数名用 cd 而非 code：`code` 在 tie 里是类型关键字，不能作形参名（E00449）。
+pub func emit(lvl: i64, cd: string, line: i64, col: i64, msg: string) -> i64 {
+    if lvl == selftype.lvl_err() {
+        g_n_err = g_n_err + 1
+    } else if lvl == selftype.lvl_warn() {
+        g_n_warn = g_n_warn + 1
+    } else if lvl == selftype.lvl_cw() {
+        g_n_cw = g_n_cw + 1
+    } else {
+        g_n_ce = g_n_ce + 1
+    }
+    table_push(g_pend_lvl, lvl)
+    table_push(g_pend_code, cd)
+    table_push(g_pend_line, line)
+    table_push(g_pend_col, col)
+    table_push(g_pend_msg, msg)
+    return at_limit()
+}
+
+// 取出并清空一条待发射诊断。caller 用 has_pending() 先判空。
+// 返回五元组：[lvl, code, line, col, msg]（msg 可能含换行）。
+//
+// 用游标而不是"取完删首元素"：table_pop 走的是「不 COW」路径（别名会一起变短），
+// 而这里几张平行表可能被调用方持有引用；逐条删除既有 COW 陷阱又让每次出队
+// 变成 O(n)。游标法出队恒定 O(1)，且表在本轮内只增不改。
+var g_cursor: i64 = 0;
+
+pub func take_one() -> table<string> {
+    var out: table<string> = []
+    if g_cursor >= len(g_pend_lvl) {
+        return out
+    }
+    var k = g_cursor
+    table_push(out, to_string(g_pend_lvl[k]))
+    table_push(out, g_pend_code[k])
+    table_push(out, to_string(g_pend_line[k]))
+    table_push(out, to_string(g_pend_col[k]))
+    table_push(out, g_pend_msg[k])
+    g_cursor = g_cursor + 1
+    return out
+}
+
+// 还有未取走的诊断吗？游标之后才算。
+pub func has_pending() -> i64 {
+    if g_cursor < len(g_pend_lvl) {
+        return 1
+    }
+    return 0
+}
+
+pub func clear_pending() {
+    g_pend_lvl = []
+    g_pend_code = []
+    g_pend_line = []
+    g_pend_col = []
+    g_pend_msg = []
+    g_cursor = 0
+}
+
+// ---- 计数查询（driver 汇总与退出码判据）----
+pub func err_count() -> i64 {
+    return g_n_err
+}
+pub func warn_count() -> i64 {
+    return g_n_warn
+}
+pub func cw_count() -> i64 {
+    return g_n_cw
+}
+pub func ce_count() -> i64 {
+    return g_n_ce
+}
+
+// 本次运行是否发生过任何致命项（E 或 CE）。退出码据此定。
+pub func fatal() -> i64 {
+    if g_n_err > 0 || g_n_ce > 0 {
+        return 1
+    }
+    return 0
+}
+
+// 复位：每编译一个新单元前必须调用，否则计数与待发射表会跨单元累积。
+pub func reset() {
+    clear_pending()
+    g_n_err = 0
+    g_n_warn = 0
+    g_n_cw = 0
+    g_n_ce = 0
+}

@@ -1,0 +1,264 @@
+type tie<class>
+// lib/support/diag/probe/probe_tool.tie —— 工具链自检（CW / CE 族的判定）
+// ============================================================
+// 这里放「检查工具链自身状态」的判定：库在不在、契约版本匹不匹配、外部工具
+// 找不找得到、组件是否来自同一套安装。它们产出 CW/CE，而不是 E。
+//
+// 与 probe_sem.tie 的分界：
+//   · 本文件判定「环境/工具链」——与用户代码无关，换台机器结果就不同；
+//   · probe_sem 判定「用户代码」——与机器无关，只取决于源码内容。
+// 混在一起的后果是排查方向被打偏：把工具链故障报成 E，用户会去翻自己的源码。
+//
+// ---- 依赖 ----
+// 只依赖语言内置（file_exists / byte_read / get_env / exec_output）与诊断层。
+// **不依赖 AST、不依赖 front** —— 工具链自检不需要看源码，保持 leaf 才能
+// 让 driver 与 front 都安全引用。
+
+import "./selftype.tie"
+
+namespace probe_tool;
+
+// 契约版本检测：在静态库的**明文符号表**里找 tl_tbl$contract_v<N>。
+// 不跑 llvm-nm、不解析目标文件、不执行二进制——ar 归档的成员头与符号表里
+// 符号名就是明文，直接搜字节流即可。
+//
+// 为什么不读 ar 索引而直接全文搜：索引表（/ 成员）里的符号名同样明文，
+// 且不同 ar 实现（Windows llvm-ar / GNU ar / MS lib）对索引的排布有差异，
+// 全文搜对三者都成立，且实现只有十几行。代价是极端情况下被字符串常量
+// 误命中——概率极低，且误判方向是「报告兼容」而非「误报不兼容」，可接受。
+//
+// 返回：>=0 = 该库认的契约版本；-1 = 找不到任何契约符号（库太老）；-2 = 文件读不出。
+pub func trm_contract(lib_path: string) -> i64 {
+    if !file_exists(lib_path) {
+        return -2
+    }
+    var bytes: table<i64> = byte_read(lib_path)
+    var n: i64 = len(bytes)
+    if n <= 0 {
+        return -2
+    }
+    // 目标前缀 "tl_tbl$contract_v"（17 字节）逐位扫描，命中后读其后的十进制数。
+    // 注意符号名带命名空间前缀（tie 的 namespace 会编进符号名），裸的
+    // contract_v3 在归档里不存在——写错前缀会让检测永远返回「太老」。
+    var pat: table<i64> = table_new_i64()
+    table_push(pat, 116)  // t
+    table_push(pat, 108)  // l
+    table_push(pat, 95)   // _
+    table_push(pat, 116)  // t
+    table_push(pat, 98)   // b
+    table_push(pat, 108)  // l
+    table_push(pat, 36)   // $
+    table_push(pat, 99)   // c
+    table_push(pat, 111)  // o
+    table_push(pat, 110)  // n
+    table_push(pat, 116)  // t
+    table_push(pat, 114)  // r
+    table_push(pat, 97)   // a
+    table_push(pat, 99)   // c
+    table_push(pat, 116)  // t
+    table_push(pat, 95)   // _
+    table_push(pat, 118)  // v
+    var pl: i64 = 17
+    var found: i64 = -1
+    var i: i64 = 0
+    while i + pl < n {
+        var hit: bool = true
+        var j: i64 = 0
+        while j < pl && hit {
+            if bytes[i + j] != pat[j] {
+                hit = false
+            }
+            j = j + 1
+        }
+        if hit {
+            // 读后面的十进制数字（至少一位才算命中）
+            var k: i64 = i + pl
+            var v: i64 = 0
+            var digits: i64 = 0
+            while k < n && digits < 9 {
+                var d = bytes[k]
+                if d < 48 || d > 57 {
+                    break
+                }
+                v = v * 10 + (d - 48)
+                digits = digits + 1
+                k = k + 1
+            }
+            if digits > 0 && v > found {
+                // 取最大版本号：同一份 .a 可能同时导出多个契约符号
+                // （向后兼容期），最大值代表这份库认的最新契约。
+                found = v
+            }
+        }
+        i = i + 1
+    }
+    return found
+}
+
+// 契约判定的三态结论已定义在 selftype.tie（TRM_*），此处不再重复。
+// 重复定义不会编译报错，但数值一旦对不上就会静默走错分支，故集中在一处。
+
+// 判定 trm-lite 库的契约状态。want 是编译器要求（toolcontract.CONTRACT_TRM）。
+pub func trm_verdict(lib_path: string, want: i64) -> i64 {
+    var v = trm_contract(lib_path)
+    if v == -2 {
+        return selftype.trm_unreadable()
+    }
+    if v < 0 {
+        return selftype.trm_no_symbol()
+    }
+    if v != want {
+        return selftype.trm_mismatch()
+    }
+    return selftype.trm_ok()
+}
+
+// 判定结论对应的 CE 码（仅致命态返回非空；降级/正常态返回空串）。
+// 为什么把码也放这里：码与判定是同一个决策的两面，分散到调用点必然漂移。
+pub func trm_ce_code(verdict: i64) -> string {
+    if verdict == selftype.trm_mismatch() {
+        return "CE0013"
+    }
+    if verdict == selftype.trm_unreadable() {
+        return "CE0014"
+    }
+    return ""
+}
+
+// 判定结论对应的 CW 码（仅降级态返回非空）。
+pub func trm_cw_code(verdict: i64) -> string {
+    if verdict == selftype.trm_no_symbol() {
+        return "CW0006"
+    }
+    return ""
+}
+
+// ============================================================
+// 外部工具定位与自检
+// ============================================================
+// 这些函数原本内联在 backend/toolchain.tie 里。搬到探测器的理由：它们回答的
+// 是「环境里有没有这个工具、它是不是我们要的那个版本」——正是 CW/CE 的判定，
+// 而不是「怎么拼链接命令」。
+//
+// 依赖只有语言内置（file_exists / get_env / exec_output），因此本文件仍可被
+// driver 与 front 两侧安全引用。
+
+// 在单个目录里找一个工具。Windows 带 .exe，Linux 无后缀；两者都试。
+// 路径分隔统一用 "/"（Win32 file_exists 接受正斜杠，POSIX 亦然）。
+pub func tool_in_dir(dir: string, nm: string) -> string {
+    var pe = dir + "/" + nm + ".exe"
+    if file_exists(pe) {
+        return pe
+    }
+    var np = dir + "/" + nm
+    if file_exists(np) {
+        return np
+    }
+    return ""
+}
+
+// 按 ';' 或 ':' 拆分路径变量为目录表（忽略空段）。
+// 分隔符自适应：含 ';' 按 Windows 惯例拆（避免盘符冒号误拆）；否则按 ':' 拆。
+pub func split_paths(path_var: string) -> table<string> {
+    var sep = ";"
+    if !has_sub(path_var, ";") && has_sub(path_var, ":") {
+        sep = ":"
+    }
+    var dirs: table<string> = []
+    var n: i64 = str_len(path_var)
+    var cur: string = ""
+    var i: i64 = 0
+    while i < n {
+        var c = str_char(path_var, i)
+        if c == str_char(sep, 0) {
+            if str_len(cur) > 0 {
+                table_push(dirs, cur)
+            }
+            cur = ""
+        } else {
+            cur = cur + c
+        }
+        i = i + 1
+    }
+    if str_len(cur) > 0 {
+        table_push(dirs, cur)
+    }
+    return dirs
+}
+
+// 子串存在判定（本文件自足，不 import /std/string）。
+func has_sub(s: string, sub: string) -> bool {
+    var n = str_len(s)
+    var m = str_len(sub)
+    if m == 0 {
+        return true
+    }
+    if m > n {
+        return false
+    }
+    var i = 0
+    while i + m <= n {
+        var hit = true
+        var j = 0
+        while j < m {
+            if str_char(s, i + j) != str_char(sub, j) {
+                hit = false
+                break
+            }
+            j = j + 1
+        }
+        if hit {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// 工具发现顺序：TIE_LLVM_HOME/bin → PATH 各目录 → 常见固定安装目录。
+// 返回绝对路径；找不到返回空串（调用方据此报 CE0002）。
+pub func find_tool(nm: string) -> string {
+    // 1) TIE_LLVM_HOME 优先于 PATH 与固定目录（vendored LLVM 发行目录）
+    var home = get_env("TIE_LLVM_HOME")
+    if str_len(home) > 0 {
+        var r = tool_in_dir(home + "/bin", nm)
+        if str_len(r) > 0 {
+            return r
+        }
+    }
+    // 2) PATH 逐目录
+    var dirs = split_paths(get_env("PATH"))
+    var n = len(dirs)
+    var i = 0
+    while i < n {
+        var r = tool_in_dir(dirs[i], nm)
+        if str_len(r) > 0 {
+            return r
+        }
+        i = i + 1
+    }
+    // 3) 固定安装目录（Windows LLVM 常见位置）
+    var cands: table<string> = []
+    table_push(cands, "D:\\LLVM\\bin")
+    table_push(cands, "C:\\Program Files\\LLVM\\bin")
+    table_push(cands, "C:\\LLVM\\bin")
+    var m = len(cands)
+    i = 0
+    while i < m {
+        var r = tool_in_dir(cands[i], nm)
+        if str_len(r) > 0 {
+            return r
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// 工具是否可用：非空路径且文件确实存在。调用点据此报 CE0002「找不到外部工具」。
+pub func tool_available(nm: string) -> i64 {
+    var p = find_tool(nm)
+    if str_len(p) > 0 {
+        return 1
+    }
+    return 0
+}

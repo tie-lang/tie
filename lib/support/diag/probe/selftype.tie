@@ -1,0 +1,37 @@
+type tie<class>
+// lib/support/diag/probe/selftype.tie —— 探测器的公共类型与常量（leaf）
+// ============================================================
+// 所有 probe_*.tie 共享的枚举集中在此，避免每个文件各定义一份
+// （各定义一份的后果是数值对不上，而 i64 枚举对不上不会编译报错）。
+//
+// 本文件是 leaf：不 import 任何东西。
+//
+// ⚠ 这里用「函数」而不是 `pub const` 暴露数值：实测 pub const 跨文件**不可见**
+// （引用方报 E00488 未声明），而 pub func 正常。常数本身仍是编译期定值，
+// 只是经由函数取出——代价是一次可内联的调用，换来可靠可见。
+namespace selftype;
+
+// ---- 诊断级别 ----
+// 与码族一一对应。调用点传级别，不再自己判前缀（判前缀的地方多了必有一处错）。
+// 0 = E#####（用户代码/输入有错）
+// 1 = W#####（可疑但不影响正确性）
+// 2 = CW####（工具链降级，产物仍正确）
+// 3 = CE####（工具链故障，产物不可信）
+pub func lvl_err() -> i64 { return 0 }
+pub func lvl_warn() -> i64 { return 1 }
+pub func lvl_cw() -> i64 { return 2 }
+pub func lvl_ce() -> i64 { return 3 }
+
+// ---- 通用判定结论 ----
+// 「通过 / 降级 / 致命 / 无法判定」是大多数检查的通用形态。
+// 用统一枚举而不是各函数返回 0/1/-1：后者的语义靠约定，读代码时无法确认。
+pub func v_ok() -> i64 { return 0 }       // 检查通过
+pub func v_degrade() -> i64 { return 1 }  // 可继续，但需告知（工具链降级）
+pub func v_fatal() -> i64 { return 2 }    // 必须终止
+pub func v_unknown() -> i64 { return 3 }  // 无法判定（缺信息/读不出），按致命处理
+
+// ---- trm-lite 契约判定结论 ----
+pub func trm_ok() -> i64 { return 0 }         // 版本匹配
+pub func trm_no_symbol() -> i64 { return 1 }  // 库太老，无契约符号（降级：CW0006 继续）
+pub func trm_mismatch() -> i64 { return 2 }   // 版本不符（致命：CE0013）
+pub func trm_unreadable() -> i64 { return 3 } // 文件读不出（致命：CE0014）

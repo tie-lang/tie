@@ -1,6 +1,9 @@
 type tie<class>
 import "../support/diag/selfcat.tie"
 import "../support/diag/toolcontract.tie"
+// 工具链自检的判定逻辑（契约版本、库可用性）集中在探测器里，
+// 本文件只消费结论与码，不再内联条件。
+import "../support/diag/probe/probe_tool.tie"
 // toolchain.tie：自举 —— 工具链驱动模块（命名空间 tc）
 // ============================================================
 // 对齐 Rust crates/tie-llvm/src/backend.rs：调用 LLVM 工具链
@@ -119,61 +122,13 @@ pub func set_no_warn(v: bool) {
     tc_no_warn = v
 }
 
-// 工具发现顺序：TIE_LLVM_HOME\bin → PATH 拆分目录 → 固定目录
-// （LLVM 常见安装目录）。找不到返回空串。
-// 实现：get_env("TIE_LLVM_HOME") 非空则先查 {home}\bin\{name}.exe（vendored LLVM
-// 发行目录，Rust 侧 tie 启动器设置；home 假定无空格，命令不加引号）；再按 ';' 拆分
-// PATH 逐目录查。候选目录内查工具——Windows 工具带 .exe，Linux 本机工具无后缀。
-// 路径分隔符统一用 "/"（Win32 file_exists 接受正斜杠，POSIX 亦然）。
-func tool_probe(dir: string, name: string) -> string {
-    var pe = dir + "/" + name + ".exe"
-    if file_exists(pe) {
-        return pe
-    }
-    var np = dir + "/" + name
-    if file_exists(np) {
-        return np
-    }
-    return ""
-}
-
-// PATH 逐目录查工具（name.exe 优先，无后缀兼容 Linux）；最后查固定目录。
+// 工具发现：委托探测器（probe_tool.find_tool）。
+// 为什么不留一份本地实现：同一套「TIE_LLVM_HOME/bin → PATH → 固定目录」的查找
+// 顺序若在本文件与探测器各存一份，改一处忘另一处就会让「找不到工具」的判定
+// 与实际使用的路径分叉——而这类分叉不会编译报错，只会在某些机器上静默跑偏。
+// 查找顺序的权威定义只在 probe_tool.tie，本文件只消费结果。
 func find_tool(name: string) -> string {
-    // 1) TIE_LLVM_HOME：优先于 PATH 与固定目录
-    var home = get_env("TIE_LLVM_HOME")
-    if str_len(home) > 0 {
-        var r = tool_probe(home + "/bin", name)
-        if str_len(r) > 0 {
-            return r
-        }
-    }
-    // 2) PATH 拆分查找
-    var path_var = get_env("PATH")
-    var dirs = split_env(path_var)
-    var n: i64 = len(dirs)
-    var i: i64 = 0
-    while i < n {
-        var r = tool_probe(dirs[i], name)
-        if str_len(r) > 0 {
-            return r
-        }
-        i = i + 1
-    }
-    // 3) 固定安装目录
-    var cands = table_new_string()
-    table_push(cands, "D:\\LLVM\\bin")
-    table_push(cands, "C:\\Program Files\\LLVM\\bin")
-    table_push(cands, "C:\\LLVM\\bin")
-    var m: i64 = len(cands)
-    i = 0
-    while i < m {
-        var r = tool_probe(cands[i], name)
-        if str_len(r) > 0 {
-            return r
-        }
-        i = i + 1
-    }
-    return ""
+    return probe_tool.find_tool(name)
 }
 
 // 找 clang（链接可执行 / 编译目标文件）。找不到返回空串。
@@ -184,36 +139,6 @@ pub func find_clang() -> string {
 // 找 llvm-ar（静态库打包）。找不到返回空串。
 pub func find_llvm_ar() -> string {
     return find_tool("llvm-ar")
-}
-
-// 按 ';' 拆分 PATH 为目录表（忽略空段）。
-func split_env(path_var: string) -> table<string> {
-    // 分隔符自适应——Windows PATH 用 ';'，POSIX 用 ':'。含 ';' 按 ';'
-    // 拆（Windows 惯例，避免盘符冒号误拆）；否则含 ':' 按 ':' 拆（Linux 自举链）。
-    var sep = ";"
-    if !has_sub(path_var, ";") && has_sub(path_var, ":") {
-        sep = ":"
-    }
-    var dirs = table_new_string()
-    var n: i64 = str_len(path_var)
-    var cur: string = ""
-    var i: i64 = 0
-    while i < n {
-        var c = str_char(path_var, i)
-        if c == str_char(sep, 0) {
-            if str_len(cur) > 0 {
-                table_push(dirs, cur)
-            }
-            cur = ""
-        } else {
-            cur = cur + c
-        }
-        i = i + 1
-    }
-    if str_len(cur) > 0 {
-        table_push(dirs, cur)
-    }
-    return dirs
 }
 
 // ---------- 工具调用 ----------
@@ -466,27 +391,25 @@ pub func link_exe(input_opt: string, output_exe: string, target: string, need_in
             // 契约版本核对：codegen 按 RT_TBL_OFF_* 直接 gep/load/store，
             // 布局漂移不会在编译期暴露，只会在运行期读到错位字段。所以链接前
             // 必须确认这份 .a 认的契约与编译器一致。
-            var ver = probe_trm_contract(tlib)
-            if ver < -1 {
-                // 文件读不出：多半是路径指错或文件损坏。当 CE 处理（产不出来）。
-                tc_err_msg = "运行时静态库读取失败：" + tlib
-                return -1
-            }
-            if ver < 0 {
-                // 找不到 tl_contract_v* ⇒ 这份库早于契约机制。保守放行但报 CW：
-                // 老库在多数情况下仍能工作（布局恰好没变），硬拦会让一批能跑的
-                // 环境直接编不出东西，那是把「可能有问题」当成「一定有问题」。
-                // 走 tc_err_msg 之外的独立通道：CW 不致命，不能混进错误文本
-                // 让调用方误判为失败。tc_warn_msg 由调用方在成功后照常输出。
-                tc_warn_msg = tc_warn_msg + selfcat.warn1("CW0006", "detail", tlib)
-            } else if ver != CONTRACT_TRM {
-                // 有契约符号但版本不同 ⇒ 明确不兼容。必须停：布局/符号约定
-                // 变了还链上去，产物会在运行期静默读错字段。
-                tc_err_msg = "运行时静态库契约版本不匹配：" + tlib +
-                    "（库认 " + to_string(ver) + "，编译器要求 " + to_string(CONTRACT_TRM) + "）"
-                tc_ce_code = "CE0013"
+            // 判定本身在探测器里（lib/support/diag/probe/probe_tool.tie）：这里只
+            // 消费结论，不再自己拼条件——条件散在多处，必有一处漏判或判反。
+            var verdict = probe_tool.trm_verdict(tlib, CONTRACT_TRM)
+            var ce_cd = probe_tool.trm_ce_code(verdict)
+            if str_len(ce_cd) > 0 {
+                // 致命：读不出（路径错/损坏）或版本明确不符。都产不出可信产物。
+                tc_err_msg = "运行时静态库契约检查未通过：" + tlib
+                tc_ce_code = ce_cd
                 tc_ce_detail = tlib
                 return -1
+            }
+            var cw_cd = probe_tool.trm_cw_code(verdict)
+            if str_len(cw_cd) > 0 {
+                // 降级：这份库早于契约机制。保守放行但报 CW——老库在多数情况下
+                // 仍能工作（布局恰好没变），硬拦会让一批能跑的环境直接编不出东西，
+                // 那是把「可能有问题」当成「一定有问题」。
+                // 走 tc_err_msg 之外的独立通道：CW 不致命，不能混进错误文本
+                // 让调用方误判为失败。tc_warn_msg 由调用方在成功后照常输出。
+                tc_warn_msg = tc_warn_msg + selfcat.warn1(cw_cd, "detail", tlib)
             }
             cmd = cmd + rt_lib_cmd(tlib, is_linux)
         }
@@ -589,27 +512,25 @@ pub func link_shared(input_opt: string, output_so: string, target: string, need_
             // 契约版本核对：codegen 按 RT_TBL_OFF_* 直接 gep/load/store，
             // 布局漂移不会在编译期暴露，只会在运行期读到错位字段。所以链接前
             // 必须确认这份 .a 认的契约与编译器一致。
-            var ver = probe_trm_contract(tlib)
-            if ver < -1 {
-                // 文件读不出：多半是路径指错或文件损坏。当 CE 处理（产不出来）。
-                tc_err_msg = "运行时静态库读取失败：" + tlib
-                return -1
-            }
-            if ver < 0 {
-                // 找不到 tl_contract_v* ⇒ 这份库早于契约机制。保守放行但报 CW：
-                // 老库在多数情况下仍能工作（布局恰好没变），硬拦会让一批能跑的
-                // 环境直接编不出东西，那是把「可能有问题」当成「一定有问题」。
-                // 走 tc_err_msg 之外的独立通道：CW 不致命，不能混进错误文本
-                // 让调用方误判为失败。tc_warn_msg 由调用方在成功后照常输出。
-                tc_warn_msg = tc_warn_msg + selfcat.warn1("CW0006", "detail", tlib)
-            } else if ver != CONTRACT_TRM {
-                // 有契约符号但版本不同 ⇒ 明确不兼容。必须停：布局/符号约定
-                // 变了还链上去，产物会在运行期静默读错字段。
-                tc_err_msg = "运行时静态库契约版本不匹配：" + tlib +
-                    "（库认 " + to_string(ver) + "，编译器要求 " + to_string(CONTRACT_TRM) + "）"
-                tc_ce_code = "CE0013"
+            // 判定本身在探测器里（lib/support/diag/probe/probe_tool.tie）：这里只
+            // 消费结论，不再自己拼条件——条件散在多处，必有一处漏判或判反。
+            var verdict = probe_tool.trm_verdict(tlib, CONTRACT_TRM)
+            var ce_cd = probe_tool.trm_ce_code(verdict)
+            if str_len(ce_cd) > 0 {
+                // 致命：读不出（路径错/损坏）或版本明确不符。都产不出可信产物。
+                tc_err_msg = "运行时静态库契约检查未通过：" + tlib
+                tc_ce_code = ce_cd
                 tc_ce_detail = tlib
                 return -1
+            }
+            var cw_cd = probe_tool.trm_cw_code(verdict)
+            if str_len(cw_cd) > 0 {
+                // 降级：这份库早于契约机制。保守放行但报 CW——老库在多数情况下
+                // 仍能工作（布局恰好没变），硬拦会让一批能跑的环境直接编不出东西，
+                // 那是把「可能有问题」当成「一定有问题」。
+                // 走 tc_err_msg 之外的独立通道：CW 不致命，不能混进错误文本
+                // 让调用方误判为失败。tc_warn_msg 由调用方在成功后照常输出。
+                tc_warn_msg = tc_warn_msg + selfcat.warn1(cw_cd, "detail", tlib)
             }
             cmd = cmd + rt_lib_cmd(tlib, is_linux)
         }
@@ -701,82 +622,6 @@ func find_interp_lib() -> string {
         i = i + 1
     }
     return ""
-}
-// 契约版本检测：在静态库的**明文符号表**里找 tl_contract_v<N>。
-// 不跑 llvm-nm、不解析目标文件、不执行二进制——ar 归档的成员头与符号表里
-// 符号名就是明文，直接搜字节流即可。返回负数表示「这份库没有契约符号」。
-//
-// 为什么不读 ar 索引而直接全文搜：索引表（/ 成员）里的符号名同样明文，
-// 且不同 ar 实现（Windows llvm-ar / GNU ar / MS lib）对索引的排布有差异，
-// 全文搜对三者都成立，且实现只有十几行。代价是极端情况下被字符串常量
-// 误命中——概率极低，且误判方向是「报告兼容」而非「误报不兼容」，可接受。
-//
-// 返回：>=0 = 认该契约版本；-1 = 找不到任何 tl_contract_v*（库太老）；-2 = 文件读不出。
-func probe_trm_contract(lib_path: string) -> i64 {
-    if !file_exists(lib_path) {
-        return -2
-    }
-    var bytes: table<i64> = byte_read(lib_path)
-    var n: i64 = len(bytes)
-    if n <= 0 {
-        return -2
-    }
-    // 目标前缀 "tl_tbl$contract_v"（17 字节）逐位扫描，命中后读其后的十进制数。
-    // 注意符号名带命名空间前缀（tie 的 namespace 会编进符号名），裸的
-    // contract_v3 在归档里不存在——写错前缀会让检测永远返回「太老」。
-    var pat: table<i64> = table_new_i64()
-    table_push(pat, 116)  // t
-    table_push(pat, 108)  // l
-    table_push(pat, 95)   // _
-    table_push(pat, 116)  // t
-    table_push(pat, 98)   // b
-    table_push(pat, 108)  // l
-    table_push(pat, 36)   // $
-    table_push(pat, 99)   // c
-    table_push(pat, 111)  // o
-    table_push(pat, 110)  // n
-    table_push(pat, 116)  // t
-    table_push(pat, 114)  // r
-    table_push(pat, 97)   // a
-    table_push(pat, 99)   // c
-    table_push(pat, 116)  // t
-    table_push(pat, 95)   // _
-    table_push(pat, 118)  // v
-    var pl: i64 = 17
-    var found: i64 = -1
-    var i: i64 = 0
-    while i + pl < n {
-        var hit: bool = true
-        var j: i64 = 0
-        while j < pl && hit {
-            if bytes[i + j] != pat[j] {
-                hit = false
-            }
-            j = j + 1
-        }
-        if hit {
-            // 读后面的十进制数字（至少一位才算命中）
-            var k: i64 = i + pl
-            var v: i64 = 0
-            var digits: i64 = 0
-            while k < n && digits < 9 {
-                var d = bytes[k]
-                if d < 48 || d > 57 {
-                    break
-                }
-                v = v * 10 + (d - 48)
-                digits = digits + 1
-                k = k + 1
-            }
-            if digits > 0 && v > found {
-                // 取最大版本号：同一份 .a 可能同时导出多个 tl_contract_v*
-                // （向后兼容期），最大值代表这份库认的最新契约。
-                found = v
-            }
-        }
-        i = i + 1
-    }
-    return found
 }
 
 // 定位 trm-lite 静态库：TIE_TRM_LITE_LIB 环境变量 → 相对默认路径。找不到返回空串。
