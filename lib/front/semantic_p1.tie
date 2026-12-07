@@ -647,6 +647,14 @@ func alias_propagate(fr: i64, alias_id: i64, rn_orig: table<i64>) -> i64 {
 
 // import 展开总入口：主文件顶层进 g_extra_tops，import 递归展开
 func expand_imports() -> i64 {
+    // 注解注册表进入多文件模式：此后每份导入文件的 parse_program 不再重置
+    // g_ann_*，而是续接累加（注解不进 AST 节点流，只在本旁路表里存活；
+    // 若每份文件都重置，主文件的注解在第一次 import 展开后就会全部丢失，
+    // 语义层的 safety/require/check 判员永远看不到它们）。
+    // 主文件节点基址恒为 0，其注解无需平移。
+    pstmt_top.pann_enter_multi()
+    // 无论展开成功与否都要退出导入状态（有 return -1 的多条失败路径）。
+    defer { pstmt_top.pann_exit_multi() }
     g_imported = table_new_string()
     modstate.reset()
     g_imp_stack = table_new_string()
@@ -842,6 +850,10 @@ func append_ast_mem() -> i64 {
         k = k + 1
     }
     s_n = len(s_tags)
+    // 注解基址平移：本文件解析期登记的注解，其节点 id 是**文件内 id**；
+    // 移到全局域（与 s_* 节点 id 同域）后才能被语义层按声明节点查到。
+    // 区间 [g_ann_last_start, g_ann_last_end) 是本文件刚追加的那批注解。
+    pstmt_top.pann_rebase_file(pstmt_top.g_ann_last_start, pstmt_top.g_ann_last_end, base)
     return base
 }
 

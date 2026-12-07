@@ -36,8 +36,19 @@ pub var g_in_actor_body: i64 = 0;
 //   g_ann_names[序] = 注解名（字符串池 id）
 //   g_ann_arg_off/cnt = 参数 AST 节点 id 在 g_ann_arg_ids 扁平段中的 [off, off+cnt)
 //   g_ann_lines/cols = 注解起始位置（诊断/工具链展示）
-// 每次 parse_program（含 import 展开的每份文件）独立重置；查询接口见
-// pstmt_top 命名空间 pann_*（工具链消费（Keel 注册表/tieapi/tdiag）在组件层做）。
+//   g_ann_fline     = 注解所属文件的起始行（跨文件查询用）
+//
+// # 生命周期：跨文件增量续接（不是每份文件重置）
+// 语义层走 semantic.copy_ast_tables / append_ast_mem 从 ast.node_* 九列拷贝，
+// 注解不进 AST 节点流、只在本旁路表里，所以**必须**跨文件存活，否则主文件的
+// 注解在第一次 import 展开（stage1 里的 parse_program）就被清空，语义层永远
+// 看不到。约定：
+//   - g_ann_base：当前文件的节点基址（parse_program 入口由调用方经
+//     pann_begin_file 给出；-1 = 独立编译，基址 0）。
+//   - 表项内 g_ann_nodes 存的是**文件内节点 id**；对外查询时加 g_ann_base 得到
+//     全局（语义层）节点 id，与 s_* 节点 id 同域。
+//   - g_ann_arg_ids 存的是**文件内 AST 节点 id**，语义层消费时同样需加基址；
+//     为此保留 g_ann_arg_fbase 逐条记录所属文件基址。
 pub var g_ann_nodes: table<i64>;
 pub var g_ann_names: table<i64>;
 pub var g_ann_arg_off: table<i64>;
@@ -45,6 +56,18 @@ pub var g_ann_arg_cnt: table<i64>;
 pub var g_ann_arg_ids: table<i64>;
 pub var g_ann_lines: table<i64>;
 pub var g_ann_cols: table<i64>;
+pub var g_ann_arg_fbase: table<i64>;   // 该条注解参数节点所属文件基址
+// 当前文件基址（parse_program 入口发布；-1 = 尚未开始/独立编译）
+pub var g_ann_base: i64 = -1;
+// 是否处于「import 展开的多文件编译」中：0 = 独立（每份文件重置），
+// 1 = 多文件（续接）。由 semantic 在展开前经 pann_enter_multi() 置位。
+pub var g_ann_multi: i64 = 0;
+// 是否正处在 import 展开过程中（pann_enter_multi 置 1、编译收尾清 0）。
+// pann_begin_unit 据此区分「主文件解析」与「导入文件解析」。
+pub var g_ann_in_import: i64 = 0;
+// 本条文件注解区间的起止下标（parse_program 入口写 start，出口写 end）
+pub var g_ann_last_start: i64 = 0;
+pub var g_ann_last_end: i64 = 0;
 
 // doc 注释 `///`：声明前连续 ///（或 /** */）行经词法 collect_doc/
 // flush_doc 落表后，此处按「doc 声明起始行 == ast.line(声明节点)」完成归属
@@ -62,14 +85,11 @@ namespace pstmt_top {
 pub func parse_program() -> i64 {
     var line = putil.peek_line()
     var col = putil.peek_col()
-    // 注解注册表重置（每份文件解析独立；import 展开的文件各自重置）
-    g_ann_nodes = table_new_i64()
-    g_ann_names = table_new_i64()
-    g_ann_arg_off = table_new_i64()
-    g_ann_arg_cnt = table_new_i64()
-    g_ann_arg_ids = table_new_i64()
-    g_ann_lines = table_new_i64()
-    g_ann_cols = table_new_i64()
+    // 注解注册表的重置由 pann_begin_unit 统一负责（parse / parse_ast_lexed_stage1
+    // 入口调用；导入文件解析时它不清表，实现续接）。此处只记本条文件的注解
+    // 区间起点——区间终点在函数出口写 g_ann_last_end。语义层拿到本文件节点
+    // 基址后调 pann_rebase_file 把该区间的节点 id 平移到全局域。
+    g_ann_last_start = len(g_ann_nodes)
     // doc 注册表重置（同 pann——每份文件解析独立）
     g_doc_nodes = table_new_i64()
     g_doc_texts = table_new_i64()
@@ -331,6 +351,20 @@ pub func parse_program() -> i64 {
                 }
                 g_pending_attr = attr   // 附着到下一声明（actor/func）
             }
+        } else if tag == lex_at && putil.peek_n(1) == lex_lbracket {
+            // `@[...]` 声明注解：第二字节 `[` 即分叉，纯词法消歧——
+            // 不必再看后续上下文（这正是把 `@name(args)` 换成 `@[...]` 的理由：
+            // 老形态下 `@` 要同时承担「声明注解」与「UI 元素块」，只能靠
+            // lookahead 猜，本身就是语法歧义）。
+            var s2 = parse_annotated_decl()
+            if s2 < 0 {
+                return -1
+            }
+            ast.collect_stmt(stmts, s2)
+        } else if tag == lex_at && putil.peek_n(1) == lex_lparen {
+            // `@(...)`：老形态的变体（`@name(...)` 的 name 缺失），同样给精确诊断
+            putil.set_err(putil.peek_line(), putil.peek_col(), errors.syn_annot_bracket())
+            return -1
         } else if pstmt_flow.ui_at_decl_ahead() {
             var su = pstmt_flow.parse_ui_top_decl()
             if su < 0 {
@@ -344,12 +378,12 @@ pub func parse_program() -> i64 {
             }
             ast.collect_stmt(stmts, su2)
         } else if tag == lex_at {
-            // @注解/属性：`@name` / `@name(args)`（可堆叠）后跟声明
-            var s2 = parse_annotated_decl()
-            if s2 < 0 {
+            // 剩余的 `@`：UI 元素块/图层单元（`@window` / `@layer name {`）
+            var su3 = pstmt_flow.parse_ui_top_decl()
+            if su3 < 0 {
                 return -1
             }
-            ast.collect_stmt(stmts, s2)
+            ast.collect_stmt(stmts, su3)
         } else {
             putil.set_err(putil.peek_line(), putil.peek_col(), "顶层只允许函数定义、import、using、struct、enum、命名空间声明、extern 声明、全局变量或宏定义，实际是 " + putil.describe(tag))
             return -1
@@ -383,6 +417,8 @@ pub func parse_program() -> i64 {
     }
     var root = ast.new_node(N_STMTLIST, -1, -1, -1, line, col)
     ast.set_children(root, stmts)
+    // 登记本条文件的注解区间终点（语义层按此区间做基址平移）
+    g_ann_last_end = len(g_ann_nodes)
     return root
 }
 
@@ -391,11 +427,71 @@ pub func parse_program() -> i64 {
 
 
 // ---------- 注解查询接口（编译期元数据） ----------
-// 工具链消费（Keel 注册表 / tieapi / tdiag）在组件层做；本批提供可查询入口：
+// 工具链消费（Keel 注册表 / tieapi / tdiag）与语义层判员（safety/require/check）
+// 共用同一组入口。查询用**全局节点 id**（与 s_* 语义节点同域）：
 //   pann_count(decl) / pann_name(decl,i) / pann_argc(decl,i) /
 //   pann_arg_node(decl,i,k) / pann_line(decl,i) / pann_col(decl,i)
-// 注意：注册表按「最近一次 parse_program」的生命周期（import 展开会重置），
-// 跨文件/import 的注解查询需组件层按文件基址偏移处理（后续批次）。
+//
+// # 多文件（import 展开）
+// 表内 g_ann_nodes 存文件内 id，跨文件后语义层在拿到节点基址时调
+// pann_rebase_file 把这批注解平移到全局域。因此本组接口收到的 decl 必须
+// 与 s_* 节点 id 同域（即 rebase 之后的值）。
+
+// 进入多文件编译模式（import 展开前由 semantic 调用）：此后 parse_program
+// 不再重置注册表，而是续接累加。
+pub func pann_enter_multi() {
+    g_ann_multi = 1
+    g_ann_in_import = 1
+}
+
+// import 展开结束（编译收尾）：退出导入状态。注解仍保留在表里供语义层/
+// dbgem 查询，只清「正在导入」标记，使下一次编译的 pann_begin_unit 重新清表。
+pub func pann_exit_multi() {
+    g_ann_in_import = 0
+}
+
+// 一轮**编译单元**的解析开始。parse 与 parse_ast_lexed_stage1 都会调用它
+// （它们既服务最外层主文件，也服务 import 展开的每份导入文件），因此本函数
+// 必须先判「是否处于 import 展开中」：
+//   g_ann_in_import == 1 → 这是导入文件的解析，**不清表**（注解要续接累加）；
+//   g_ann_in_import == 0 → 这是新一轮编译的主文件，清掉上一轮残留。
+// 为什么不放在 reset_sem_state：那个函数在 check_ast 里调用，晚于
+// parse_ast——在那里清表会把刚解析完、语义层还没来得及看的注解抹掉。
+pub func pann_begin_unit() {
+    if g_ann_in_import == 1 {
+        return
+    }
+    g_ann_multi = 0
+    g_ann_base = 0
+    g_ann_last_start = 0
+    g_ann_last_end = 0
+    g_ann_nodes = table_new_i64()
+    g_ann_names = table_new_i64()
+    g_ann_arg_off = table_new_i64()
+    g_ann_arg_cnt = table_new_i64()
+    g_ann_arg_ids = table_new_i64()
+    g_ann_lines = table_new_i64()
+    g_ann_cols = table_new_i64()
+    g_ann_arg_fbase = table_new_i64()
+}
+
+// 把 [start, end) 区间的注解节点 id 加上 base，使之进入全局域。
+// semantic 在 append_ast_mem 拿到节点基址后调用（主文件基址 0 时是空操作）。
+// 同时把该区间内参数节点的文件基址记为 base——参数是 AST 节点 id，语义层
+// 消费时要按 (id + 文件基址) 定位。
+pub func pann_rebase_file(start: i64, end: i64, base: i64) {
+    if base == 0 {
+        return
+    }
+    var i = start
+    while i < end && i < len(g_ann_nodes) {
+        if g_ann_nodes[i] >= 0 {
+            g_ann_nodes[i] = g_ann_nodes[i] + base
+        }
+        g_ann_arg_fbase[i] = base
+        i = i + 1
+    }
+}
 
 // 声明节点上的注解条数（无注解返回 0）。
 pub func pann_count(decl: i64) -> i64 {
@@ -408,6 +504,18 @@ pub func pann_count(decl: i64) -> i64 {
         i = i + 1
     }
     return c
+}
+
+// 是否有名为 name 的注解（name 为池 id）。语义层判员高频用。
+pub func pann_has(decl: i64, name: i64) -> bool {
+    var k: i64 = 0
+    while k < len(g_ann_nodes) {
+        if g_ann_nodes[k] == decl && g_ann_names[k] == name {
+            return true
+        }
+        k = k + 1
+    }
+    return false
 }
 
 

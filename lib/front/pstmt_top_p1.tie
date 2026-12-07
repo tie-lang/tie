@@ -309,43 +309,51 @@ func parse_generic_attr() -> i64 {
     return interner.intern(full)
 }
 
-// 解析「一个或多个 @注解 + 声明」：@name / @name(args) 可堆叠，后必须跟
-// func/struct/enum 声明（本批次边界；import/using/extern 等留后续批次）。
+// 解析「一个或多个 @注解 + 声明」：注解一律写成 `@[...]`，可堆叠，后必须跟
+// func/struct/enum/actor/port/interface/impl/namespace 声明。
 // 全部注解登记进 g_ann_* 注册表（声明节点 id 回填）；返回声明节点 id。
-// 悬空注解（@ 后非声明）与同名重复注解均报诊断。
+// 悬空注解（注解后非声明）与同名重复注解均报诊断。
+//
+// # 两处绑定符
+//   `@[...] +> 声明`  正向：注解写在前面，`+>` 指过去
+//   `声明 <+ @[...]`  反向：声明写在前面，`<+` 指回来
+// 两个符号都必须存在（用户明确要求）。反向形态在本函数内处理：解析完声明后
+// 若紧跟 `<+`，继续吃注解并挂到刚解析出的声明上。
 func parse_annotated_decl() -> i64 {
     var anns: table<i64> = table_new_i64()   // 本声明的注解注册表序号
+    var saw_annot = false
     while putil.peek_tag() == lex_at {
-        var ai = parse_annot_one()
+        var ai = parse_annot_bracket(anns)
         if ai < 0 {
             return -1
         }
-        // ASI 会在行尾注解后补分号（`@x\n@y struct` → `@x;@y;struct`）；
+        saw_annot = true
+        // ASI 会在行尾注解后补分号（`@[x]\n@[y] struct` → `@[x];@[y];struct`）；
         // 注解是声明修饰，分号无语义，直接吃掉（跨行堆叠注解依赖此处理）。
         putil.eat(lex_semi)
-        table_push(anns, ai)
+        // 可选的 `+>` 正向绑定符：语义上只是「注解指向后面的声明」，
+        // 与紧邻书写等价，吃掉即可（不额外记状态）。
+        if putil.peek_tag() == lex_plusgt {
+            putil.advance()
+            putil.eat(lex_semi)
+        }
     }
-    if len(anns) == 0 {
-        // 防御：parse_program 只在 peek == lex_at 时进入本函数，理论上不空
+    if !saw_annot {
+        // 反向绑定入口（`声明 <+ @[...]`）：声明已在别处解析完毕才会走到这，
+        // 本函数只处理「注解在前」的入口，故不可能为空。
         putil.set_err(putil.peek_line(), putil.peek_col(), errors.syn_annot_dangling())
         return -1
     }
-    // 同名重复注解诊断（同一声明上）
-    var di: i64 = 0
-    while di < len(anns) {
-        var dj: i64 = di + 1
-        while dj < len(anns) {
-            if g_ann_names[anns[di]] == g_ann_names[anns[dj]] {
-                putil.set_err(g_ann_lines[anns[dj]], g_ann_cols[anns[dj]],
-                    errors.syn_annot_dup(interner.lookup(g_ann_names[anns[dj]])))
-                return -1
-            }
-            dj = dj + 1
-        }
-        di = di + 1
+    if len(anns) == 0 {
+        putil.set_err(putil.peek_line(), putil.peek_col(), errors.syn_annot_empty())
+        return -1
+    }
+    annot_check_dup(anns)
+    if p_err_msg != "" {
+        return -1
     }
     // 注解后必须跟声明：func（含 inline/const/pub/async/unsafe 前缀）、
-    // struct（含 repr(C) 前缀）、enum。extern 等其它声明暂不支持（注明）。
+    // struct（含 repr(C) 前缀）、enum、actor、port、interface、impl、namespace。
     var tag = putil.peek_tag()
     var decl: i64 = -1
     if tag == lex_func || tag == lex_inline || tag == lex_pub ||
@@ -361,15 +369,26 @@ func parse_annotated_decl() -> i64 {
         decl = parse_struct()
     } else if tag == lex_enum {
         decl = parse_enum()
+    } else if tag == lex_actor {
+        decl = parse_actor()
+    } else if tag == lex_port {
+        decl = parse_port()
+    } else if tag == lex_interface {
+        decl = parse_interface()
+    } else if tag == lex_impl {
+        decl = parse_impl()
+    } else if tag == lex_namespace {
+        decl = parse_namespace()
     } else {
-        // 悬空注解：@ 后既非注解也非声明（EOF/其它语句起始）
+        // 悬空注解：注解后既非注解也非声明（EOF/其它语句起始）
         putil.set_err(putil.peek_line(), putil.peek_col(), errors.syn_annot_dangling())
         return -1
     }
     if decl < 0 {
         return -1
     }
-    // 回填声明节点 id（注册表条目 → 声明）
+    // 回填声明节点 id（注册表条目 → 声明）。多文件编译时这里存的是
+    // **文件内 id**，跨文件后由 pann_rebase_file 统一平移到全局域。
     var r: i64 = 0
     while r < len(anns) {
         g_ann_nodes[anns[r]] = decl
@@ -378,15 +397,119 @@ func parse_annotated_decl() -> i64 {
     return decl
 }
 
-// 解析单个注解 `@name` / `@name(args)`：返回注册表序号（-1 = 失败）。
-// 参数为编译期字面量（数字/字符串/字符/布尔/表字面量，可嵌套）；
-// 非字面量参数（变量/调用/算术）报诊断。
-func parse_annot_one() -> i64 {
+// 同名重复注解诊断（同一声明上）。写 sm_err_* 槽，调用方据 sm_err_line 判失败。
+func annot_check_dup(anns: table<i64>) -> bool {
+    var di: i64 = 0
+    while di < len(anns) {
+        var dj: i64 = di + 1
+        while dj < len(anns) {
+            if g_ann_names[anns[di]] == g_ann_names[anns[dj]] {
+                putil.set_err(g_ann_lines[anns[dj]], g_ann_cols[anns[dj]],
+                    errors.syn_annot_dup(interner.lookup(g_ann_names[anns[dj]])))
+                return false
+            }
+            dj = dj + 1
+        }
+        di = di + 1
+    }
+    return true
+}
+
+// 解析一个注解组 `@[ a, b(x), c: 1, d <- expr ]`：组内逗号分隔多条注解，
+// 逐个登记进注册表并把注册表序号追加到 out（调用方持有，供回填声明节点）。
+// 返回本组登记的**最后一条**注解序号（-1 = 失败）；组内条数为 0 报错。
+//
+// # 语法
+//   `@[`                 组开始（`@` 后紧跟 `[` 即注解；`@` 后跟标识符是 UI 元素块）
+//   `名称`               注解名（必须是标识符）
+//   `(参数, ...)`        可选参数表：位置参数 / `名称: 值` 命名参数 / `<- 表达式`
+//   `,`                  组内多条分隔
+//   `]`                  组结束
+//
+// # 为什么 `@[` 而不是 `@name(args)`
+// `@` 原先承担双重职责（声明注解 + UI 元素块），靠 lookahead 猜是语法歧义。
+// `@[` 在第二字节就分叉，纯词法可消歧，无需回溯，也不需要看后续上下文。
+func parse_annot_bracket(ref out: table<i64>) -> i64 {
     var line = putil.peek_line()
     var col = putil.peek_col()
     putil.advance()   // @
-    var name = putil.expect_ident()
-    if name < 0 {
+    if !putil.expect(lex_lbracket, "'['") {
+        putil.set_err(line, col, errors.syn_annot_bracket())
+        return -1
+    }
+    var last: i64 = -1
+    var first = true
+    var d = false
+    while !d {
+        // 组可为空（`@[]`）——报错而不是静默跳过，避免把漏写当成合法
+        if first && putil.peek_tag() == lex_rbracket {
+            putil.set_err(putil.peek_line(), putil.peek_col(), errors.syn_annot_empty())
+            return -1
+        }
+        first = false
+        var ai = parse_annot_item(out)
+        if ai < 0 {
+            return -1
+        }
+        last = ai
+        if putil.eat(lex_comma) {
+            // 继续解析下一条；容忍尾逗号（`@[a,]`）
+            if putil.peek_tag() == lex_rbracket {
+                putil.advance()
+                d = true
+            }
+        } else {
+            if !putil.expect(lex_rbracket, "']'") {
+                return -1
+            }
+            d = true
+        }
+    }
+    return last
+}
+
+// 注解名 token 判定：标识符，或任意关键字（保留字的 lexeme 在词法期照常入池，
+// 故 `@[inline]` / `@[unsafe]` 这类以保留字为名的注解可用）。注解名是开放的
+// 元数据命名空间，不该被保留字表限制；字面量与符号不放行（那是笔误而非命名）。
+// 用显式枚举而非区间判断——tag 值域里夹着大量符号与字面量，区间判定会把
+// `+`/`[`/`123` 之类也放进来。
+func annot_name_tok(t: i64) -> bool {
+    if t == lex_ident {
+        return true
+    }
+    if t == lex_func || t == lex_var || t == lex_const || t == lex_if ||
+        t == lex_else || t == lex_while || t == lex_for || t == lex_in ||
+        t == lex_return || t == lex_break || t == lex_continue ||
+        t == lex_switch || t == lex_case || t == lex_default || t == lex_when ||
+        t == lex_import || t == lex_as || t == lex_struct || t == lex_extends ||
+        t == lex_namespace || t == lex_pub || t == lex_using || t == lex_extern ||
+        t == lex_true || t == lex_false || t == lex_zero || t == lex_ref ||
+        t == lex_typekw || t == lex_enum || t == lex_unsafe || t == lex_repr ||
+        t == lex_asm || t == lex_panic || t == lex_port || t == lex_impl ||
+        t == lex_macro || t == lex_actor || t == lex_async || t == lex_goto ||
+        t == lex_with || t == lex_inline || t == lex_immut || t == lex_is ||
+        t == lex_reentrant || t == lex_await || t == lex_eager || t == lex_lazy ||
+        t == lex_module || t == lex_fixed || t == lex_move || t == lex_deep ||
+        t == lex_shared || t == lex_yield || t == lex_interface || t == lex_alias {
+        return true
+    }
+    return false
+}
+
+// 注解组内的一条：`名称` / `名称(参数...)`。登记后追加序号到 out。
+func parse_annot_item(ref out: table<i64>) -> i64 {
+    var line = putil.peek_line()
+    var col = putil.peek_col()
+    // 注解名：接受标识符与关键字 token。关键字（inline/async 等）的 lexeme
+    // 在词法期照常入池，故 `@[inline]` 这类以保留字为名的注解也能识别——
+    // 注解名是开放的元数据命名空间，不该被保留字表限制。字面量/符号不行。
+    var name: i64 = -1
+    var ntag = putil.peek_tag()
+    if annot_name_tok(ntag) {
+        name = interner.intern(putil.peek_lexeme())
+        putil.advance()
+    } else {
+        putil.set_err(line, col, errors.syn_annot_name_at(putil.describe(ntag)))
         return -1
     }
     var arg_off = len(g_ann_arg_ids)
@@ -395,18 +518,26 @@ func parse_annot_one() -> i64 {
         if !putil.eat(lex_rparen) {
             var d = false
             while !d {
-                var a = pexpr.parse_expr()
+                var a = parse_annot_arg()
                 if a < 0 {
                     return -1
                 }
+                // 早期拦截：调用/闭包/下标这些「一眼就有副作用或不可能求值」
+                // 的形态，在解析期就拒掉，诊断位置更准（指向参数本身而不是
+                // 整个声明）。常量引用与纯运算放行——它们要等符号表建好才
+                // 能求值，由语义阶段裁决。
                 if !is_annot_literal(a) {
-                    putil.set_err(putil.peek_line(), putil.peek_col(), errors.syn_annot_arg_type())
+                    putil.set_err(ast.line(a), ast.col(a), errors.syn_annot_arg_type())
                     return -1
                 }
                 table_push(g_ann_arg_ids, a)
                 argc = argc + 1
                 if putil.eat(lex_comma) {
-                    // 继续
+                    // 容忍尾逗号
+                    if putil.peek_tag() == lex_rparen {
+                        putil.advance()
+                        d = true
+                    }
                 } else {
                     if !putil.expect(lex_rparen, "')'") {
                         return -1
@@ -415,6 +546,21 @@ func parse_annot_one() -> i64 {
                 }
             }
         }
+    } else if putil.peek_tag() == lex_larrow {
+        // 裸箭头传参：`@[check <- n > 0]`——不带括号的单参数形态，
+        // 最常用的「用一个表达式当参数」写起来最省。
+        putil.advance()   // <-
+        var a = parse_annot_arg_value()
+        if a < 0 {
+            putil.set_err(line, col, errors.syn_annot_arrow())
+            return -1
+        }
+        if !is_annot_literal(a) {
+            putil.set_err(ast.line(a), ast.col(a), errors.syn_annot_arg_type())
+            return -1
+        }
+        table_push(g_ann_arg_ids, a)
+        argc = argc + 1
     }
     // 登记条目（声明节点 id 由 parse_annotated_decl 回填）
     var idx = len(g_ann_nodes)
@@ -424,11 +570,106 @@ func parse_annot_one() -> i64 {
     table_push(g_ann_arg_cnt, argc)
     table_push(g_ann_lines, line)
     table_push(g_ann_cols, col)
+    table_push(g_ann_arg_fbase, g_ann_base)
+    table_push(out, idx)
     return idx
 }
 
-// 注解参数是否编译期字面量：数字/浮点/字符串/字符/布尔/trit 字面量、
-// 一元正负/取反包字面量、表字面量（cell 值递归字面量）。其余一律非字面量。
+// 注解参数位的能力域路径：`unsafe.mem` / `unsafe.ext` / `unsafe.share` / `unsafe.lock`。
+// 表达式位（parse_primary）遇到 `unsafe` 只认 `unsafe.get(...)` / `unsafe.revoke(...)`，
+// 其余一律拒绝；但注解参数位要把「域」当名字用（`@[require(caller: unsafe.mem)]`
+// 表达的是「调用方须持 mem 域能力」），故此处特判并产出 N_PATH[Segment(unsafe),
+// Segment(mem)]——与普通命名空间路径同形，语义层按路径解析取末段域名。
+// 返回节点 id；不匹配返回 -2（交给常规表达式路径），失败返回 -1。
+func annot_try_cap_name() -> i64 {
+    if putil.peek_tag() != lex_unsafe {
+        return -2
+    }
+    if putil.peek_n(1) != lex_dot {
+        return -2
+    }
+    if putil.peek_n(2) != lex_ident {
+        return -2
+    }
+    var lx = putil.peek_lexeme_n(2)
+    // get / revoke 是真正的表达式（凭据操作），交给 parse_expr
+    if lx == "get" || lx == "revoke" {
+        return -2
+    }
+    var line = putil.peek_line()
+    var col = putil.peek_col()
+    putil.advance()   // unsafe
+    putil.advance()   // .
+    var cap = interner.intern(putil.peek_lexeme())
+    putil.advance()   // 域名
+    var path = ast.new_node(N_PATH, -1, -1, -1, line, col)
+    var segs: table<i64> = table_new_i64()
+    table_push(segs, ast.new_node(N_SEGMENT, interner.intern("unsafe"), -1, -1, line, col))
+    table_push(segs, ast.new_node(N_SEGMENT, cap, -1, -1, line, col))
+    ast.set_children(path, segs)
+    return path
+}
+
+// 注解的一个参数。三种形态：
+//   位置参数       `@[priority(3)]`             → 表达式节点
+//   命名参数       `@[require(caller: unsafe.mem)]` → N_NAMED_ARG[name=参数名]
+//   箭头传参       `@[check <- n > 0]`          → 裸表达式（组内 `名称 <- 表达式`）
+//   带括号的箭头   `@[check(<- n > 0)]`         → 裸表达式（参数位 `<-` 开头）
+//
+// 参数在解析期**只做语法登记**，不做求值与形态校验：常量在 collect 阶段才
+// 进符号表，解析期查不到（用户裁定「注解参数允许引用常量」）。语义阶段统一
+// 求值，无法求值时报错，绝不静默取零值。
+func parse_annot_arg() -> i64 {
+    // 参数位裸 `<-`：`@[check(<- n > 0)]` 与 `@[check <- n > 0]` 等价
+    if putil.peek_tag() == lex_larrow {
+        putil.advance()
+        return parse_annot_arg_value()
+    }
+    // 命名参数：`名称: 值`。判定用 lookahead——标识符后紧跟冒号。
+    // 注意 `::` 是独立 token（路径分隔），不会误判成命名参数。
+    if putil.peek_tag() == lex_ident && putil.peek_n(1) == lex_colon {
+        var line = putil.peek_line()
+        var col = putil.peek_col()
+        var kname = interner.intern(putil.peek_lexeme())
+        putil.advance()   // 名称
+        putil.advance()   // :
+        var v = parse_annot_arg_value()
+        if v < 0 {
+            return -1
+        }
+        var na = ast.new_node(N_NAMED_ARG, kname, -1, -1, line, col)
+        var nk: table<i64> = table_new_i64()
+        table_push(nk, v)
+        ast.set_children(na, nk)
+        return na
+    }
+    var a = parse_annot_arg_value()
+    if a < 0 {
+        return -1
+    }
+    return a
+}
+
+// 注解参数的值表达式：能力域路径（`unsafe.mem`）优先，否则常规表达式。
+// 单独一层是为了让「命名参数的值」与「位置参数」共用同一套值语法，
+// 避免两处各自演化出细微差异。
+func parse_annot_arg_value() -> i64 {
+    var cn = annot_try_cap_name()
+    if cn == -1 {
+        return -1
+    }
+    if cn >= 0 {
+        return cn
+    }
+    return pexpr.parse_expr()
+}
+
+// 注解参数是否编译期可静态求值（语法形态判定，不做实际求值）。
+// 允许：字面量、一元运算包字面量/可求值项、表字面量、元组字面量、
+//       命名参数（递归其值）、常量引用（N_VAR / N_PATH）、
+//       可求值项之间的二元/三元运算。
+// 拒绝：调用（可能带副作用）、赋值类、闭包、下标访问等。
+// 求值本身在语义阶段做；这里只挡掉「一眼就不可能」的形态，给出更早的诊断。
 func is_annot_literal(n: i64) -> bool {
     if n < 0 {
         return false
@@ -438,12 +679,31 @@ func is_annot_literal(n: i64) -> bool {
         tag == N_CHAR_LIT || tag == N_BOOL_LIT || tag == N_TRIT_LIT {
         return true
     }
+    // 常量引用：`@[priority(K)]` 里 K 是 const。解析期无法判定它到底是不是
+    // 常量（符号表未建），交给语义阶段裁决——这里放行。
+    if tag == N_VAR || tag == N_PATH {
+        return true
+    }
     if tag == N_UNARY {
-        // 一元负号/正号/取反包字面量（如 @test(-1) / @test(!true)）
         if ast.val(n) == U_NEG || ast.val(n) == U_NOT || ast.val(n) == U_BIT_NOT {
             return is_annot_literal(ast.child_at(n, 0))
         }
         return false
+    }
+    if tag == N_BINARY || tag == N_TERNARY {
+        // 运算本身可折叠（`@[priority(2 + 1)]`）；操作数递归判定
+        var k: i64 = 0
+        while k < ast.child_count(n) {
+            if !is_annot_literal(ast.child_at(n, k)) {
+                return false
+            }
+            k = k + 1
+        }
+        return true
+    }
+    if tag == N_NAMED_ARG {
+        // 命名参数：值在 children[0]
+        return is_annot_literal(ast.child_at(n, 0))
     }
     if tag == N_TABLE_LIT {
         // 表字面量 cell children = [TableId 或 -1, 值]；值递归字面量检查
@@ -451,6 +711,23 @@ func is_annot_literal(n: i64) -> bool {
         while k < ast.child_count(n) {
             var cell = ast.child_at(n, k)
             if !is_annot_literal(ast.child_at(cell, 1)) {
+                return false
+            }
+            k = k + 1
+        }
+        return true
+    }
+    if tag == N_TUPLE_LIT {
+        // 元组的每个元素都包一层 N_TUPLE_FIELD（名字 -1 = 位置元素，
+        // 否则为命名字段），值在 children[0]——必须穿透这层包装，
+        // 否则任何元组参数都会被误判成「不可求值」。
+        var k: i64 = 0
+        while k < ast.child_count(n) {
+            var fld = ast.child_at(n, k)
+            if ast.tag(fld) != N_TUPLE_FIELD {
+                return false
+            }
+            if !is_annot_literal(ast.child_at(fld, 0)) {
                 return false
             }
             k = k + 1

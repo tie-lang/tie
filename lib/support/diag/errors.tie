@@ -168,14 +168,48 @@ pub func sem_use_moved(name: string) -> string {
 }
 
 // ---------- @注解错误消息 ----------
-// 声明前置注解 `@name` / `@name(args)`：同名注解在同一个声明上重复 → 诊断。
-pub func syn_annot_dup(name: string) -> string {
-    return "注解 '" + name + "' 重复（同一声明上的同名注解只能出现一次）"
+// 注解形态：`@[a, b(...)]`。`@name` / `@name(args)` 的老形态已移除——
+// `@` 需要同时承担「声明注解」与「UI 元素块」两种角色，两者靠 lookahead 猜
+// 是语法歧义；`@[` 在第二字节分叉，词法层即可确定，无需回溯。
+pub func syn_annot_bracket() -> string {
+    return "注解必须以 '@[' 开始（'@name(args)' 形态已移除，请写 '@[name(args)]'）"
 }
 
-// 注解参数必须是编译期字面量（数字/字符串/字符/布尔/表字面量）。
+// 注解名不能为空：`@[]` 或 `@[,]`。
+pub func syn_annot_empty() -> string {
+    return "注解名不能为空（'@[' 后需要注解名）"
+}
+
+// 注解名必须是标识符（保留字不能当注解名）。
+pub func syn_annot_name_at(actual: string) -> string {
+    return "注解名必须是标识符，实际是 " + actual
+}
+
+// 命名参数格式：`名称: 值`，冒号后必须有值。
+pub func syn_annot_named() -> string {
+    return "命名参数格式错误（应为 '名称: 值'，冒号后需要值）"
+}
+
+// 箭头传参 `<-` 右侧必须是表达式。
+pub func syn_annot_arrow() -> string {
+    return "'<-' 右侧必须是表达式（箭头传参把右侧表达式的值作为注解参数）"
+}
+
+// 注解绑定符方向错：`+>` 只能写在注解之后，`<+` 只能写在声明之后。
+pub func syn_annot_bind_dir(which: string) -> string {
+    return "'" + which + "' 位置错误：'+>' 写在注解之后（'@[...] +> 声明'），'<+' 写在声明之后（'声明 <+ @[...]'）"
+}
+
+// 注解参数必须是编译期可求值的表达式（字面量、常量引用、或它们的组合）。
+// 求值发生在语义阶段（常量在 collect 阶段才进符号表，解析期查不到）；
+// 无法求值一律报错，绝不静默取零值——静默错误比编译失败危险得多。
 pub func syn_annot_arg_type() -> string {
-    return "注解参数必须是编译期字面量（数字/字符串/布尔/表字面量）"
+    return "注解参数必须是编译期可求值的表达式（字面量、常量引用或其组合；不允许调用有副作用的函数）"
+}
+
+// 同一声明上的同名注解重复。
+pub func syn_annot_dup(name: string) -> string {
+    return "注解 '" + name + "' 重复（同一声明上的同名注解只能出现一次）"
 }
 
 // 悬空注解：@ 注解后必须紧跟函数/struct/enum 声明（import 等其它声明的

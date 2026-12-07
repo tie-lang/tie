@@ -5,6 +5,16 @@ type tie<class>
 // 与设计稿 §3「100-108 九列直拷 + 109 file_ids」对齐）：
 //   100 tags · 101 names · 102 vals · 103 aux · 104 coff · 105 nchild ·
 //   106 children（扁平段）· 107 lines · 108 cols · 109 file_ids（节点→源文件）
+// 注解（字段 110-116；来源 = pstmt_top 的 g_ann_* 旁路注册表）。
+// 注解**故意不进 AST 节点流**（它是声明元数据，不是语法结构），因此单独成列：
+//   110 ann_nodes 每条注解附着的声明节点 id（-1 = 未附着）
+//   111 ann_names 注解名（字符串池 id）
+//   112 ann_argc  该条注解的参数个数
+//   113 ann_args  参数 AST 节点 id 扁平段（按 ann_argc 切分）
+//   114 ann_lines 注解起始行
+//   115 ann_cols  注解起始列
+//   116 ann_base  该条注解节点 id 的文件基址（0 = 主文件）
+// 逐条注解对应 110-111/112/114-116 的一行；113 是扁平段，长度 = Σann_argc。
 // tokens（字段 300-303；来源 = 主源词法重跑）：
 //   300 kinds · 301 text · 302 lines · 303 cols
 
@@ -44,6 +54,20 @@ pub func build_ast() {
         i = i + 1
     }
     push_col_i64(109, "file_ids", fids)
+    build_annot_cols()
+}
+
+// 注解列（110-116）。空表时也照常推空列——保持列集合恒定，
+// 下游按列名取值不必判「这一版有没有注解列」。
+func build_annot_cols() {
+    // 注解名：g_ann_names 已是池 id，走 str 列
+    push_col_i64(110, "ann_nodes", pstmt_top.g_ann_nodes)
+    push_col_str_ids(111, "ann_names", pstmt_top.g_ann_names)
+    push_col_i64(112, "ann_argc", pstmt_top.g_ann_arg_cnt)
+    push_col_i64(113, "ann_args", pstmt_top.g_ann_arg_ids)
+    push_col_i64(114, "ann_lines", pstmt_top.g_ann_lines)
+    push_col_i64(115, "ann_cols", pstmt_top.g_ann_cols)
+    push_col_i64(116, "ann_base", pstmt_top.g_ann_arg_fbase)
 }
 
 // tokens 阶段列构建：重跑主源词法（此刻 token 表已含末期 import 模块的词素，
