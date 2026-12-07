@@ -1,7 +1,8 @@
 type tie<class, unsafe:mem>
 namespace tl_tbl;
 // 带句柄版本：能判定「data 是否内嵌在句柄块内」，新编译器产物一律调它。
-pub unsafe fn tbl_grow_pure_h(h: i64, cap: i64, len: i64, data: i64, esz: i64, need: i64, out_cap: i64) -> i64 {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func tbl_grow_pure_h(h: i64, cap: i64, len: i64, data: i64, esz: i64, need: i64, out_cap: i64) -> i64 {
     if need <= cap {
         raw_write(int_to_ptr(out_cap), 0, cap)
         return data
@@ -28,7 +29,8 @@ pub unsafe fn tbl_grow_pure_h(h: i64, cap: i64, len: i64, data: i64, esz: i64, n
 // 旧 ABI（6 参，无句柄）：无条件释放旧缓冲。只保留给「旧编译器生成的产物」引用，
 // 保证新旧 tiec 与新旧归档不会在链接期互相断开；新产物一律走 tbl_grow_pure_h，
 // 因为那边才能识别内嵌数据（data = h + 56，不得单独 free）。
-pub unsafe fn tbl_grow_pure(cap: i64, len: i64, data: i64, esz: i64, need: i64, out_cap: i64) -> i64 {
+@[safety("尺寸参数必须与后续访问一致；构造出的句柄由调用方负责释放")]
+pub unsafe func tbl_grow_pure(cap: i64, len: i64, data: i64, esz: i64, need: i64, out_cap: i64) -> i64 {
     if need <= cap {
         raw_write(int_to_ptr(out_cap), 0, cap)
         return data
@@ -52,14 +54,16 @@ pub unsafe fn tbl_grow_pure(cap: i64, len: i64, data: i64, esz: i64, need: i64, 
 
 // 扩容（调用方已持锁）：读字段后委托 grow。保留给 tbl_ensure 等非热路径。
 // 固定容量上限（table<T, N, fixed>）在此拦截：need 超过上限即失败，绝不放宽。
-unsafe fn ensure_locked(h: i64, need: i64) -> i64 {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+unsafe func ensure_locked(h: i64, need: i64) -> i64 {
     var p = int_to_ptr(h)
     return grow(p, cap_v(p), len_v(p), data_v(p), esz_v(p) & TBL_MASK, need)
 }
 
 // 固定容量上限登记：声明点（table<T, N, fixed>）调用一次，把 cap 钉到恰好 n，
 // 并把上限写进句柄 @16。之后任何增长企图都被 ensure_locked 拦截。
-pub unsafe fn tbl_fix_p(h: i64, n: i64) {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func tbl_fix_p(h: i64, n: i64) {
     lock_enter(h)
     var p = int_to_ptr(h)
     var ln = len_v(p)
@@ -74,7 +78,8 @@ pub unsafe fn tbl_fix_p(h: i64, n: i64) {
 }
 
 // 公共扩容：持锁调用 ensure_locked（编译器编译期路径；对用户并发路径安全）。
-pub unsafe fn tbl_ensure(h: i64, need: i64) -> i64 {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func tbl_ensure(h: i64, need: i64) -> i64 {
     lock_enter(h)
     var d = ensure_locked(h, need)
     lock_leave(h)
@@ -82,7 +87,8 @@ pub unsafe fn tbl_ensure(h: i64, need: i64) -> i64 {
 }
 
 // 提交新长度（push 后调用）。公共路径持锁；tbl_push 锁内直写。
-pub unsafe fn tbl_set_len(h: i64, n: i64) {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func tbl_set_len(h: i64, n: i64) {
     lock_enter(h)
     set_len_v(int_to_ptr(h), n)
     lock_leave(h)
@@ -94,11 +100,13 @@ pub unsafe fn tbl_set_len(h: i64, n: i64) {
 // lock_of = 每次 push 白读 16 次字节）；扩容改用已读字段调 grow，不再重读句柄。
 // **并发语义完全不变**——同一临界区、同一 len 提交、同一扩容规则。
 
-pub unsafe fn tbl_reserve_p(h: i64, need: i64) {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func tbl_reserve_p(h: i64, need: i64) {
     tbl_reserve(h, need)
 }
 
-pub unsafe fn tbl_reserve(h: i64, need: i64) {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func tbl_reserve(h: i64, need: i64) {
     var p = int_to_ptr(h)
     var lk = lock_v(p)
     unsafe {

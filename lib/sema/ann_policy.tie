@@ -1,0 +1,405 @@
+type tie<class>
+// lib/sema/ann_policy.tie —— 注解判员（safety 安全契约）
+// ============================================================
+// 职责：把 `@[...]` 注解里**声明式承诺**翻译成编译器可判定的规则。
+// 本文件只做 safety 一族；require / check 另行扩展。
+//
+// # 为什么判员独立成模块
+// 注解注册表 `pann_*` 属于解析层（pstmt_top），消费点分散在语义层的三处
+// unsafe 调用检查（泛型调用 / 命名空间函数调用 / 方法调用）。若判据逻辑
+// 各写一遍，三处的措辞、放行条件极易走样——safety 一旦不一致，等于同一句
+// 承诺在不同调用形态下效力不同，比不检查更糟。故：判定只有一份实现在这里，
+// 调用点只负责「问一句能不能过，不能过就报」。
+//
+// # 依赖方向
+// 本模块 → pstmt_top（读注解）+ sstate（读签名与声明节点）+ errors（消息）。
+// 反向无依赖：parser 不认识判员，语义层按需调用。
+// 本模块由 semantic.tie 在 scheck / sinfer 之前 import。
+import "../front/pstmt_top.tie"
+import "../support/diag/errors.tie"
+import "./sstate.tie"
+
+namespace ann_policy {
+
+// ==================== 注解名常量 ====================
+// 名字以点分路径形式存进 interner（`safety`、`safety.provided`）。
+// 用常量而非每处现写字符串：判员与诊断共用同一份拼写，避免
+// `safty` 这类笔误让检查静默失效（注解名写错 = 注解被忽略 = 检查不成立，
+// 而编译器无从知道用户「想写的是哪个」）。
+//
+// 这些名字在首次使用时 intern（interner 是全局池，重复 intern 返回同 id）。
+
+// 注解族名：`@[safety(...)]` / `@[safety.provided(...)]` 同族。
+const ANN_SAFETY_FAMILY: string = "safety"
+// 具名形态：实现者担保「内部已处理，可安全调用」。
+const ANN_SAFETY_PROVIDED: string = "safety.provided"
+
+// ==================== 族名判定 ====================
+// 判断 aname（完整注解名，形如 "safety" 或 "safety.provided"）是否属于
+// family 族。族判定按**首段**比较，不按前缀字符串比较：
+//   `safety`         → 属于 safety 族（首段就是自己）
+//   `safety.provided`→ 属于 safety 族
+//   `safetyx`        → **不属于** safety 族（前缀比较会误判为属于）
+// 差别虽小但是真的：注解名是开放命名空间，`safetyx` 完全可能是别人的注解，
+// 用前缀匹配会把它当成 safety 去检查，从而对无关声明报「缺 safety 标注」。
+func ann_in_family(aname: string, family: string) -> bool {
+    var fn = str_len(family)
+    var an = str_len(aname)
+    if an < fn {
+        return false
+    }
+    if str.slice(aname, 0, fn) != family {
+        return false
+    }
+    // 首段之后必须是结束或 '.'，否则是名字更长而非同族
+    if an == fn {
+        return true
+    }
+    return str_char(aname, fn) == "."
+}
+
+// 声明节点上是否有**属于** family 族的注解（不管带不带参数、具名与否）。
+func has_family(decl: i64, family: string) -> bool {
+    var n = pstmt_top.pann_count(decl)
+    var i: i64 = 0
+    while i < n {
+        var nid = pstmt_top.pann_name(decl, i)
+        if nid >= 0 && ann_in_family(interner.lookup(nid), family) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// 声明节点上是否有完整名恰为 name 的注解（不按族展开）。
+func has_exact(decl: i64, name: string) -> bool {
+    var n = pstmt_top.pann_count(decl)
+    var target = interner.intern(name)
+    var i: i64 = 0
+    while i < n {
+        if pstmt_top.pann_name(decl, i) == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// ==================== 注解文本还原 ====================
+// 把一个节点还原成可读文本，供诊断里回显「实现者到底承诺了什么」。
+//
+// 这不是格式化输出（没有精确空格/括号风格），目标是**人能读懂**：报错时
+// 让读者不必跳回源码就知道自己漏看了哪句承诺。故宁可略带冗余也要信息完整。
+//
+// # 为什么读 sstate 的列而不读 ast
+// 注解参数节点的 id 来自解析期，但**本函数运行在语义阶段**，那时 ast 表
+// 已经被 ast.reset() 清空（semantic_q1 的装载收尾），只剩 sstate 的
+// s_tags/s_names/s_vals/s_coff/s_nchild 九列留有内容。用 ast.tag()/ast.val()
+// 读会一律拿到越界默认值 ⇒ 每个参数都还原成 `?`（实测 `@[safety(42)]`
+// 也显示 `@[safety(?)]`）。故一律走 `s_*` 列访问。
+//
+// 两套表在节点 id 上是**同域**的（copy_ast_tables 逐行 ast.tag(k) →
+// s_tags[k]），所以节点 id 可以直接互用，差的只是「读哪张表」。
+//
+// 无注解参数是闭包/方法调用等形态时落到 `?`——但注意注解参数在解析期已由
+// is_annot_literal 拦过一轮，能走到这里的基本都是字面量/名字/纯运算。
+pub func node_text(n: i64) -> string {
+    if n < 0 {
+        return "?"
+    }
+    if n >= s_n {
+        return "?"
+    }
+    var t = s_tags[n]
+    // 字面量：整数/浮点的值在 val 上。**浮点这里不还原成数字文本**——
+    // tie 侧没有 f64→string 的内置格式化（to_string 只吃 i64），硬凑会
+    // 得到精度可疑的伪文本。注解里的浮点参数极少见，宁可给出类型占位
+    // `<float>`，也不打一个看着精确、实则可能错的数字。
+    if t == sstate.S_N_INT_LIT {
+        return to_string(s_vals[n])
+    }
+    if t == sstate.S_N_FLOAT_LIT {
+        return "<float>"
+    }
+    if t == sstate.S_N_STR_LIT {
+        // 字符串字面量的池 id 在 **name 槽**（见 pexpr_p2 / pstmt_ui 的
+        // `new_node(N_STR_LIT, lid, -1, ...)`），不在 val 槽——按 val 取会
+        // 拿到 -1，回显成 `@[safety(?)]` 这种没有信息量的空壳。
+        //
+        // 池里存的是**带引号的源码形态**（实测 `\"调用前必须确认…\"`），
+        // 故这里不再补引号——补了会变成 `""…""` 双重引号。
+        return interner.lookup(s_names[n])
+    }
+    if t == sstate.S_N_CHAR_LIT {
+        return interner.lookup(s_names[n])
+    }
+    if t == sstate.S_N_BOOL_LIT {
+        if s_vals[n] != 0 {
+            return "true"
+        }
+        return "false"
+    }
+    // 名字：val 是字符串池 id
+    if t == sstate.S_N_VAR {
+        return interner.lookup(s_vals[n])
+    }
+    // 一元：`-x` / `!x` / `~x`。符号按 op 码区分（U_*），不能一律省掉——
+    // `@[check <- n > 0]` 与 `@[check <- -n > 0]` 是两条不同承诺。
+    if t == sstate.S_N_UNARY {
+        var uop = s_vals[n]
+        var pre = "?"
+        if uop == ast.U_NEG {
+            pre = "-"
+        } else if uop == ast.U_NOT {
+            pre = "!"
+        } else if uop == ast.U_BIT_NOT {
+            pre = "~"
+        }
+        return pre + node_text(sstate.child(n, 0))
+    }
+    // 二元：递归还原两侧
+    if t == sstate.S_N_BINARY {
+        var opstr = binop_text(s_vals[n])
+        return "(" + node_text(sstate.child(n, 0)) + " " + opstr + " " + node_text(sstate.child(n, 1)) + ")"
+    }
+    // 命名参数 `名称: 值`：名字在 val，值在 child 0
+    if t == ast.N_NAMED_ARG {
+        var nm = interner.lookup(s_vals[n])
+        return nm + ": " + node_text(sstate.child(n, 0))
+    }
+    // 元组：穿透 N_TUPLE_FIELD 包装，值在 children[0]
+    if t == sstate.S_N_TUPLE_LIT {
+        var sb = string_builder()
+        sb_append(sb, "(")
+        var i: i64 = 0
+        var nc = sstate.nchild(n)
+        while i < nc {
+            if i > 0 {
+                sb_append(sb, ", ")
+            }
+            sb_append(sb, node_text(sstate.child(sstate.child(n, i), 0)))
+            i = i + 1
+        }
+        sb_append(sb, ")")
+        return sb_build(sb)
+    }
+    // 表字面量：每个 cell 结构是 [TableId 或 -1, 值]，**值在索引 1**。
+    // 按索引 0 取会拿到 cell 的槽号而不是元素值（与 is_annot_literal 同源，
+    // 那里也是取 child_at(cell, 1)）。
+    if t == sstate.S_N_TABLE_LIT {
+        var sb2 = string_builder()
+        sb_append(sb2, "{")
+        var j: i64 = 0
+        var nc2 = sstate.nchild(n)
+        while j < nc2 {
+            if j > 0 {
+                sb_append(sb2, ", ")
+            }
+            sb_append(sb2, node_text(sstate.child(sstate.child(n, j), 1)))
+            j = j + 1
+        }
+        sb_append(sb2, "}")
+        return sb_build(sb2)
+    }
+    // 路径 `unsafe.mem` 之类：逐段拼接。段节点是 N_SEGMENT，名字在 val。
+    if t == sstate.S_N_PATH {
+        var sb3 = string_builder()
+        var k: i64 = 0
+        var nc3 = sstate.nchild(n)
+        while k < nc3 {
+            if k > 0 {
+                sb_append(sb3, ".")
+            }
+            sb_append(sb3, interner.lookup(s_vals[sstate.child(n, k)]))
+            k = k + 1
+        }
+        return sb_build(sb3)
+    }
+    return "?"
+}
+
+// 二元运算符的可读文本。op 编码见 ast.tie 的 `B_*` 常量
+// （0=Add 1=Sub 2=Mul 3=Div 4=Mod 5=Eq 6=NotEq 7=Lt 8=Gt 9=Le 10=Ge
+//   11=And 12=Or 13=BitAnd 14=BitOr 15=BitXor 16=Shl 17=Shr）。
+// **直接引用 ast 常量而不硬编码数字**：这套编码与解析/后端共用一处定义，
+// 手抄数字会在别名顺序调整时静默错位，诊断里打出错误的符号。
+func binop_text(op: i64) -> string {
+    if op == ast.B_ADD {
+        return "+"
+    }
+    if op == ast.B_SUB {
+        return "-"
+    }
+    if op == ast.B_MUL {
+        return "*"
+    }
+    if op == ast.B_DIV {
+        return "/"
+    }
+    if op == ast.B_MOD {
+        return "%"
+    }
+    if op == ast.B_EQ {
+        return "=="
+    }
+    if op == ast.B_NOTEQ {
+        return "!="
+    }
+    if op == ast.B_LT {
+        return "<"
+    }
+    if op == ast.B_GT {
+        return ">"
+    }
+    if op == ast.B_LE {
+        return "<="
+    }
+    if op == ast.B_GE {
+        return ">="
+    }
+    if op == ast.B_AND {
+        return "&&"
+    }
+    if op == ast.B_OR {
+        return "||"
+    }
+    if op == ast.B_BITAND {
+        return "&"
+    }
+    if op == ast.B_BITOR {
+        return "|"
+    }
+    if op == ast.B_BITXOR {
+        return "^"
+    }
+    if op == ast.B_SHL {
+        return "<<"
+    }
+    if op == ast.B_SHR {
+        return ">>"
+    }
+    return "?"
+}
+
+// 某条注解（声明 decl 上的第 i 条）的完整可读形式，如
+// `safety("调用前必须确认 len <= 容量上限")`，供诊断回显。
+pub func ann_text(decl: i64, i: i64) -> string {
+    var nid = pstmt_top.pann_name(decl, i)
+    if nid < 0 {
+        return ""
+    }
+    var sb = string_builder()
+    sb_append(sb, interner.lookup(nid))
+    var argc = pstmt_top.pann_argc(decl, i)
+    if argc > 0 {
+        sb_append(sb, "(")
+        var k: i64 = 0
+        while k < argc {
+            if k > 0 {
+                sb_append(sb, ", ")
+            }
+            sb_append(sb, node_text(pstmt_top.pann_arg_node(decl, i, k)))
+            k = k + 1
+        }
+        sb_append(sb, ")")
+    }
+    return sb_build(sb)
+}
+
+// 把声明上**所有** safety 族注解拼成一段，供报错时回显。
+// 空串 = 声明上没有任何 safety 注解（调用方据空串决定话术）。
+pub func safety_doc(decl: i64) -> string {
+    var n = pstmt_top.pann_count(decl)
+    var sb = string_builder()
+    var found = false
+    var i: i64 = 0
+    while i < n {
+        var nid = pstmt_top.pann_name(decl, i)
+        if nid >= 0 && ann_in_family(interner.lookup(nid), ANN_SAFETY_FAMILY) {
+            if found {
+                sb_append(sb, "; ")
+            }
+            sb_append(sb, "@[")
+            sb_append(sb, ann_text(decl, i))
+            sb_append(sb, "]")
+            found = true
+        }
+        i = i + 1
+    }
+    if !found {
+        return ""
+    }
+    return sb_build(sb)
+}
+
+// ==================== 判员 ①：unsafe func 必须声明安全契约 ====================
+// `unsafe func` 把「调用者须自行担保」写进了类型系统，但**担保什么**只有
+// 实现者知道。没有这句承诺，调用者只能靠读实现来猜——而实现一旦改动，
+// 猜出来的结论就失真了。
+//
+// 故规则是：凡有函数体的 `unsafe func`，必须挂 `@[safety(...)]` 或
+// `@[safety.provided(...)]`，把承诺写成编译器可见的文本。缺失即编译错误。
+//
+// **不强制 `unsafe extern fn`**：外部实现不在语言保证范围内，`safety` 只能
+// 描述「调用前提」，而 extern 的前提本就由外部头文件约定；强制只会催生
+// 一堆空洞标注，稀释机制的意义。
+//
+// 返回：0 = 通过，-1 = 违规（sm_err_* 已置）。
+pub func check_unsafe_decl(decl: i64, is_extern: bool) -> i64 {
+    if is_extern {
+        return 0
+    }
+    if has_family(decl, ANN_SAFETY_FAMILY) {
+        return 0
+    }
+    sm_err_line = s_lines[decl]
+    sm_err_col = s_cols[decl]
+    sm_err_msg = errors.ann_safety_missing(decl_name(decl))
+    return -1
+}
+
+// ==================== 判员 ②：安全上下文的调用放行判定 ====================
+// 调用一个 unsafe 函数时，若调用点不在 unsafe 上下文，原则上拒绝
+// （现有 g_unsafe_depth 规则）。safety 在此之上加一条**豁免**：
+// 实现者若标了 `@[safety.provided(...)]`，表示「内部已把不安全部分处理掉，
+// 外部可安全调用」，则安全上下文的调用**放行**。
+//
+// 这样 `unsafe` 的语义从「调用者自己担保」升级成「实现者担保 + 编译器核对」：
+// 承诺写在声明上，调用点由编译器对照，双方不必口头约定。
+//
+// 返回：0 = 放行，-1 = 拒绝（sm_err_* 已置，含注解文本回显）。
+// what 描述调用形态（「函数」/「方法」/「泛型函数」），只影响话术。
+pub func check_unsafe_call(decl: i64, fname: string, what: string, line: i64, col: i64) -> i64 {
+    // 实现者已担保为安全 ⇒ 放行。
+    if has_exact(decl, ANN_SAFETY_PROVIDED) {
+        return 0
+    }
+    sm_err_line = line
+    sm_err_col = col
+    var doc = safety_doc(decl)
+    if doc == "" {
+        // 声明上没有 safety 注解：两件事同时成立——实现者没写承诺，
+        // 调用者也不在 unsafe 上下文。分开说清楚，避免读者以为只要
+        // 「加个 unsafe 块」就万事大吉。
+        sm_err_msg = errors.ann_unsafe_call_no_doc(what, fname)
+        return -1
+    }
+    sm_err_msg = errors.ann_unsafe_call_doc(what, fname, doc)
+    return -1
+}
+
+// 声明节点的名字（用于诊断）。名字在 s_names 槽（字符串池 id）。
+// 匿名声明（理论不可达：能标 safety 的都是具名声明）退化为 `<匿名>`。
+func decl_name(decl: i64) -> string {
+    if decl < 0 || decl >= s_n {
+        return "<匿名>"
+    }
+    var nid = s_names[decl]
+    if nid < 0 {
+        return "<匿名>"
+    }
+    return interner.lookup(nid)
+}
+
+}

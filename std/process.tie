@@ -4,7 +4,7 @@ type tie<class, unsafe:mem>
 // 内置 exec_code/exec_output 的 C ABI 桥——0-Rust 路径（阶段 4）的关键证明：
 // tie 程序直接声明并调用 libc 函数，不再依赖 Rust 桥实现。
 //
-// extern 声明（语言特性）：`extern fn system(cmd: string) -> i32;`——
+// extern 声明（语言特性）：`extern func system(cmd: string) -> i32;`——
 // 声明链接期符号 system（libc system，Windows msvcrt 默认已链），无函数体，
 // 编译路径由 IR 层发射 LLVM `declare`，调用点生成普通 call，clang 链接时
 // 自动解析 msvcrt 符号。解释路径不支持调用 extern（报"仅编译路径可用"）。
@@ -23,7 +23,7 @@ type tie<class, unsafe:mem>
 // 命名规范：命名空间内函数不加 process_ 前缀；pub func 显式导出。
 
 // extern 声明：libc system（执行命令，返回退出码）。仅顶层裸名（无命名空间限定）。
-unsafe extern fn system(cmd: string) -> i32;
+unsafe extern func system(cmd: string) -> i32;
 
 // ============================================================================
 // 进程超时强杀：kernel32 进程控制直绑（CreateProcessW 系）。
@@ -42,13 +42,13 @@ unsafe extern fn system(cmd: string) -> i32;
 // TerminateProcess，且零编译器改动。约定：exit_code=-1 表示"未能启动"或"超时被杀"
 // （此时以 timed_out 区分）。
 // ============================================================================
-unsafe extern fn CreateProcessW(lpApplicationName: ptr<u8>, lpCommandLine: ptr<u8>,
+unsafe extern func CreateProcessW(lpApplicationName: ptr<u8>, lpCommandLine: ptr<u8>,
     lpProcessAttributes: i64, lpThreadAttributes: i64, bInheritHandles: i32,
     dwCreationFlags: u32, lpEnvironment: i64, lpCurrentDirectory: i64,
     lpStartupInfo: ptr<u8>, lpProcessInformation: ptr<u8>) -> i32
-unsafe extern fn WaitForSingleObject(hHandle: i64, dwMilliseconds: u32) -> u32
-unsafe extern fn GetExitCodeProcess(hProcess: i64, lpExitCode: ptr<u8>) -> i32
-unsafe extern fn CloseHandle(hObject: i64) -> i32
+unsafe extern func WaitForSingleObject(hHandle: i64, dwMilliseconds: u32) -> u32
+unsafe extern func GetExitCodeProcess(hProcess: i64, lpExitCode: ptr<u8>) -> i32
+unsafe extern func CloseHandle(hObject: i64) -> i32
 
 namespace process;
 // 执行命令并返回退出码（0 = 成功，非 0 = 失败；Windows 上为命令的退出码）。
@@ -232,7 +232,8 @@ func wide16(s: string) -> table<i64> {
 }
 
 // UTF-16LE 宽 C 串（带尾双 0）→ 自 alloc 缓冲。
-unsafe fn wcstr(s: string) -> ptr<u8> {
+@[safety("把 string 转成以 0 结尾的宽/窄字符缓冲并返回裸指针：调用方负责释放该缓冲，且不得在释放后使用")]
+unsafe func wcstr(s: string) -> ptr<u8> {
     var b = wide16(s)
     var p = alloc(len(b) + 2)
     var i: i64 = 0
@@ -246,7 +247,8 @@ unsafe fn wcstr(s: string) -> ptr<u8> {
 }
 
 // 零填充 alloc（STARTUPINFO/PROCESS_INFORMATION 需清零）。
-unsafe fn zalloc(n: i64) -> ptr<u8> {
+@[safety("分配 n 字节并清零，返回裸指针：调用方负责在用完后释放，n 必须为正")]
+unsafe func zalloc(n: i64) -> ptr<u8> {
     var p = alloc(n)
     var i: i64 = 0
     while i < n {
@@ -257,7 +259,8 @@ unsafe fn zalloc(n: i64) -> ptr<u8> {
 }
 
 // 小端 u32 写缓冲。
-unsafe fn wr_u32(p: ptr<u8>, off: i64, v: i64) {
+@[safety("向 p+off 写 4 字节小端整数：p 必须是至少 off+4 字节可写的缓冲，本函数不校验边界")]
+unsafe func wr_u32(p: ptr<u8>, off: i64, v: i64) {
     deref_write(ptr_add(p, off), to_u8(v & 0xFF))
     deref_write(ptr_add(p, off + 1), to_u8((v >> 8) & 0xFF))
     deref_write(ptr_add(p, off + 2), to_u8((v >> 16) & 0xFF))
@@ -265,7 +268,8 @@ unsafe fn wr_u32(p: ptr<u8>, off: i64, v: i64) {
 }
 
 // 小端 u32 读缓冲。
-unsafe fn rd_u32(p: ptr<u8>, off: i64) -> i64 {
+@[safety("从 p+off 读 4 字节小端整数：p 必须是至少 off+4 字节可读的缓冲，本函数不校验边界")]
+unsafe func rd_u32(p: ptr<u8>, off: i64) -> i64 {
     return to_i64(deref(ptr_add(p, off))) |
         (to_i64(deref(ptr_add(p, off + 1))) << 8) |
         (to_i64(deref(ptr_add(p, off + 2))) << 16) |
@@ -273,7 +277,8 @@ unsafe fn rd_u32(p: ptr<u8>, off: i64) -> i64 {
 }
 
 // 小端 8 字节（HANDLE/指针）读缓冲。
-unsafe fn rd_u64(p: ptr<u8>, off: i64) -> i64 {
+@[safety("从 p+off 读 8 字节小端整数：p 必须是至少 off+8 字节可读的缓冲，本函数不校验边界")]
+unsafe func rd_u64(p: ptr<u8>, off: i64) -> i64 {
     var v: i64 = 0
     var k: i64 = 0
     while k < 8 {

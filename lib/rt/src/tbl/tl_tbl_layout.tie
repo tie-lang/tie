@@ -3,7 +3,7 @@ type tie<class, unsafe:mem>
 // 运行库自身**没有** printf/exit 通道（panic 一律由 codegen 就地发射），所以这里只声明、
 // 由 tiec 生成定义；trm_lite.a 是单成员归档，用到表的程序必然带上该引用。
 // void 桥按 i64 返回声明（x64 ABI 下调用方忽略返回值）。
-unsafe extern fn tie_oom_fail(need: i64) -> i64
+unsafe extern func tie_oom_fail(need: i64) -> i64
 // 固定容量越限入口：table<T, N, fixed> 写超过 N 时由 codegen 发射定义（printf 诊断 +
 // 统一失败语义），与 tie_oom_fail 同构；运行库只声明、调用。
 // core/tbl/tl_tbl.tie —— trm-lite 字节层表容器（命名空间 tl_tbl）。
@@ -64,26 +64,32 @@ pub func contract_v3() -> i64 {
 // {refcount@24, esz@32, lock@40, data@48}。句柄与表头同块分配，tbl_release 只 free 一次；
 // 元素缓冲仍独立分配。
 // esz 高位带「深表」标记位，读取方自己按 TBL_MASK 掩（与旧写法一致）。
-pub unsafe fn hdr_v(p: ptr<u8>) -> ptr<u8> {
+@[safety("p 必须指向本运行时表句柄（48 字节布局）；指针来自非表对象时字段读写语义未定义")]
+pub unsafe func hdr_v(p: ptr<u8>) -> ptr<u8> {
     return int_to_ptr(ptr_to_int(p) + 24)
 }
-pub unsafe fn len_v(p: ptr<u8>) -> i64 {
+@[safety("p 必须指向本运行时表句柄（48 字节布局）；指针来自非表对象时字段读写语义未定义")]
+pub unsafe func len_v(p: ptr<u8>) -> i64 {
     return r_i64(p, 0)
 }
-pub unsafe fn set_len_v(p: ptr<u8>, v: i64) {
+@[safety("p 必须指向本运行时表句柄；写入的是句柄头部字段，字段偏移由布局常量固定")]
+pub unsafe func set_len_v(p: ptr<u8>, v: i64) {
     w_i64(p, 0, v)
 }
-pub unsafe fn cap_v(p: ptr<u8>) -> i64 {
+@[safety("p 必须指向本运行时表句柄（48 字节布局）；指针来自非表对象时字段读写语义未定义")]
+pub unsafe func cap_v(p: ptr<u8>) -> i64 {
     return r_i64(p, 8)
 }
-pub unsafe fn set_cap_v(p: ptr<u8>, v: i64) {
+@[safety("p 必须指向本运行时表句柄；写入的是句柄头部字段，字段偏移由布局常量固定")]
+pub unsafe func set_cap_v(p: ptr<u8>, v: i64) {
     w_i64(p, 8, v)
 }
 // 固定容量上限（table<T, N, fixed>）：句柄 @16 存 `limit * 65536 + 65535`。
 // 低 16 位是标记：只有 set_fix_v 写过的槽才被认作上限，未初始化/其它用途的
 // 堆垃圾不会被误判（旧一代 codegen 不写该槽时仍然安全）。普通表为 0。
 // 上限只由 tbl_fix_p 在声明点写入，之后任何增长企图（need > limit）都走失败入口。
-pub unsafe fn fix_v(p: ptr<u8>) -> i64 {
+@[safety("p 必须指向本运行时表句柄（48 字节布局）；指针来自非表对象时字段读写语义未定义")]
+pub unsafe func fix_v(p: ptr<u8>) -> i64 {
     var w = r_i64(p, 16)
     if w <= 0 {
         return 0
@@ -94,51 +100,64 @@ pub unsafe fn fix_v(p: ptr<u8>) -> i64 {
     }
     return q
 }
-pub unsafe fn set_fix_v(p: ptr<u8>, v: i64) {
+@[safety("p 必须指向本运行时表句柄；写入的是句柄头部字段，字段偏移由布局常量固定")]
+pub unsafe func set_fix_v(p: ptr<u8>, v: i64) {
     w_i64(p, 16, v * 65536 + 65535)
 }
 // 以 i64 句柄为参数的包装（codegen 侧按 i64 调用，避免 ptr/i64 形参类型不匹配）。
-pub unsafe fn tbl_fix_lim(h: i64) -> i64 {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func tbl_fix_lim(h: i64) -> i64 {
     return fix_v(int_to_ptr(h))
 }
-pub unsafe fn refc_v(p: ptr<u8>) -> i64 {
+@[safety("p 必须指向本运行时表句柄（48 字节布局）；指针来自非表对象时字段读写语义未定义")]
+pub unsafe func refc_v(p: ptr<u8>) -> i64 {
     return r_i64(hdr_v(p), 0)
 }
-pub unsafe fn set_refc_v(p: ptr<u8>, v: i64) {
+@[safety("p 必须指向本运行时表句柄；写入的是句柄头部字段，字段偏移由布局常量固定")]
+pub unsafe func set_refc_v(p: ptr<u8>, v: i64) {
     w_i64(hdr_v(p), 0, v)
 }
-pub unsafe fn esz_v(p: ptr<u8>) -> i64 {
+@[safety("p 必须指向本运行时表句柄（48 字节布局）；指针来自非表对象时字段读写语义未定义")]
+pub unsafe func esz_v(p: ptr<u8>) -> i64 {
     return r_i64(hdr_v(p), 8)
 }
-pub unsafe fn set_esz_v(p: ptr<u8>, v: i64) {
+@[safety("p 必须指向本运行时表句柄；写入的是句柄头部字段，字段偏移由布局常量固定")]
+pub unsafe func set_esz_v(p: ptr<u8>, v: i64) {
     w_i64(hdr_v(p), 8, v)
 }
-pub unsafe fn lock_v(p: ptr<u8>) -> i64 {
+@[safety("p 必须指向本运行时表句柄（48 字节布局）；指针来自非表对象时字段读写语义未定义")]
+pub unsafe func lock_v(p: ptr<u8>) -> i64 {
     return r_i64(hdr_v(p), 16)
 }
-pub unsafe fn set_lock_v(p: ptr<u8>, v: i64) {
+@[safety("p 必须指向本运行时表句柄；写入的是句柄头部字段，字段偏移由布局常量固定")]
+pub unsafe func set_lock_v(p: ptr<u8>, v: i64) {
     w_i64(hdr_v(p), 16, v)
 }
-pub unsafe fn data_v(p: ptr<u8>) -> i64 {
+@[safety("p 必须指向本运行时表句柄（48 字节布局）；指针来自非表对象时字段读写语义未定义")]
+pub unsafe func data_v(p: ptr<u8>) -> i64 {
     return r_i64(hdr_v(p), 24)
 }
-pub unsafe fn set_data_v(p: ptr<u8>, v: i64) {
+@[safety("p 必须指向本运行时表句柄；写入的是句柄头部字段，字段偏移由布局常量固定")]
+pub unsafe func set_data_v(p: ptr<u8>, v: i64) {
     w_i64(hdr_v(p), 24, v)
 }
 
 // 裸槽读写：p 是**任意 i64 槽地址**（out 形参、元素槽、配对栈），与句柄无关。
 // 这类访问不能借用句柄访问器——句柄访问器的偏移随布局变化，裸槽永远是槽首。
-pub unsafe fn raw_read(p: ptr<u8>, off: i64) -> i64 {
+@[safety("p 必须指向至少 off+8 字节可读写的缓冲区；本函数不校验上界")]
+pub unsafe func raw_read(p: ptr<u8>, off: i64) -> i64 {
     return r_i64(p, off)
 }
-pub unsafe fn raw_write(p: ptr<u8>, off: i64, v: i64) {
+@[safety("p 必须指向至少 off+8 字节可读写的缓冲区；本函数不校验上界")]
+pub unsafe func raw_write(p: ptr<u8>, off: i64, v: i64) {
     w_i64(p, off, v)
 }
 import "../mnn/tl_k32.tie"
 
 // ---------- 句柄 i64 字段逐字节读写 ----------
 // deref/deref_write 对 ptr<u8> 是单字节存取，i64 字段须 8 字节组装。
-pub unsafe fn w_i64(p: ptr<u8>, off: i64, v: i64) {
+@[safety("p 必须指向至少 off+8 字节可读写的缓冲区；本函数不校验上界")]
+pub unsafe func w_i64(p: ptr<u8>, off: i64, v: i64) {
     var k: i64 = 0
     while k < 8 {
         deref_write(int_to_ptr(ptr_to_int(p) + off + k), (v >> (k * 8)) & 255)
@@ -146,7 +165,8 @@ pub unsafe fn w_i64(p: ptr<u8>, off: i64, v: i64) {
     }
 }
 
-pub unsafe fn r_i64(p: ptr<u8>, off: i64) -> i64 {
+@[safety("p 必须指向至少 off+8 字节可读写的缓冲区；本函数不校验上界")]
+pub unsafe func r_i64(p: ptr<u8>, off: i64) -> i64 {
     var v: i64 = 0
     var k: i64 = 0
     while k < 8 {
@@ -160,7 +180,8 @@ pub unsafe fn r_i64(p: ptr<u8>, off: i64) -> i64 {
 // 带检查的分配：`alloc` 返回 0 表示 OOM，此时走 tie_oom_fail —— 分配失败必须是**可见
 // 失败**（诊断 + panic 收尾），不允许 null 句柄继续传播成下游的野指针崩溃。
 // 运行库内部所有 alloc 一律改走这里。
-pub unsafe fn ack(n: i64) -> ptr<u8> {
+@[safety("尺寸参数必须与后续访问一致；构造出的句柄由调用方负责释放")]
+pub unsafe func ack(n: i64) -> ptr<u8> {
     var p = alloc(n)
     if ptr_to_int(p) == 0 {
         tie_oom_fail(n)
@@ -173,7 +194,8 @@ pub unsafe fn ack(n: i64) -> ptr<u8> {
 // **元素数据缓冲绝不能走这里**——数据尺寸随 esz*cap 变化，会与 64/120 等
 // 对象尺寸偶然相等（i64 表 cap=8 恰好 64 字节），一旦进了池就与「用 free
 // 归还系统堆」的数据释放路径冲突，直接堆损坏 0xC0000374。
-pub unsafe fn obk(n: i64) -> ptr<u8> {
+@[safety("尺寸参数必须与后续访问一致；构造出的句柄由调用方负责释放")]
+pub unsafe func obk(n: i64) -> ptr<u8> {
     if n == 32 || n == 56 || n == 64 || n == 120 {
         pk_ensure()
         lock_enter_lk(g_pk_cs)
@@ -186,13 +208,15 @@ pub unsafe fn obk(n: i64) -> ptr<u8> {
 
 // 每表锁：句柄 @32 存 CRITICAL_SECTION 缓冲地址（tbl_new 时 alloc+init）。
 // 自持 extern 后 tl_tbl.o 仅含 tl_tbl$*，任意形态程序按需提取不撞符号。
-pub unsafe fn lock_of(h: i64) -> i64 {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func lock_of(h: i64) -> i64 {
     return lock_v(int_to_ptr(h))
 }
 // 锁可选：非 `shared` 表不装锁（句柄 @40 为 0），此时加解锁是空操作。
 // 判据在生成代码侧（编译期「是否可能被另一执行流访问」），运行库只按句柄
 // 里有没有锁决定做不做——没有锁不等于漏锁，因为判定发生在编译期。
-pub unsafe fn lock_enter(h: i64) {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func lock_enter(h: i64) {
     var lk = lock_of(h)
     if lk != 0 {
         unsafe {
@@ -200,7 +224,8 @@ pub unsafe fn lock_enter(h: i64) {
         }
     }
 }
-pub unsafe fn lock_leave(h: i64) {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func lock_leave(h: i64) {
     var lk = lock_of(h)
     if lk != 0 {
         unsafe {
@@ -211,14 +236,16 @@ pub unsafe fn lock_leave(h: i64) {
 // 按**裸锁指针**加解锁：热路径只读一次句柄（`var lk = lock_v(p)`）后直接调这里，
 // 省掉第二次访存。lk == 0 表示该表没有锁（非 shared 表），此时是空操作——
 // 这些路径必须走带守卫的包装，直接调 Win32 会让零锁表当场崩。
-pub unsafe fn lock_enter_lk(lk: i64) {
+@[safety("所有裸地址/句柄参数必须由本运行时分配且仍有效；本函数不做有效性校验")]
+pub unsafe func lock_enter_lk(lk: i64) {
     if lk != 0 {
         unsafe {
             EnterCriticalSection(lk);
         }
     }
 }
-pub unsafe fn lock_leave_lk(lk: i64) {
+@[safety("所有裸地址/句柄参数必须由本运行时分配且仍有效；本函数不做有效性校验")]
+pub unsafe func lock_leave_lk(lk: i64) {
     if lk != 0 {
         unsafe {
             LeaveCriticalSection(lk);
@@ -227,7 +254,8 @@ pub unsafe fn lock_leave_lk(lk: i64) {
 }
 // 给已有句柄补装一把锁（独立分配 64 字节 CS 缓冲并回写 @40）。
 // 生成代码在「该表可能跨执行流访问」时才调用；句柄块因此可以只有 56 字节。
-pub unsafe fn lock_attach(h: i64) -> i64 {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func lock_attach(h: i64) -> i64 {
     var p = int_to_ptr(h)
     if lock_v(p) != 0 {
         return 0
@@ -247,7 +275,8 @@ pub unsafe fn lock_attach(h: i64) -> i64 {
 // 就地初始化每表锁：句柄块尾部（24 句柄 + 32 表头 = 56）紧跟 64 字节
 // CRITICAL_SECTION 缓冲，不再单独 malloc —— 建表从 3 次分配降到 2 次，
 // 释放也只需一次 free。lock 字段记自身地址，锁与句柄同生共死。
-pub unsafe fn init_lock(p: ptr<u8>) -> i64 {
+@[safety("p 必须指向本运行时表句柄（48 字节布局）；指针来自非表对象时字段读写语义未定义")]
+pub unsafe func init_lock(p: ptr<u8>) -> i64 {
     var base = ptr_to_int(p) + 56
     unsafe {
         InitializeCriticalSection(base)
@@ -259,7 +288,8 @@ pub unsafe fn init_lock(p: ptr<u8>) -> i64 {
 
 // 建空表：esz = 元素字节大小。返回句柄（i64 = 指向 120 字节块的指针）。
 pub const TBL_LOCKB: i64 = 2305843009213693952   // 1<<61：锁块由 lock_on 单独分配，release 需 free
-pub unsafe fn lock_on(h: i64) -> i64 {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func lock_on(h: i64) -> i64 {
     if h == 0 {
         return 0
     }
@@ -347,6 +377,7 @@ func pk_set_head(size: i64, v: i64) {
 // 取一块（调用方已持池锁，且已 pk_ensure）：空闲链命中优先，否则页内切分
 // 块首 8 字节会被 pk_free 当作 next 指针复用，切分时务必清零，否则调用方
 // 若在写入前读到该字会拿到脏值（句柄的 len/refc 槽正落在 0..8）。
+@[safety("尺寸参数必须与后续访问一致；构造出的句柄由调用方负责释放")]
 unsafe func pk_take(size: i64) -> ptr<u8> {
     var h = pk_head(size)
     if h != 0 {
@@ -373,7 +404,8 @@ unsafe func pk_take(size: i64) -> ptr<u8> {
 }
 
 // 归还一块（调用方给准确尺寸；不受支持的尺寸回落到系统 free）
-pub unsafe fn pk_free(p: ptr<u8>, size: i64) {
+@[safety("p 必须指向本运行时表句柄；写入的是句柄头部字段，字段偏移由布局常量固定")]
+pub unsafe func pk_free(p: ptr<u8>, size: i64) {
     if ptr_to_int(p) == 0 {
         return
     }

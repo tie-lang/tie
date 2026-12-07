@@ -1,11 +1,11 @@
-// lib/front/consteval.tie —— const fn 编译期求值器
+// lib/front/consteval.tie —— const func 编译期求值器
 // ============================================================
-// const fn 是**纯编译期函数**：既生成普通运行期函数代码（后端照常发射），
+// const func 是**纯编译期函数**：既生成普通运行期函数代码（后端照常发射），
 // 也允许在编译期常量上下文（全局标量初始化折叠）中被直接求值——静态元编程
 // 基础（编译期算表大小 / 生成常量 / 预计算）。
 //
 // 值模型（对齐 irgen.global_init_fold 元组）：(has, is_str, is_fp, intv, sid)
-//   has=false = 无法折叠（调用方保持零值语义）；is_fp 恒 false（const fn 首版
+//   has=false = 无法折叠（调用方保持零值语义）；is_fp 恒 false（const func 首版
 //   不支持 f64 运算——浮点字面量/运算报失败，避免 double 位模式文本往返）。
 //   字符串值 = 去引号原文的池 id（str_unescape 同语义）；整数/布尔/字符 = intv。
 // 局部变量表（列式，名升序）：lc_keys / lc_str(0=整值 1=串值) / lc_intv / lc_sid。
@@ -14,7 +14,7 @@
 // 支持子集（首版）：
 //   表达式：字面量（int/float-拒绝/bool/char/string）/ 局部变量 / 一元取负/取反 /
 //           二元（算术 + - * / % \ %%、比较 == != < > <= >=、逻辑 && ||）/ 三元 ?: /
-//           const fn 调用（递归，深度 ≤ 256）
+//           const func 调用（递归，深度 ≤ 256）
 //   语句：var 声明 / 表达式语句 / 赋值（含复合 += -= *= /= %= \=）/ if-else /
 //         while / break / continue / return（含 void）
 //   其余（表/结构体/闭包/指针/运行时内置/for/switch）→ 失败（不折叠）。
@@ -65,7 +65,7 @@ func cv_floormod(a: i64, b: i64) -> i64 {
     return r
 }
 
-// 局部表重置（每次 const fn 调用进入时清空）
+// 局部表重置（每次 const func 调用进入时清空）
 func env_reset() {
     lc_keys = table_new_i64()
     lc_str = table_new_i64()
@@ -206,7 +206,7 @@ pub func eval_const_expr(id: i64) -> (bool, bool, bool, i64, i64) {
         return (true, false, false, s_vals[id], -1)
     }
     if tag == 1 {
-        // FLOAT_LIT：const fn 首版不支持 f64 运算
+        // FLOAT_LIT：const func 首版不支持 f64 运算
         cv_failed = true
         return (false, false, false, 0, -1)
     }
@@ -237,7 +237,7 @@ pub func eval_const_expr(id: i64) -> (bool, bool, bool, i64, i64) {
         return (true, es == 1, false, ei, esid)
     }
     if tag == 7 {
-        // CALL：const fn 调用（实参逐一折叠）
+        // CALL：const func 调用（实参逐一折叠）
         var fnm = sstate.name_str(id)
         // 实参收集（children 从 slot_off 起）
         var off = sstate.slot_off(id)
@@ -494,7 +494,7 @@ func exec_stmt(st: i64) -> i64 {
         return 0
     }
     if tag == 102 {
-        // N_EXPR_STMT：表达式语句（求值丢弃；const fn 调用副作用 = 纯计算）
+        // N_EXPR_STMT：表达式语句（求值丢弃；const func 调用副作用 = 纯计算）
         var e = sstate.child(st, 0)
         var (h, hs, hf, iv, sid) = eval_const_expr(e)
         if !h {
@@ -689,7 +689,7 @@ func exec_body(stmts: i64) -> i64 {
     return 0
 }
 
-// const fn 调用求值：fnm = 解析后全名（与 sstate.fn_def_node 同键）。
+// const func 调用求值：fnm = 解析后全名（与 sstate.fn_def_node 同键）。
 // a_str/a_iv/a_sid 为实参平行表（a_str[i]=1 串值 / 0 整值）。返回值同元组。
 // 入口须先检查调用方折叠上下文（fn 非 const / 未定义 → 返回 false）。
 pub func eval_const_call(fnm: string, a_str: table<i64>, a_iv: table<i64>, a_sid: table<i64>) -> (bool, bool, bool, i64, i64) {
@@ -708,7 +708,7 @@ pub func eval_const_call(fnm: string, a_str: table<i64>, a_iv: table<i64>, a_sid
         return (false, false, false, 0, -1)
     }
     if (s_vals[fnode] & 16) == 0 {
-        // 非 const fn：编译期不可求值
+        // 非 const func：编译期不可求值
         cv_failed = true
         return (false, false, false, 0, -1)
     }
@@ -769,7 +769,7 @@ pub func eval_const_call(fnm: string, a_str: table<i64>, a_iv: table<i64>, a_sid
     return (false, false, false, 0, -1)
 }
 
-// 是否正处于 const fn 求值会话中（顶层折叠调用方据此决定是否重置全局状态）
+// 是否正处于 const func 求值会话中（顶层折叠调用方据此决定是否重置全局状态）
 pub func in_session() -> bool {
     return cv_depth > 0
 }

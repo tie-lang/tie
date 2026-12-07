@@ -496,7 +496,17 @@ func annot_name_tok(t: i64) -> bool {
     return false
 }
 
-// 注解组内的一条：`名称` / `名称(参数...)`。登记后追加序号到 out。
+// 注解组内的一条：`名称` / `点分名称` / `名称(参数...)`。登记后追加序号到 out。
+//
+// # 注解名允许点分路径
+// `safety.provided`、`diag.unit`、`abi.c` 这类名字是**两级命名空间**：
+// 首段是注解族，次段是该族内的具名形态。把它当作单个内联字符串
+// （`"safety.provided"`）而不是「路径节点」有两个理由：
+//   ① 注解名是纯粹的元数据键，不参与名字解析、不做可见性检查、不进符号表，
+//      没有「路径需要逐段解析」的需求；
+//   ② 判员只需按族名做前缀判定（`pann_has_family(decl, "safety")`），
+//      再按完整名区分形态，比维护一棵注解名树轻得多。
+// 段数不限（`a.b.c` 合法），空段（`a..b` / `a.`）报错而不是静默忽略。
 func parse_annot_item(ref out: table<i64>) -> i64 {
     var line = putil.peek_line()
     var col = putil.peek_col()
@@ -511,6 +521,19 @@ func parse_annot_item(ref out: table<i64>) -> i64 {
     } else {
         putil.set_err(line, col, errors.syn_annot_name_at(putil.describe(ntag)))
         return -1
+    }
+    // 点分续接：`.` 后必须紧跟一个名字段。这里 **不** eat/advance 试探——
+    // `@[a. 1]` 这类笔误要明确报错，而不是把 `.` 留给下游变成一个
+    // 莫名其妙的「注解参数无法求值」。
+    while putil.peek_tag() == lex_dot {
+        putil.advance()   // .
+        var st2 = putil.peek_tag()
+        if !annot_name_tok(st2) {
+            putil.set_err(putil.peek_line(), putil.peek_col(), errors.syn_annot_dot_name())
+            return -1
+        }
+        name = interner.intern(interner.lookup(name) + "." + putil.peek_lexeme())
+        putil.advance()
     }
     var arg_off = len(g_ann_arg_ids)
     var argc: i64 = 0

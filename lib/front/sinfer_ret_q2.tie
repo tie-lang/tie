@@ -914,12 +914,14 @@ pub func infer_call(id: i64) -> i64 {
     if vr < 0 {
         return -1
     }
-    // 安全边界：unsafe 函数（含 extern）在安全代码中调用 = 编译错误
+    // 安全边界：unsafe 函数（含 extern）在安全代码中调用 = 编译错误。
+    // 判据交给判员（ann_policy）：extern 声明的 safety 注解同样有效——
+    // 外部实现不在语言保证内故**不强制**标注，但一旦标了
+    // `@[safety.provided]`，那是声明者在为自己封装的调用点担保，应当放行。
     if sstate.sig_unsafe(sig) == 1 && g_unsafe_depth == 0 {
-        sm_err_line = s_lines[id]
-        sm_err_col = s_cols[id]
-        sm_err_msg = "调用 unsafe 函数 '" + fnm + "' 必须在 unsafe 块或 unsafe 函数中（安全代码禁止触底）"
-        return -1
+        if ann_policy.check_unsafe_call(sg_defnode[sig], fnm, "函数", s_lines[id], s_cols[id]) < 0 {
+            return -1
+        }
     }
     var req = sg_required[sig]
     var total = sg_nparams[sig]

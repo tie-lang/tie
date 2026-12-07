@@ -36,6 +36,11 @@ pub func frontend(src: string, base_dir: string) -> i64 {
     unsafe {
         var t0 = clock()
     }
+    // 解析期警告通道在这里清空一次——**一次编译的起点**。不能放进
+    // parser.parse_ast_lexed_stage1（import 递归每个文件都走），也不能放进
+    // parse_program（同因）：通道要跨 import 累积，清早了就只剩最后一个文件
+    // 的警告。主文件解析前清，之后所有 import 与主文件自身的警告一并留存。
+    putil.warn_reset()
     // 文件级 lock 授权（`type tie<logic, unsafe:lock>`）须在**解析之前**
     // 告知 parser —— 只有 parser 知道「本文件」的边界（`parse_ast` 仅对主输入文件
     // 调用；import 的模块走语义层另一条路径），故文件级授权在 parser 内展开为
@@ -123,7 +128,9 @@ pub func warn_gate() -> i64 {
     // 口径 = **主输入文件**的警告（模块序号 0）+ driver 侧告警（角色/优化档等，
     // 直接关系到本次编译的意图）。导入模块（std/prelude 等）自身的告警不计入，
     // 否则任何编译都会失败；但它们**如实报出条数**，不隐藏。
-    var main_n = semantic.warn_main_count() + g_warn_seen
+    // 解析期警告（不推荐语法）同样按主文件口径计入——它们恰恰是作者自己写的
+    // 代码里最该改的东西，漏掉这一档等于 -Werror 对拼写问题失效。
+    var main_n = semantic.warn_main_count() + g_warn_seen + putil.warn_main_count()
     var other_n = semantic.warn_other_count()
     if main_n == 0 {
         return 0
@@ -152,6 +159,14 @@ pub func print_warns() -> string {
     while i < n {
         dbg_txt(diagcode.render_warning(semantic.warn_line_at(i), semantic.warn_col_at(i), semantic.warn_msg_at(i)))
         i = i + 1
+    }
+    // 解析期警告（不推荐语法等）——与语义期警告合并渲染。二者本是两趟扫描的
+    // 产物，但对用户只是「一组警告」，分开打印会让人以为编译跑了两遍。
+    var pn = putil.warn_count()
+    var k: i64 = 0
+    while k < pn {
+        dbg_txt(diagcode.render_warning(putil.warn_line_at(k), putil.warn_col_at(k), putil.warn_msg_at(k)))
+        k = k + 1
     }
     // 未登记警告审计（TIEC_WARN_AUDIT=1）：新增了警告发射点却忘了 warn_reg 时立刻暴露，
     // 而不是静默渲染成 W00000。与错误侧 E00000 兜底的可观测性对齐。

@@ -13,6 +13,7 @@ type tie<class>
 // + resolve_call_name + table_ret_elem）+ ./scollect_port.tie（同 namespace
 // scollect 跨文件拆分：port/impl 及其余分区，本文件 import 文本内联并入）。
 // 树式无环：由 scheck.tie import。
+import "../sema/ann_policy.tie"
 import "./sinfer.tie"
 import "./scollect_port.tie"
 
@@ -191,12 +192,12 @@ pub func collect_fn(fn_node: i64, full: string) -> i64 {
     }
     var nparams = s_aux[fn_node]
     var is_pub = s_vals[fn_node]
-    // 「参数/返回含指针类型 ⇒ 必须 unsafe fn」两条门禁已随安全边界
+    // 「参数/返回含指针类型 ⇒ 必须 unsafe func」两条门禁已随安全边界
     // 重分类（§11.8，2026-10-01）撤销，故原先在此取出的函数 unsafe 标志
     //（val bit1）在本函数内不再被消费。`is_pub` 保留：下文 reg_fn 传的是整个
     // val（含各标志位），不只是 pub。
     //
-    // `unsafe fn` 仍是**有意义的声明**：函数体因此获得不安全上下文
+    // `unsafe func` 仍是**有意义的声明**：函数体因此获得不安全上下文
     //（see check_fn：sig_unsafe(sig) == 1 ⇒ g_unsafe_depth + 1），体内仍可做
     // 解引用/分配等操作级门禁保护的动作。变的只是「签名里出现指针类型」不再是
     // 判定函数是否必须 unsafe 的依据。
@@ -207,7 +208,7 @@ pub func collect_fn(fn_node: i64, full: string) -> i64 {
     if ret_ty < 0 {
         return -1
     }
-    // §11.8 重分类：返回指针/切片/原子类型不再要求 unsafe fn ——
+    // §11.8 重分类：返回指针/切片/原子类型不再要求 unsafe func ——
     // 返回值是一个值，持有它不引发 UB；解引用才是危险面，由调用点的操作级
     // 门禁（sinfer_ret_q2.tie 的 unsafe 内置清单）拦截。
     // 生成器检测：函数体含 N_YIELD → 生成器函数。语言侧定稿——
@@ -257,7 +258,7 @@ pub func collect_fn(fn_node: i64, full: string) -> i64 {
         if pt < 0 {
             return -1
         }
-        // §11.8 重分类：参数为指针/切片/原子类型不再要求 unsafe fn
+        // §11.8 重分类：参数为指针/切片/原子类型不再要求 unsafe func
         // —— 传参只是复制一个值，不引发 UB。「安全切片 vs 裸指针」的两层门禁
         // 由此合到操作一层（见 sinfer_ret_q2.tie）。
         var is_ref = s_vals[p] & 1   // by_ref（p.9.11.11 immut 存 bit1，掩码 & 1）
@@ -468,6 +469,19 @@ pub func collect_fn(fn_node: i64, full: string) -> i64 {
         sm_err_line = s_lines[fn_node]
         sm_err_col = s_cols[fn_node]
         return -1
+    }
+    // 注解判员①：有函数体的 `unsafe func` 必须声明安全契约。
+    // 放在 reg_fn **之后**：签名登记成功才说明这是真的函数声明（重名、
+    // 返回类型等前置错误已先报出），此时再谈「缺注解」才是有效诊断。
+    //
+    // 判据取 s_vals 的 bit1（unsafe 标志），**不用** sig_unsafe ——
+    // 那要回查 sg_pub，而此处手上的就是声明自身的 val，直接读更贴近来源。
+    // extern 声明的排除：`unsafe extern fn` 在本函数不经过（extern 走
+    // collect_extern 另一条路），故此处无需再判 extern。
+    if (s_vals[fn_node] & 2) != 0 {
+        if ann_policy.check_unsafe_decl(fn_node, false) < 0 {
+            return -1
+        }
     }
     // 生成器标记（签名返回类型已登记为 table<elem>；scheck 校验
     // yield 元素类型、irgen 按生成器发射攒表/返回表）

@@ -207,6 +207,41 @@ pub func syn_annot_arg_type() -> string {
     return "注解参数必须是编译期可求值的表达式（字面量、常量引用或其组合；不允许调用有副作用的函数）"
 }
 
+// 注解名点分路径的点号后缺名字：`@[a. 1]` / `@[a..b]`。
+// 明确报错而不是把 `.` 留给下游——否则会退化成一个与真实笔误无关的
+// 「注解参数无法求值」，定位成本高得多。
+pub func syn_annot_dot_name() -> string {
+    return "注解名点号后必须是名字（点分形式为 '族名.形态名'，如 'safety.provided'）"
+}
+
+// ---------- 注解判员：safety 安全契约 ----------
+// 安全契约的核心主张：`unsafe func` 必须把「调用者要担保什么」写成编译器
+// 可见的文本。没有这句承诺，调用者只能靠读实现来猜，而实现一改就失真。
+
+// 有函数体的 unsafe func 缺 `@[safety(...)]`。
+pub func ann_safety_missing(fname: string) -> string {
+    return "unsafe 函数 '" + fname + "' 缺少安全契约：必须标注 @[safety(\"...\")] 说明调用者需担保什么，或标注 @[safety.provided(\"...\")] 声明内部已封装为安全"
+}
+
+// 安全上下文调用了 unsafe 函数，且该声明**完全没有** safety 注解。
+// 此时两件事同时成立（没写承诺 + 不在 unsafe 上下文），分开说清楚，
+// 避免读者误以为「加个 unsafe 块」就万事大吉。
+pub func ann_unsafe_call_no_doc(what: string, fname: string) -> string {
+    return "安全代码中调用 unsafe " + what + " '" + fname + "'：" + what_cn_unsafe_hint() + "；且该声明未标注 @[safety.provided]（实现者未声明内部已封装为安全）"
+}
+
+// 安全上下文调用了已声明 safety 但**未** provided 的 unsafe 函数。
+// 回显注解原文——这是把「实现者写了什么承诺」直接摆到调用者面前。
+pub func ann_unsafe_call_doc(what: string, fname: string, doc: string) -> string {
+    return "安全代码中调用 unsafe " + what + " '" + fname + "' 不可放行：该函数的声明是 " + doc + "，未标注 @[safety.provided]（调用者须自行担保其前提）"
+}
+
+// 调用 unsafe 的通用提示。抽成函数而非在两条消息里各写一遍：
+// 这句话是同一个规则，改口径时只改一处。
+func what_cn_unsafe_hint() -> string {
+    return "须在 unsafe 块或 unsafe 函数中调用"
+}
+
 // 同一声明上的同名注解重复。
 pub func syn_annot_dup(name: string) -> string {
     return "注解 '" + name + "' 重复（同一声明上的同名注解只能出现一次）"
@@ -252,5 +287,31 @@ pub func syn_cfg_malformed() -> string {
 // #cfg/#else/#end 指令后不允许尾随内容。
 pub func syn_cfg_trailing() -> string {
     return "#cfg/#else/#end 指令后不允许尾随内容"
+}
+
+// ---------- 废弃语法（族：废弃语法）----------
+// 本族消息一律以「废弃语法」四字开头。这不是文案偏好而是**族判据**：
+// gen-diagcodes 按 key 前缀归族（见 gn_family 的 10 号分支），族号只登记进
+// 清单元数据、不编码进标号，因此「一条诊断属于哪一族」完全由这句开头决定。
+// 新增废弃语法诊断时沿用同样开头即可自动归族，不必改生成器。
+//
+// 函数声明位写了 `fn` 而非 `func`。`fn` 已收敛为**纯类型记号**（`fn(i64) -> i64`），
+// 声明位一律 `func`——同一件事有两种写法会让「见到 fn 该当类型还是当定义」
+// 无法由局部信息判定。这是**错误**而非警告：允许它继续存在，两种拼写就会
+// 一直繁殖下去（存量 415 处正是这样长出来的）。
+pub func syn_fn_deprecated(prefix: string) -> string {
+    return "废弃语法。函数声明必须用 'func'；'" + prefix + " fn' 请改写为 '" + prefix + " func'；'fn' 只用于类型位，如 fn(i64) -> i64"
+}
+
+// extern 声明位写了 `fn`。这一档是**警告**而不是错误——extern 是 C 互操作
+// 边界，`extern fn malloc(...)` 的拼写与 C/Rust 惯例一致，强行改成 func 会让
+// 每个跨语言声明都与外部心智模型相悖。规则仍然统一（声明位用 func），
+// 但保留旧拼写可用，只提示。
+//
+// 警告侧同样以「废弃语法。」开头（句点而非冒号）：warn 渲染取「名字；建议」，
+// 而 name_of 遇到第一个「：」就切段——用冒号会把名字切成「废弃语法」、正文
+// 全落进尾段。句点不触发切段，名字得以完整呈现。
+pub func syn_extern_fn_discouraged() -> string {
+    return "废弃语法。'extern fn' 已不推荐，请改写为 'extern func'；'fn' 只用于类型位，如 fn(i64) -> i64"
 }
 

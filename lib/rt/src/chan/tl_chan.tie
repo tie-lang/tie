@@ -260,15 +260,18 @@ pub func ch_close(ch: i64) {
 // 不依赖 tl_tbl 桥符号（tl_chan_lib.o 成员零跨成员依赖）。
 
 // 表句柄字段读取（len/data；unsafe 裸内存）。
-unsafe fn tbl_len(h: i64) -> i64 {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+unsafe func tbl_len(h: i64) -> i64 {
     return rd64(h, CH_TBL_OFF_LEN)
 }
-unsafe fn tbl_data(h: i64) -> i64 {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+unsafe func tbl_data(h: i64) -> i64 {
     return rd64(h, CH_TBL_OFF_DATA)
 }
 
 // 8 字节组装读/写（表元素 i64；与 tl_tbl r_i64/w_i64 同模式）。
-unsafe fn rd64(p: i64, off: i64) -> i64 {
+@[safety("p 必须指向至少 off+8 字节可读写的缓冲区；本函数不校验上界")]
+unsafe func rd64(p: i64, off: i64) -> i64 {
     var v: i64 = 0
     var k: i64 = 0
     while k < 8 {
@@ -278,7 +281,8 @@ unsafe fn rd64(p: i64, off: i64) -> i64 {
     }
     return v
 }
-unsafe fn wr64(p: i64, off: i64, v: i64) {
+@[safety("p 必须指向至少 off+8 字节可读写的缓冲区；本函数不校验上界")]
+unsafe func wr64(p: i64, off: i64, v: i64) {
     var k: i64 = 0
     while k < 8 {
         deref_write(int_to_ptr(p + off + k), (v >> (k * 8)) & 255)
@@ -287,10 +291,12 @@ unsafe fn wr64(p: i64, off: i64, v: i64) {
 }
 
 // 表元素读/写（esz=8：句柄 data + i*8）
-unsafe fn tbl_get(h: i64, i: i64) -> i64 {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+unsafe func tbl_get(h: i64, i: i64) -> i64 {
     return rd64(tbl_data(h), i * 8)
 }
-unsafe fn tbl_set(h: i64, i: i64, v: i64) {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+unsafe func tbl_set(h: i64, i: i64, v: i64) {
     wr64(tbl_data(h), i * 8, v)
 }
 
@@ -303,7 +309,8 @@ pub func ch_select(hp: i64, ap: i64, vp: i64) -> i64 {
 }
 
 // ch_select 安全/unsafe 拆层：表裸读写须 unsafe；对外保持 pub func 可安全调用。
-unsafe fn ch_select_unsafe(hp: i64, ap: i64, vp: i64) -> i64 {
+@[safety("所有裸地址/句柄参数必须由本运行时分配且仍有效；本函数不做有效性校验")]
+unsafe func ch_select_unsafe(hp: i64, ap: i64, vp: i64) -> i64 {
     var n = tbl_len(hp)
     if n < 1 || n > tbl_len(ap) || n > tbl_len(vp) {
         return -1

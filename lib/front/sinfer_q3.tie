@@ -82,12 +82,13 @@ pub func infer_generic_fn_call(full_name: string, gti: i64, id: i64, args: table
     if vr < 0 {
         return -1
     }
-    // 安全边界：泛型 unsafe 函数在安全代码中调用 = 编译错误
+    // 安全边界：泛型 unsafe 函数在安全代码中调用 = 编译错误。
+    // 放行条件交给判员（ann_policy）：`@[safety.provided]` 的实现者担保
+    // 可以覆盖「不在 unsafe 上下文」这一层，故此处不能只看 g_unsafe_depth。
     if sstate.sig_unsafe(sig) == 1 && g_unsafe_depth == 0 {
-        sm_err_line = s_lines[id]
-        sm_err_col = s_cols[id]
-        sm_err_msg = "调用 unsafe 函数 '" + full_name + "' 必须在 unsafe 块或 unsafe 函数中（安全代码禁止触底）"
-        return -1
+        if ann_policy.check_unsafe_call(sg_defnode[sig], full_name, "函数", s_lines[id], s_cols[id]) < 0 {
+            return -1
+        }
     }
     // 参数个数（实例化签名；变长泛型：变参函数允许超出 total）
     var req = sg_required[sig]
@@ -445,12 +446,12 @@ pub func infer_method_call(id: i64) -> i64 {
     if vr < 0 {
         return -1
     }
-    // 安全边界：unsafe 命名空间函数在安全代码中调用 = 编译错误
+    // 安全边界：unsafe 命名空间函数在安全代码中调用 = 编译错误。
+    // 判据同泛型调用：`@[safety.provided]` 可覆盖安全上下文的限制。
     if sstate.sig_unsafe(sig) == 1 && g_unsafe_depth == 0 {
-        sm_err_line = s_lines[id]
-        sm_err_col = s_cols[id]
-        sm_err_msg = "调用 unsafe 函数 '" + full + "' 必须在 unsafe 块或 unsafe 函数中（安全代码禁止触底）"
-        return -1
+        if ann_policy.check_unsafe_call(sg_defnode[sig], full, "函数", s_lines[id], s_cols[id]) < 0 {
+            return -1
+        }
     }
     var req = sg_required[sig]
     var total = sg_nparams[sig]
@@ -754,12 +755,12 @@ pub func infer_struct_method(recv: i64, recv_ty: i64, mname: string, ref args: t
     if vr < 0 {
         return -1
     }
-    // 安全边界：unsafe 方法在安全代码中调用 = 编译错误
+    // 安全边界：unsafe 方法在安全代码中调用 = 编译错误。
+    // 判据同函数调用：`@[safety.provided]` 可覆盖安全上下文的限制。
     if sstate.sig_unsafe(sig) == 1 && g_unsafe_depth == 0 {
-        sm_err_line = s_lines[id]
-        sm_err_col = s_cols[id]
-        sm_err_msg = "调用 unsafe 方法 '" + full + "' 必须在 unsafe 块或 unsafe 函数中（安全代码禁止触底）"
-        return -1
+        if ann_policy.check_unsafe_call(sg_defnode[sig], full, "方法", s_lines[id], s_cols[id]) < 0 {
+            return -1
+        }
     }
     // 方法命名实参 + 默认值（定案三）：与普通函数同一套重排/补齐，
     // 唯一差别是**接收者不参与**（recv_skip=1）——它已由调用对象给定，既不能

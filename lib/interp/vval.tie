@@ -95,7 +95,10 @@ namespace vval;
 
 // ==================== 句柄引用计数（跨边界对象所有权） ====================
 // 逐字节读 i64：deref 对 ptr<u8> 是单字节存取（同 tl_tbl 的 r_i64 写法）。
-unsafe fn w_r_i64(p: i64) -> i64 {
+// 安全契约：`p` 必须是至少 8 字节可读的裸地址。p 本身不携带边界信息，
+// 本函数无从校验——传错地址即越界读，由调用方承担（这是它标 unsafe 的全部原因）。
+@[safety("p 必须是至少 8 字节可读的裸地址；裸地址不携带边界信息，无法在函数内校验")]
+unsafe func w_r_i64(p: i64) -> i64 {
     var v: i64 = 0
     var k: i64 = 0
     while k < 8 {
@@ -106,7 +109,9 @@ unsafe fn w_r_i64(p: i64) -> i64 {
     return v
 }
 
-unsafe fn w_w_i64(p: i64, v: i64) -> i64 {
+// 安全契约：`p` 必须是至少 8 字节**可写**的裸地址。同 w_r_i64，越界写不可检测。
+@[safety("p 必须是至少 8 字节可写的裸地址；裸地址不携带边界信息，越界写无法在函数内检测")]
+unsafe func w_w_i64(p: i64, v: i64) -> i64 {
     var k: i64 = 0
     while k < 8 {
         var b: i64 = (v >> (k * 8)) & 255
@@ -118,6 +123,10 @@ unsafe fn w_w_i64(p: i64, v: i64) -> i64 {
 }
 
 // 表句柄引用计数 +1（本模块为值持有的一份引用）。
+// 安全契约：`t` 必须是本运行时分配的真表句柄（48 字节布局，refcount 在
+// @W_HOFF_RC）。传入非表值/已释放句柄会按裸地址写内存 → 立即报错由调用方
+// 承担；本函数不做句柄有效性校验（校验本身要读同一处内存，无法自证）。
+@[safety("t 必须是本运行时分配且未释放的表句柄；refcount 字段按 48 字节布局位于 @W_HOFF_RC")]
 unsafe func wrap_table(t: table<Value>) -> table<Value> {
     var h = ptr_to_int(t)
     if h != 0 {
@@ -128,6 +137,8 @@ unsafe func wrap_table(t: table<Value>) -> table<Value> {
 }
 
 // 表句柄当前引用计数（诊断与探针用；0 句柄返回 0）。
+// 安全契约：同 wrap_table —— 只读，但读的仍是裸偏移，句柄无效即读错内存。
+@[safety("t 必须是本运行时分配且未释放的表句柄；本函数只读 refcount，但句柄无效时仍会读到错位内存")]
 pub unsafe func table_refcount(t: table<Value>) -> i64 {
     var h = ptr_to_int(t)
     if h == 0 {

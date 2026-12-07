@@ -17,6 +17,68 @@ pub func err_protocol() -> string {
     return errors.err_lex_err(p_err_line, p_err_col, p_err_msg)
 }
 
+// ---------- 语法警告通道 ----------
+// 登记一条解析期警告。与 set_err 的区别是**不中断解析**：警告是「接受了但
+// 建议改」，解析必须继续走完，否则一个警告会让整份文件拿不到 AST。
+// 核心消息（core）必须与 diagcode.ensure_warns 里 warn_reg 的第一个参数逐字
+// 一致，否则渲染时落成 W00000（TIEC_WARN_AUDIT=1 会把这种漏登记暴露出来）。
+pub func warn_add(line: i64, col: i64, core: string) {
+    table_push(p_warn_lines, line)
+    table_push(p_warn_cols, col)
+    table_push(p_warn_msgs, core)
+    table_push(p_warn_files, p_warn_cur_file)
+}
+
+// 清空解析期警告（parse_program 入口调用；import 递归共用一条通道，
+// 按 p_warn_files 区分归属，故**不在每次 import 时清**）。
+pub func warn_reset() {
+    p_warn_lines = table_new_i64()
+    p_warn_cols = table_new_i64()
+    p_warn_msgs = table_new_string()
+    p_warn_files = table_new_i64()
+    p_warn_cur_file = 0
+}
+
+pub func warn_count() -> i64 {
+    return len(p_warn_lines)
+}
+
+pub func warn_line_at(i: i64) -> i64 {
+    return p_warn_lines[i]
+}
+
+pub func warn_col_at(i: i64) -> i64 {
+    return p_warn_cols[i]
+}
+
+pub func warn_msg_at(i: i64) -> string {
+    return p_warn_msgs[i]
+}
+
+// 主文件（模块序号 0）的警告条数——-Werror 口径与语义层一致：
+// 导入模块自身的告警不计入门禁，否则任何一次编译都会失败。
+pub func warn_main_count() -> i64 {
+    var c: i64 = 0
+    var i: i64 = 0
+    while i < len(p_warn_files) {
+        if p_warn_files[i] == 0 {
+            c = c + 1
+        }
+        i = i + 1
+    }
+    return c
+}
+
+// 设置当前解析文件序号（0 = 主文件；import 递归进入前设置、退出后恢复）。
+pub func warn_set_file(fid: i64) {
+    p_warn_cur_file = fid
+}
+
+// 当前文件序号（import 递归要保存/恢复，故需可读）。
+pub func warn_cur_file() -> i64 {
+    return p_warn_cur_file
+}
+
 // ---------- 控制流条件上下文守卫 ----------
 // `while i < n { }` / `if f { }` 等控制流块开括号 `{` 与尾随闭包（通常裸函数
 // 名/裸变量后跟 `{`）在语法上完全同形。控制流条件 parse 期间置本守卫，让

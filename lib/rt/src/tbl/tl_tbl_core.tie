@@ -5,7 +5,8 @@ namespace tl_tbl;
 // sh == 0 时块只有 24 句柄 + 32 表头（56 B），lock 字段写 0——运行库的
 // 加解锁入口对 lock == 0 是空操作，热路径守卫由 lock_enter_lk/lock_leave_lk
 // 负责。装不装锁是编译期判据（独占性）的结果，不是运行期探测。
-pub unsafe fn tbl_new_sh(esz: i64, sh: i64) -> i64 {
+@[safety("尺寸参数必须与后续访问一致；构造出的句柄由调用方负责释放")]
+pub unsafe func tbl_new_sh(esz: i64, sh: i64) -> i64 {
     var bs: i64 = 120
     if sh == 0 {
         bs = 56
@@ -29,13 +30,15 @@ pub unsafe fn tbl_new_sh(esz: i64, sh: i64) -> i64 {
 }
 
 // 建表（默认装锁）：保持历史行为，供未接判据的调用方使用。
-pub unsafe fn tbl_new(esz: i64) -> i64 {
+@[safety("尺寸参数必须与后续访问一致；构造出的句柄由调用方负责释放")]
+pub unsafe func tbl_new(esz: i64) -> i64 {
     return tbl_new_sh(esz, 0)
 }
 
 // 采纳预建数据缓冲：建一个合法句柄后把 cap/len/data 覆盖为调用方的缓冲区。
 // codegen 关闭句柄内联时用它替代手排偏移（s21_tbl_adopt）。
-pub unsafe fn tbl_adopt(esz: i64, cap: i64, lenn: i64, dat: ptr<u8>) -> i64 {
+@[safety("尺寸参数必须与后续访问一致；构造出的句柄由调用方负责释放")]
+pub unsafe func tbl_adopt(esz: i64, cap: i64, lenn: i64, dat: ptr<u8>) -> i64 {
     var h = tbl_new(esz)
     var p = int_to_ptr(h)
     set_cap_v(p, cap)
@@ -49,7 +52,8 @@ pub unsafe fn tbl_adopt(esz: i64, cap: i64, lenn: i64, dat: ptr<u8>) -> i64 {
 // old != 0 → 复用上一轮块：先释放已迁出的外部数据缓冲，再重置为满表内联形态。
 // 不触碰 fix/lock：固定容量上限与已挂锁在复用前后保持同一语义。
 // 可复用的前提由编译器保证（句柄未逃逸、槽未被别的表覆盖），运行库只做形态恢复。
-pub unsafe fn tbl_lit_prep(old: i64, esz: i64, cap: i64, nbytes: i64) -> i64 {
+@[safety("尺寸参数必须与后续访问一致；构造出的句柄由调用方负责释放")]
+pub unsafe func tbl_lit_prep(old: i64, esz: i64, cap: i64, nbytes: i64) -> i64 {
     if old == 0 {
         var h = ack(nbytes)
         set_len_v(h, cap)
@@ -77,7 +81,8 @@ pub unsafe fn tbl_lit_prep(old: i64, esz: i64, cap: i64, nbytes: i64) -> i64 {
 
 // 建表锁：只分配并初始化 CRITICAL_SECTION 缓冲，不接触表句柄。
 // codegen 内联建表时调用——句柄的 48 字节块由调用方 malloc，本函数只产锁。
-pub unsafe fn lock_new() -> i64 {
+@[safety("分配内部资源；返回的句柄/指针由调用方负责释放")]
+pub unsafe func lock_new() -> i64 {
     var lk = ack(64)
     unsafe {
         InitializeCriticalSection(ptr_to_int(lk))
@@ -88,7 +93,8 @@ pub unsafe fn lock_new() -> i64 {
 // 就地建锁：句柄块尾部已预留 64 字节 CS 缓冲（h+56），只需初始化并回写
 // lock 字段。codegen 内联建表在分配 120 字节后调用它——与 tbl_new 同一契约，
 // 建表仍是 2 次分配（句柄块 + 数据），释放只有一次 free。
-pub unsafe fn lock_init(p: ptr<u8>) -> i64 {
+@[safety("p 必须指向本运行时表句柄（48 字节布局）；指针来自非表对象时字段读写语义未定义")]
+pub unsafe func lock_init(p: ptr<u8>) -> i64 {
     init_lock(p)
     return 0
 }
@@ -97,7 +103,8 @@ pub unsafe fn lock_init(p: ptr<u8>) -> i64 {
 // 释放时逐元素释放内层表。esz 字段写入深表标记位（分配尺寸按掩码后计算）。
 // 建深表：与 tbl_new_sh 同一布局策略（sh != 0 → 120 B 带块内锁；否则 56 B
 // 无锁）。esz 字段写入深表标记位（分配尺寸按掩码后计算）。
-pub unsafe fn tbl_new_deep_sh(esz: i64, sh: i64) -> i64 {
+@[safety("尺寸参数必须与后续访问一致；构造出的句柄由调用方负责释放")]
+pub unsafe func tbl_new_deep_sh(esz: i64, sh: i64) -> i64 {
     var bs: i64 = 120
     if sh == 0 {
         bs = 56
@@ -118,13 +125,15 @@ pub unsafe fn tbl_new_deep_sh(esz: i64, sh: i64) -> i64 {
 }
 
 // 建深表（默认装锁）：保持历史行为。
-pub unsafe fn tbl_new_deep(esz: i64) -> i64 {
+@[safety("尺寸参数必须与后续访问一致；构造出的句柄由调用方负责释放")]
+pub unsafe func tbl_new_deep(esz: i64) -> i64 {
     return tbl_new_deep_sh(esz, 0)
 }
 
 // 引用计数 +1：句柄被拷贝到新槽（变量赋值/参数传递/返回值接管）时调用。
 // 空句柄（0/null 槽未初始化、字符串切片的空源表）安全跳过——否则解引用 0 地址。
-pub unsafe fn tbl_retain(h: i64) {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func tbl_retain(h: i64) {
     if h == 0 {
         return
     }
@@ -141,11 +150,13 @@ pub unsafe fn tbl_retain(h: i64) {
 // 释放入口（指针形参）：句柄以 ptr 传入、由 LLVM 标记 nocapture，表对象因此
 // 不被判定捕获，表头字段得以提升为 SSA（i64 形参要先 ptrtoint，捕获不可消除）。
 // 实现复用 tbl_release，语义完全一致。
-pub unsafe fn tbl_release_p(h: i64) -> i64 {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func tbl_release_p(h: i64) -> i64 {
     return tbl_release(h)
 }
 
-pub unsafe fn tbl_release(h: i64) -> i64 {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func tbl_release(h: i64) -> i64 {
     if h == 0 {
         return 0
     }
@@ -208,12 +219,14 @@ pub unsafe fn tbl_release(h: i64) -> i64 {
 }
 
 // 表长度：len(t) = [h+8]（无锁读；并发 push 场景下 len 由 tbl_push 锁内提交）。
-pub unsafe fn tbl_len(h: i64) -> i64 {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func tbl_len(h: i64) -> i64 {
     return len_v(int_to_ptr(h))
 }
 
 // 元素字节大小（容器内部 at/set/ensure 用；tiec 侧用编译期尺寸）。
-pub unsafe fn tbl_esz(h: i64) -> i64 {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func tbl_esz(h: i64) -> i64 {
     return esz_v(int_to_ptr(h))
 }
 
@@ -222,7 +235,8 @@ pub unsafe fn tbl_esz(h: i64) -> i64 {
 // **不重读句柄字段**——句柄字段走 r_i64 = 8 次逐字节读，热路径上重复读纯属浪费。
 // 原 ensure_locked 内部重读 cap/len/data/esz（32 次字节访问），而
 // tbl_push 每元素调一次 → 冗余显著；抽出参数化版本供 push/append/reserve 复用。
-unsafe fn grow(p: ptr<u8>, cap: i64, len: i64, data: i64, esz: i64, need: i64) -> i64 {
+@[safety("尺寸参数必须与后续访问一致；构造出的句柄由调用方负责释放")]
+unsafe func grow(p: ptr<u8>, cap: i64, len: i64, data: i64, esz: i64, need: i64) -> i64 {
     // 容量足够即原样返回（固定容量上限 table<T, N, fixed> 的越限判定在生成代码侧，
     // 运行库不读上限字段、也不依赖失败入口，避免归档引入外部符号）。
     if need <= cap {
@@ -260,7 +274,8 @@ unsafe fn grow(p: ptr<u8>, cap: i64, len: i64, data: i64, esz: i64, need: i64) -
 // shared 表：把无锁表复制成一张带块内锁的表（声明点 desugar 的 table_shared 调用）。
 // 视图语义不可行（两张句柄共享 data 会在 release 时双重释放），故取复制语义：
 // 原表保持独立、不被掏空，因此同一张表转换多次或与多个变量共享都安全。
-pub unsafe fn tbl_share_new(h: i64) -> i64 {
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func tbl_share_new(h: i64) -> i64 {
     unsafe {
         var p = int_to_ptr(h)
         if ptr_to_int(p) == 0 {

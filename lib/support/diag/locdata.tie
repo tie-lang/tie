@@ -22,6 +22,9 @@ type tie<class>
 namespace locdata;
 
 // 第 i 个码点（越界返回空串）。
+// 安全契约：函数自身已做边界检查（i < 0 || i >= len 即返回空串），故传入
+// 任何下标都不会越界读；标 unsafe 是因为经 str_char 走的是码点级访问。
+@[safety.provided("内部已做完整边界检查：i 越界一律返回空串，不越界读")]
 unsafe func ch(s: string, i: i64) -> string {
     if i < 0 || i >= str_len(s) {
         return "";
@@ -30,6 +33,9 @@ unsafe func ch(s: string, i: i64) -> string {
 }
 
 // 跳过空白、逗号与 // 行注释，返回下一个有效位下标（文件尾返回 str_len）。
+// 安全契约：循环条件 j < n 保证不越界，字符访问一律经 ch（其自身边界检查
+// 兜底），故传入任何 i 都安全。
+@[safety.provided("循环条件 j < n 且字符访问经 ch（自带边界检查），不越界读")]
 unsafe func skip_gap(s: string, i: i64) -> i64 {
     var n = str_len(s);
     var j = i;
@@ -55,6 +61,9 @@ unsafe func skip_gap(s: string, i: i64) -> i64 {
 }
 
 // 从 i 处的 '"' 起读一个字符串，返回结束引号之后的下标；失败 -1。
+// 安全契约：首字符与循环内字符访问全经 ch（自带边界检查），循环条件
+// j < n 兜底；i 越界时 ch 返回空串 → 直接走 -1 分支。
+@[safety.provided("字符访问全经 ch（自带边界检查），循环条件 j < n 兜底，i 越界时返回 -1")]
 unsafe func read_str(s: string, i: i64) -> i64 {
     var n = str_len(s);
     if ch(s, i) != "\"" {
@@ -83,7 +92,10 @@ func substr(s: string, a: i64, b: i64) -> string {
 }
 
 // 解析整篇文本，键追加到 ks、值追加到 vs（调用方负责先清空）。成功 0。
-pub unsafe fn parse_into(s: string, ref ks: table<string>, ref vs: table<string>) -> i64 {
+// 安全契约：全部字符访问经 ch / skip_gap / read_str（三者各自带边界检查），
+// 每个循环条件都以 i < n 为界；格式不符返回负码而非越界读。
+@[safety.provided("字符访问全经 ch/skip_gap/read_str（各自带边界检查），循环以 i < n 为界，格式错误返回负码")]
+pub unsafe func parse_into(s: string, ref ks: table<string>, ref vs: table<string>) -> i64 {
     var n = str_len(s);
     // 跳过 `type tie<data>` 头与前置注释，定位到第一个 '['（表字面量起点）。
     var i = 0;
@@ -121,7 +133,10 @@ pub unsafe fn parse_into(s: string, ref ks: table<string>, ref vs: table<string>
 }
 
 // 读文件并解析。成功 0，失败 -1（文件不存在）或解析负码。
-pub unsafe fn load_into(path: string, ref ks: table<string>, ref vs: table<string>) -> i64 {
+// 安全契约：先 file_exists 再 file_read（先探再读，避免对不存在的路径发起读），
+// 解析交给 parse_into（其边界条件已自证）。文件内容形态错误只会得到负码。
+@[safety.provided("先 file_exists 再 file_read，解析交 parse_into（边界已自证），错误一律返回负码")]
+pub unsafe func load_into(path: string, ref ks: table<string>, ref vs: table<string>) -> i64 {
     var ex = false
     unsafe { ex = file_exists(path) }
     if !ex {
@@ -135,7 +150,10 @@ pub unsafe fn load_into(path: string, ref ks: table<string>, ref vs: table<strin
 }
 
 // 在解析结果里按键查值；未命中返回空串（调用方据此回落内置消息）。
-pub unsafe fn lookup(ref ks: table<string>, ref vs: table<string>, key: string) -> string {
+// 安全契约：线性扫描以 j < len(ks) 为界，vs 与 ks 由 parse_into 成对推入
+// （长度恒等），故 vs[j] 不会越界。
+@[safety.provided("扫描以 j < len(ks) 为界；vs 与 ks 由 parse_into 成对推入，长度恒等")]
+pub unsafe func lookup(ref ks: table<string>, ref vs: table<string>, key: string) -> string {
     var m = len(ks)
     var j = 0
     while j < m {

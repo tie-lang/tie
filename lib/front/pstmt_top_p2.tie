@@ -47,6 +47,17 @@ func parse_namespace() -> i64 {
                     return -1
                 }
                 table_push(body_stmts, st)
+            } else if tag == lex_at && putil.peek_n(1) == lex_lbracket {
+                // 注解修饰的成员声明：`@[safety(...)] unsafe func f() {...}`。
+                // 不做这条分派时，块式命名空间内的任何注解都会在 `@` 上撞成
+                // 「顶层只允许函数定义…实际是 」（实测），等于注解在 namespace
+                // 内**完全不可用**——而安全契约恰恰最需要写在实现者一侧。
+                // 纯词法判定 `@` + `[`（与顶层分派同源），UI 元素块不进这道口。
+                var ann_decl = parse_annotated_decl()
+                if ann_decl < 0 {
+                    return -1
+                }
+                table_push(body_stmts, ann_decl)
             } else if tag == lex_pub {
                 // II2：pub func / pub const（val bit1 = ispub，
                 // 常量可见性跟随 L1 梯度）；2026-10-13 增 pub var；
@@ -86,7 +97,7 @@ func parse_namespace() -> i64 {
                 }
                 table_push(body_stmts, sv)
             } else if tag == lex_unsafe {
-                // unsafe fn / unsafe extern（按下一 token 分派）
+                // unsafe func / unsafe extern（按下一 token 分派）
                 var nxtb = putil.peek_n(1)
                 if nxtb == lex_extern {
                     var st = parse_extern()
@@ -154,7 +165,7 @@ func parse_namespace() -> i64 {
                 }
                 table_push(body_stmts, st)
             } else if tag == lex_const {
-                // `const fn` / `const func`（命名空间内）→ const fn 定义；
+                // `const func` / `const func`（命名空间内）→ const func 定义；
                 // 否则 const 命名空间常量（以 ns::NAME 全名登记全局符号，
                 // 语义/IR 复用顶层 const 全局通道；引用端 ns::NAME / 裸名 + 前缀补全）
                 if putil.peek_lexeme_n(1) == "fn" || putil.peek_lexeme_n(1) == "func" {
@@ -192,6 +203,17 @@ func parse_namespace() -> i64 {
             var tag = putil.peek_tag()
             if tag == lex_eof {
                 done = true
+            } else if tag == lex_at && putil.peek_n(1) == lex_lbracket {
+                // 注解修饰的成员声明（分号式命名空间的剩余部分）。
+                // 与块式分支同源：不做这条分派，`namespace foo;` 之后正文里的
+                // 任何注解都会撞成「顶层只允许函数定义…实际是 」。
+                // 分号式命名空间是大量存量文件的写法（vval/locdata 等），
+                // 缺这一条等于这些文件完全无法使用注解。
+                var ann_decl2 = parse_annotated_decl()
+                if ann_decl2 < 0 {
+                    return -1
+                }
+                table_push(body_stmts, ann_decl2)
             } else if tag == lex_pub {
                 // pub 后：pub func / pub import / II2 pub const /
                 // 2026-10-13 pub var（val bit1 = ispub，跨文件引用须 pub）
@@ -233,7 +255,7 @@ func parse_namespace() -> i64 {
                 }
                 table_push(body_stmts, st)
             } else if tag == lex_unsafe {
-                // unsafe fn / unsafe extern（按下一 token 分派）
+                // unsafe func / unsafe extern（按下一 token 分派）
                 var nxts = putil.peek_n(1)
                 if nxts == lex_extern {
                     var st = parse_extern()
@@ -326,7 +348,7 @@ func parse_namespace() -> i64 {
                 }
                 table_push(body_stmts, st)
             } else if tag == lex_const {
-                // `const fn` / `const func`（命名空间内）→ const fn 定义；
+                // `const func` / `const func`（命名空间内）→ const func 定义；
                 // 否则 const 全局变量
                 if putil.peek_lexeme_n(1) == "fn" || putil.peek_lexeme_n(1) == "func" {
                     var st = parse_fn_def()
@@ -362,7 +384,7 @@ func parse_namespace() -> i64 {
     return n
 }
 
-// extern 函数声明：`[unsafe] extern fn name(a: i64, b: string) -> bool;`
+// extern 函数声明：`[unsafe] extern func name(a: i64, b: string) -> bool;`
 // extern 声明必须带 unsafe 标注（val = 1），调用必须在 unsafe 上下文。
 func parse_extern() -> i64 {
     var line = putil.peek_line()
@@ -373,15 +395,29 @@ func parse_extern() -> i64 {
         putil.advance()
     }
     putil.advance()   // extern
-    if putil.peek_tag() == lex_ident {
+    // extern 的声明关键字：`func` 是规范形态，`fn` 仍被接受但登记警告。
+    // 保留 `fn` 可用是刻意的——extern 是 C 互操作边界，`extern func malloc` 的
+    // 拼写与 C/Rust 惯例一致；把它降为错误会让每个跨语言声明都与外部心智
+    // 模型相悖，而这条边界上的写法本来就得迁就外部世界。规则（声明位用
+    // func）保持统一，只把旧拼写降为「可用但不推荐」。
+    var ext_kw_ok: bool = false
+    if putil.peek_tag() == lex_func {
+        putil.advance()   // func
+        ext_kw_ok = true
+    } else if putil.peek_tag() == lex_ident {
         if putil.peek_lexeme() == "fn" {
-            putil.advance()
+            putil.warn_add(putil.peek_line(), putil.peek_col(), errors.syn_extern_fn_discouraged())
+            putil.advance()   // fn（不推荐，仍接受）
+            ext_kw_ok = true
         } else {
-            putil.set_err(putil.peek_line(), putil.peek_col(), "extern 声明必须跟 'fn'，实际是 " + putil.describe(lex_ident))
+            putil.set_err(putil.peek_line(), putil.peek_col(), "extern 声明必须跟 'func'，实际是 " + putil.describe(lex_ident))
             return -1
         }
     } else {
-        putil.set_err(putil.peek_line(), putil.peek_col(), "extern 声明必须跟 'fn'，实际是 " + putil.describe(putil.peek_tag()))
+        putil.set_err(putil.peek_line(), putil.peek_col(), "extern 声明必须跟 'func'，实际是 " + putil.describe(putil.peek_tag()))
+        return -1
+    }
+    if !ext_kw_ok {
         return -1
     }
     var name = putil.expect_ident()

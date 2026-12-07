@@ -12,7 +12,7 @@ func parse_fn_def() -> i64 {
     var is_async: i64 = 0
     // `reentrant`（规范 §10.7）：actor 消息方法重入修饰（val bit6）
     var is_reentrant: i64 = 0
-    // const fn 编译期求值——`const [pub] func/fn name(...)`（val bit4）。
+    // const func 编译期求值——`const [pub] func/fn name(...)`（val bit4）。
     // const 位置：pub 前（`const func`）或 pub 后（`pub const func`）均接受。
     var is_const: i64 = 0
     // `inline` 内联提示——`inline [pub] func name(...)`（val bit5）。
@@ -46,16 +46,26 @@ func parse_fn_def() -> i64 {
     if putil.eat(lex_unsafe) {
         is_unsafe = 1
     }
-    // `unsafe fn name(...)`：unsafe 模式用 'fn' 字样（对齐设计文档与 extern
-    // 声明，fn 即 func 角色）；普通函数仍用 func 关键字。'fn' 是标识符 token。
-    // const fn 同款（`const fn` 即 const 语义的 fn 字样）。
-    if is_unsafe == 1 || is_const == 1 {
-        if putil.peek_tag() == lex_ident && putil.peek_lexeme() == "fn" {
-            putil.advance()
-        } else if !putil.expect(lex_func, "'func'") {
-            return -1
+    // 函数声明关键字一律为 `func`（`unsafe func` / `const func` / `pub func`）。
+    // `fn` **只在类型位**出现（`fn(i64) -> i64`），不再是声明拼写——同一种事
+    // 有两种写法会让「读到 fn 该当类型还是当定义」无法由局部信息判定。
+    //
+    // 对 `fn` 单独识别并给废弃语法诊断，而不是让它掉进 expect 的「期望 func」
+    // 通配报错：后者把一次**有意的语法收敛**说成了笔误，用户读到的是「拼错
+    // 了」，实际是「写法已废弃、请改 func」。诊断必须说清是哪一件事。
+    if putil.peek_tag() == lex_ident && putil.peek_lexeme() == "fn" {
+        var pfx = "unsafe"
+        if is_unsafe == 0 {
+            if is_const == 1 {
+                pfx = "const"
+            } else {
+                pfx = "pub"
+            }
         }
-    } else if !putil.expect(lex_func, "'func'") {
+        putil.set_err(putil.peek_line(), putil.peek_col(), errors.syn_fn_deprecated(pfx))
+        return -1
+    }
+    if !putil.expect(lex_func, "'func'") {
         return -1
     }
     var name = putil.expect_ident_quasi()

@@ -9,7 +9,7 @@ type tie<class, unsafe:mem>
 // 本文件只提供**跨边界访问器**，不新造对象模型、不引入第二套对象头。
 //
 // 符号面：本文件刻意**不使用 namespace** —— 顶层函数产出平坦 C 符号
-// （tie_vb_*），JIT 侧可写 `unsafe extern fn tie_vb_value_len(p: i64) -> i64`
+// （tie_vb_*），JIT 侧可写 `unsafe extern func tie_vb_value_len(p: i64) -> i64`
 // 直调，无需 import 源码。符号随 trm_lite.a 进 tiej 的导出表
 // （tools/tiej/gen_exports.py 扫描 --defined-only 全量导出）。
 //
@@ -36,7 +36,8 @@ const VB_OFF_ESZ: i64 = 32
 const VB_OFF_RC: i64 = 24
 
 // i64 逐字节读取：deref 对 ptr<u8> 是单字节存取（同 tl_tbl 的 r_i64）。
-unsafe fn vb_r_i64(p: i64) -> i64 {
+@[safety("所有裸地址/句柄参数必须由本运行时分配且仍有效；本函数不做有效性校验")]
+unsafe func vb_r_i64(p: i64) -> i64 {
     var v: i64 = 0
     var k: i64 = 0
     while k < 8 {
@@ -48,13 +49,15 @@ unsafe fn vb_r_i64(p: i64) -> i64 {
 }
 
 // 单字节读取（string 数据段逐字节拷贝用）。
-unsafe fn vb_r_byte(p: i64) -> i64 {
+@[safety("所有裸地址/句柄参数必须由本运行时分配且仍有效；本函数不做有效性校验")]
+unsafe func vb_r_byte(p: i64) -> i64 {
     return deref(int_to_ptr(p))
 }
 
 // ==================== string 侧 ====================
 
 // string 数据指针 → 字节长度（读 p-8 长度头）。p == 0 返回 0。
+@[safety("所有裸地址/句柄参数必须由本运行时分配且仍有效；本函数不做有效性校验")]
 pub unsafe func tie_vb_value_len(p: i64) -> i64 {
     if p == 0 {
         return 0
@@ -68,6 +71,7 @@ pub func tie_vb_value_ptr(s: string) -> i64 {
 }
 
 // 原始 UTF-8 指针 → 新的 tie string（长度取 p-8 长度头；**拷贝**，不接管指针）。
+@[safety("所有裸地址/句柄参数必须由本运行时分配且仍有效；本函数不做有效性校验")]
 pub unsafe func tie_vb_string_from_ptr(p: i64) -> string {
     var n = tie_vb_value_len(p)
     if n <= 0 {
@@ -84,6 +88,7 @@ pub unsafe func tie_vb_string_from_ptr(p: i64) -> string {
 
 // 原始 UTF-8 指针 + 显式字节长度 → 新的 tie string（不经长度头，供外部
 // 分配器产出的缓冲区使用）。
+@[safety("尺寸参数必须与后续访问一致；构造出的句柄由调用方负责释放")]
 pub unsafe func tie_vb_string_from_bytes(p: i64, n: i64) -> string {
     if n <= 0 {
         return ""
@@ -100,6 +105,7 @@ pub unsafe func tie_vb_string_from_bytes(p: i64, n: i64) -> string {
 // ==================== table 侧 ====================
 
 // 表句柄 → 元素个数；0 句柄返回 0。
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
 pub unsafe func tie_vb_handle_len(h: i64) -> i64 {
     if h == 0 {
         return 0
@@ -108,6 +114,7 @@ pub unsafe func tie_vb_handle_len(h: i64) -> i64 {
 }
 
 // 表句柄 → 元素字节宽（含深表标记位）。
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
 pub unsafe func tie_vb_handle_esz(h: i64) -> i64 {
     if h == 0 {
         return 0
@@ -116,6 +123,7 @@ pub unsafe func tie_vb_handle_esz(h: i64) -> i64 {
 }
 
 // 表句柄 → 当前引用计数；0 句柄返回 0。
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
 pub unsafe func tie_vb_handle_refcount(h: i64) -> i64 {
     if h == 0 {
         return 0
@@ -124,6 +132,7 @@ pub unsafe func tie_vb_handle_refcount(h: i64) -> i64 {
 }
 
 // 表句柄保留一次（+1），返回自增后的引用计数。
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
 pub unsafe func tie_vb_handle_retain(h: i64) -> i64 {
     if h == 0 {
         return 0
@@ -135,6 +144,7 @@ pub unsafe func tie_vb_handle_retain(h: i64) -> i64 {
 // 表句柄释放一次（-1），返回剩余引用计数（0 = 已释放）。
 // 与 tl_tbl.tbl_release 同语义：归零时释放 data + lock + 句柄；
 // 深表逐元素递归释放。0 句柄安全跳过。
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
 pub unsafe func tie_vb_handle_release(h: i64) -> i64 {
     if h == 0 {
         return 0
