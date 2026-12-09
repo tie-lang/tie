@@ -352,7 +352,34 @@ pub func check_stmt_index_assign(s: i64) -> i64 {
         if vt < 0 {
             return -1
         }
+        var op = ast.s_val(s)  // 复合赋值码（-1 普通）
         if !types.is_table(base) && base != TK_STR && !types.is_array(base) {
+            // 下标写约定（规范 §6.8）：struct 声明了 op_index_set(ref self, i, v)
+            // 时，s[i] = v 走该函数。契约是「给我新值」，无法取回旧值，故复合赋值
+            // （t[i] += v）不适用——它需要读旧值再写；这种形态在此拒绝，而不是
+            // 悄悄退化成一次覆盖写。
+            if types.kind(base) == K_STRUCT {
+                var wfn = sinfer.op_index_set_full(base)
+                if wfn != "" {
+                    if op >= 0 {
+                        sm_err_line = s_lines[s]
+                        sm_err_col = s_cols[s]
+                        sm_err_msg = "下标写约定 op_index_set 不支持复合赋值"
+                        return -1
+                    }
+                    return sinfer.finish_index_set_call(wfn, base, base_node, idx_node, idx,
+                        sstate.child(s, 1), vt, s)
+                }
+                // 类型声明了 op_index 却没有 op_index_set：可读不可写。这条要单独
+                // 报，否则会落到下面「必须是表」那条，读者看不出真实原因是「少写了
+                // 一个 setter」。
+                if sinfer.op_index_full(base) != "" {
+                    sm_err_line = s_lines[s]
+                    sm_err_col = s_cols[s]
+                    sm_err_msg = "类型 '" + types.type_name(base) + "' 只声明了 op_index，没有 op_index_set；下标可读不可写"
+                    return -1
+                }
+            }
             sm_err_line = s_lines[s]
             sm_err_col = s_cols[s]
             sm_err_msg = "下标赋值的对象必须是表，实际是 " + types.type_name(base)

@@ -269,10 +269,129 @@ pub func infer_expr_index(id: i64) -> i64 {
             g_typed = g_typed + 1
             return types.named(TK_CHAR)
         }
+        // 下标约定（规范 §6.8）：struct 声明了 op_index(self, i) 时，s[i] 走该函数，
+        // 结果类型取其返回类型。放在内建容器之后：表/数组/字符串的语义不因用户
+        // 定义了同名约定而改变（内建类型上也不存在 struct 命中）。
+        if types.kind(base) == K_STRUCT {
+            var ofn = op_index_full(base)
+            if ofn != "" {
+                var osig = sstate.fn_sig(ofn)
+                if osig < 0 {
+                    return -1
+                }
+                var oerr = finish_index_call(ofn, osig, sstate.child(id, 0), base,
+                    sstate.child(id, 1), idx, id)
+                if oerr < 0 {
+                    return -1
+                }
+                return node_types[id]
+            }
+        }
         sm_err_line = s_lines[id]
         sm_err_col = s_cols[id]
         sm_err_msg = "下标访问的对象必须是表或字符串，实际是 " + types.type_name(base)
         return -1
+}
+
+// 下标约定的实参校验与结果登记。与 finish_op_overload 同口径（形参含接收者），
+// 但下标是「定形」调用：op_index 恰好两个形参（接收者 + 下标）、op_index_set 恰好
+// 三个（接收者 + 下标 + 值），个数不符即诊断——约定函数没有重载解析，写错形参
+// 数只能是笔误，不能静默取其中之一。
+pub func finish_index_call(full: string, sig: i64, recv_node: i64, recv_ty: i64,
+                       idx_node: i64, idx_ty: i64, id: i64) -> i64 {
+    var vr = sstate.check_visibility(full, sig, id)
+    if vr < 0 {
+        return -1
+    }
+    var n = sg_nparams[sig]
+    if n != 2 {
+        sm_err_line = s_lines[id]
+        sm_err_col = s_cols[id]
+        sm_err_msg = "下标约定 '" + full + "' 必须恰好有两个形参（接收者与下标），实际有 " + to_string(n) + " 个"
+        return -1
+    }
+    var off = sg_off[sig]
+    // 接收者形参类型须与基址类型相容
+    var p_recv = sp_tys[off]
+    if p_recv >= 0 && recv_ty >= 0 && !stype.types_match(p_recv, recv_ty, recv_node) &&
+        !stype.types_compatible(p_recv, recv_ty) {
+        sm_err_line = s_lines[id]
+        sm_err_col = s_cols[id]
+        sm_err_msg = "下标约定的接收者类型不匹配：'" + full + "' 期望 " + types.type_name(p_recv) +
+            "，实际是 " + types.type_name(recv_ty)
+        return -1
+    }
+    // 下标形参类型须与下标实参相容
+    var p_idx = sp_tys[off + 1]
+    if p_idx >= 0 && idx_ty >= 0 && !stype.types_match(p_idx, idx_ty, idx_node) &&
+        !stype.types_compatible(p_idx, idx_ty) {
+        sm_err_line = s_lines[id]
+        sm_err_col = s_cols[id]
+        sm_err_msg = "下标约定的下标类型不匹配：'" + full + "' 期望 " + types.type_name(p_idx) +
+            "，实际是 " + types.type_name(idx_ty)
+        return -1
+    }
+    var ret = sg_ret[sig]
+    if ret < 0 {
+        sm_err_line = s_lines[id]
+        sm_err_col = s_cols[id]
+        sm_err_msg = "下标约定 '" + full + "' 的返回类型无法确定"
+        return -1
+    }
+    node_types[id] = ret
+    g_typed = g_typed + 1
+    return ret
+}
+
+// 下标写约定 op_index_set(self, i, v) 的实参校验。形参数固定为 3
+//（接收者 + 下标 + 值）。
+// 接收者按值声明即可：struct 方法调用在 IR 层传的是接收者的槽地址，方法体里
+// 对字段的写入会落到调用方那份值上（与计算属性 setter 同一机制，见 §6.9）。
+// 因此这里不要求 ref——事实上 ref 也不接受 struct 形参（E00692）。
+pub func finish_index_set_call(full: string, recv_ty: i64, recv_node: i64,
+                               idx_node: i64, idx_ty: i64, val_node: i64,
+                               val_ty: i64, id: i64) -> i64 {
+    var sig = sstate.fn_sig(full)
+    var vr = sstate.check_visibility(full, sig, id)
+    if vr < 0 {
+        return -1
+    }
+    var n = sg_nparams[sig]
+    if n != 3 {
+        sm_err_line = s_lines[id]
+        sm_err_col = s_cols[id]
+        sm_err_msg = "下标写约定 '" + full + "' 必须恰好有三个形参（接收者、下标、值），实际有 " + to_string(n) + " 个"
+        return -1
+    }
+    var off = sg_off[sig]
+    var p_recv = sp_tys[off]
+    if p_recv >= 0 && recv_ty >= 0 && !stype.types_match(p_recv, recv_ty, recv_node) &&
+        !stype.types_compatible(p_recv, recv_ty) {
+        sm_err_line = s_lines[id]
+        sm_err_col = s_cols[id]
+        sm_err_msg = "下标写约定的接收者类型不匹配：'" + full + "' 期望 " + types.type_name(p_recv) +
+            "，实际是 " + types.type_name(recv_ty)
+        return -1
+    }
+    var p_idx = sp_tys[off + 1]
+    if p_idx >= 0 && idx_ty >= 0 && !stype.types_match(p_idx, idx_ty, idx_node) &&
+        !stype.types_compatible(p_idx, idx_ty) {
+        sm_err_line = s_lines[id]
+        sm_err_col = s_cols[id]
+        sm_err_msg = "下标写约定的下标类型不匹配：'" + full + "' 期望 " + types.type_name(p_idx) +
+            "，实际是 " + types.type_name(idx_ty)
+        return -1
+    }
+    var p_val = sp_tys[off + 2]
+    if p_val >= 0 && val_ty >= 0 && !stype.types_match(p_val, val_ty, val_node) &&
+        !stype.types_compatible(p_val, val_ty) {
+        sm_err_line = s_lines[id]
+        sm_err_col = s_cols[id]
+        sm_err_msg = "下标写约定的值类型不匹配：'" + full + "' 期望 " + types.type_name(p_val) +
+            "，实际是 " + types.type_name(val_ty)
+        return -1
+    }
+    return 0
 }
 
 pub func infer_expr_slice(id: i64) -> i64 {

@@ -775,6 +775,8 @@ func rewrite_fn_field_call(id: i64, recv: i64, mname: string, args: table<i64>) 
 // （命名约定：二元 op_add/op_sub/op_mul/op_div/op_mod、比较 op_eq/op_ne/op_lt/op_le/op_gt/op_ge、
 // 一元 op_neg；接收者 = 首参，右操作数 = 次参，一元仅接收者）。返回类型自由（== 类由用户
 // 保证 bool）。
+// 下标约定：op_index(self, i) 读取、op_index_set(ref self, i, v) 写入（见规范 §6.8）。
+// 二者不是符号运算，单独经 op_index_full / op_index_set_full 查询。
 // 调度确定性规则（definite dispatch rule，勿破坏）：
 //   - 左操作数类型为用户 struct 且声明对应 op_ 方法 → 左优先：调 <左struct>::op_X，形参=[左,右]
 //   - 否则若右操作数类型为用户 struct 且声明对应 op_ 方法 → 调 <右struct>::op_X，形参=[右,左]
@@ -817,6 +819,40 @@ func op_method_full(ty: i64, op: i64, is_bin: i64) -> string {
         return ""
     }
     var full = sname + "::" + nm
+    if sstate.fn_sig(full) < 0 {
+        return ""
+    }
+    return full
+}
+
+// 下标约定全名：给定类型，返回 "<Struct>::op_index"（未声明返回 ""）。
+// 与符号运算分开查询的原因：下标不在运算符优先级表里，它的触发点是下标表达式
+// 的基址类型，而不是某个记号；把它塞进 op_method_full 的 op 编号会与算术码混用。
+pub func op_index_full(ty: i64) -> string {
+    if ty < 0 || types.kind(ty) != K_STRUCT {
+        return ""
+    }
+    var sname = types.struct_name_of(types.low(ty))
+    if sname == "" {
+        return ""
+    }
+    var full = sname + "::op_index"
+    if sstate.fn_sig(full) < 0 {
+        return ""
+    }
+    return full
+}
+
+// 下标写约定全名：给定类型，返回 "<Struct>::op_index_set"（未声明返回 ""）。
+pub func op_index_set_full(ty: i64) -> string {
+    if ty < 0 || types.kind(ty) != K_STRUCT {
+        return ""
+    }
+    var sname = types.struct_name_of(types.low(ty))
+    if sname == "" {
+        return ""
+    }
+    var full = sname + "::op_index_set"
     if sstate.fn_sig(full) < 0 {
         return ""
     }

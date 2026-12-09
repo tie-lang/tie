@@ -357,6 +357,18 @@ func tig_index_iv(idx: i64) -> i64 {
 func tig_index_read(id: i64) -> i64 {
     var base = sstate.child(id, 0)
     var idx = sstate.child(id, 1)
+    // 下标约定（规范 §6.8）：基址是声明了 op_index 的用户 struct → 发射方法调用。
+    // 必须排在内建容器分支之前：struct 基址不可能命中表/数组/字符串，但排前面
+    // 才能让「基址是 struct」这件事在读路径上只有一个判断点。
+    var opb_ty = ast.node_type(base)
+    if types.kind(opb_ty) == K_STRUCT {
+        var opn = sinfer.op_index_full(opb_ty)
+        if opn != "" {
+            var opargs: table<i64> = table_new_i64()
+            table_push(opargs, idx)
+            return tig_op_overload(opn, base, opb_ty, opargs)
+        }
+    }
     // L1 定长数组读：a[i] → GEP + load（值类型，无越界检查；编译期常量越界
     // 已在语义层拒绝，动态下标 v1 默认零检查）
     var (aaddr, aaty) = tig_array_root(base)
@@ -793,6 +805,23 @@ func tig_index_assign(id: i64) -> i64 {
     // 目标必须是 Index：children=[base, index]
     var base = sstate.child(target, 0)
     var idx = sstate.child(target, 1)
+    // 下标写约定（规范 §6.8）：基址是声明了 op_index_set 的用户 struct → 发射方法
+    // 调用。复合赋值 t[i] += v 不在此列：它需要读旧值再写，而 op_index_set 的契约
+    // 是「给我新值」，无法从中取回旧值，故语义层已拒绝该形态。
+    var opw_ty = ast.node_type(base)
+    if types.kind(opw_ty) == K_STRUCT {
+        var opwn = sinfer.op_index_set_full(opw_ty)
+        if opwn != "" {
+            if op >= 0 {
+                sm_err_msg = "下标写约定 op_index_set 不支持复合赋值（函数 " + g_cur_fn_name + "）"
+                return -1
+            }
+            var wargs: table<i64> = table_new_i64()
+            table_push(wargs, idx)
+            table_push(wargs, val)
+            return tig_op_overload(opwn, base, opw_ty, wargs)
+        }
+    }
     // 行池写：base 是登记过行池变量 → 负下标诊断 + 多列同步扩 + 逐字段写
     if ast.s_tag(base) == 6 {
         var rpn2 = interner.intern(sstate.name_str(base))
