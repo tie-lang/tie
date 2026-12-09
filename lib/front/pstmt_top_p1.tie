@@ -1,7 +1,6 @@
 type tie<class>
 // lib/front/pstmt_top_p1.tie —— 分片 1
 // ============================================================
-// 由 split_parts.py 按行数贪心分片：只搬函数与紧邻注释，
 // 顶层全局 var 与 import 树仍留在 pstmt_top.tie。
 namespace pstmt_top;
 // 交替处理延迟闭包与延迟准引用块（parse_program 末尾调用）。
@@ -317,8 +316,12 @@ func parse_generic_attr() -> i64 {
 // # 两处绑定符
 //   `@[...] +> 声明`  正向：注解写在前面，`+>` 指过去
 //   `声明 <+ @[...]`  反向：声明写在前面，`<+` 指回来
-// 两个符号都必须存在（用户明确要求）。反向形态在本函数内处理：解析完声明后
-// 若紧跟 `<+`，继续吃注解并挂到刚解析出的声明上。
+// 两个方向语义等价，都只是「这组注解属于那条声明」的书写变体。
+//
+// 本函数只处理**正向**入口（`@` 打头）。反向形态的声明已经在语句循环里
+// 解析完毕，其挂载由 ann_bind_reverse 完成——入口不在本函数，因为进入本
+// 函数的前提是当前 token 为 `@`，而反向形态的当前 token 是已解析声明之后
+// 的 `<+`，两者在词法上互斥，合到一个函数里只会让入口条件更绕。
 func parse_annotated_decl() -> i64 {
     var anns: table<i64> = table_new_i64()   // 本声明的注解注册表序号
     var saw_annot = false
@@ -331,16 +334,27 @@ func parse_annotated_decl() -> i64 {
         // ASI 会在行尾注解后补分号（`@[x]\n@[y] struct` → `@[x];@[y];struct`）；
         // 注解是声明修饰，分号无语义，直接吃掉（跨行堆叠注解依赖此处理）。
         putil.eat(lex_semi)
-        // 可选的 `+>` 正向绑定符：语义上只是「注解指向后面的声明」，
-        // 与紧邻书写等价，吃掉即可（不额外记状态）。
+        // 可选的正向绑定符 `+>`：语义上只是「这组注解指向后面的声明」，
+        // 与紧邻书写完全等价，故吃掉即可，不需要记录任何状态。
+        //
+        // 位置校验：`+>` 之后必须还有东西可指向——要么下一组注解（继续 while），
+        // 要么声明（出 while 后分派）。若 `+>` 是文件里最后一 token，或后面跟的
+        // 是这个位置不可能出现的符号，就在此处报「方向错」，而不是让它落到外层
+        // 的「顶层只允许…实际是 Token126」——那句话描述的是 `+>` 本身，
+        // 而真正的位置错误是「`+>` 写在了声明之后」。
         if putil.peek_tag() == lex_plusgt {
-            putil.advance()
+            putil.advance()   // +>
             putil.eat(lex_semi)
+            if putil.peek_tag() == lex_ltplus {
+                putil.set_err(putil.peek_line(), putil.peek_col(),
+                    errors.syn_annot_bind_dir("<+"))
+                return -1
+            }
         }
     }
     if !saw_annot {
-        // 反向绑定入口（`声明 <+ @[...]`）：声明已在别处解析完毕才会走到这，
-        // 本函数只处理「注解在前」的入口，故不可能为空。
+        // 本函数的入口前提是「当前 token 是 @」（调用方按 `@` + `[` 分派），
+        // 走到这里说明调用方漏判或 token 流被改过，属内部不变量破坏。
         putil.set_err(putil.peek_line(), putil.peek_col(), errors.syn_annot_dangling())
         return -1
     }
@@ -348,8 +362,10 @@ func parse_annotated_decl() -> i64 {
         putil.set_err(putil.peek_line(), putil.peek_col(), errors.syn_annot_empty())
         return -1
     }
-    annot_check_dup(anns)
-    if p_err_msg != "" {
+    // 查重用返回值判定。这里曾写成「调用后查 p_err_msg != ""」，那是错的：
+    // p_err_msg 是全局槽，若调用方上一轮留下过消息（例如先解析注解再回退
+    // 的分支），这里会把成功当失败。返回值才是这条检查的权威。
+    if !annot_check_dup(anns) {
         return -1
     }
     // 注解后必须跟声明：func（含 inline/const/pub/async/unsafe 前缀）、
@@ -413,6 +429,122 @@ func annot_check_dup(anns: table<i64>) -> bool {
         di = di + 1
     }
     return true
+}
+
+// ---------- 反向绑定：`声明 <+ @[...]` ----------
+// 调用前提：当前 token 是 `<+`（lex_ltplus），decl 是**刚解析完的那条声明**的
+// 节点 id（由语句循环的游标 g_ann_rev_target 给出，不是 stmts 末项反推）。
+// 返回 0 成功、-1 失败（失败时已写诊断）。
+//
+// # 为什么注解组语法不另写一份
+// 注解组 `@[a, b(x), c: 1]` 的形态与方向无关——`+>` 与 `<+` 只决定「挂给
+// 前面还是后面的声明」，组内部一个字节都不变。故直接复用 parse_annot_bracket：
+// 两份实现会在「命名参数 / 箭头传参 / 点分名」这些细节上慢慢漂移，而漂移
+// 只会在某一侧的用户身上暴露。
+//
+// # 多组续接
+// `f <+ @[a] <+ @[b]` 与 `f <+ @[a, b]` 等价。前者允许，因为反向形态天然
+// 从声明处向后展开，写作多组读起来是「这条声明，指向这组，还指向那组」。
+// 正向形态也允许多组堆叠（`@[a] @[b] decl`），两侧对称。
+//
+// # 空行
+// `<+` 之后换行再写注解组是允许的：注解与声明之间的空行在正向形态里不构成
+// 屏障（parse_annotated_decl 的 while 循环会吃掉 ASI 分号后继续），反向
+// 保持同一宽容度。断句责任在 `<+` 本身——它不触发 ASI（tag 127 在
+// is_bin_op 的 [lex_plus..lex_question] 区间之外），故行尾不会凭空多出分号。
+func ann_bind_reverse(decl: i64) -> i64 {
+    if decl < 0 {
+        return -1
+    }
+    var all: table<i64> = table_new_i64()
+    var saw = false
+    var done = false
+    while !done {
+        // 连续的 `<+`：每轮都以 `<+` 打头（首轮由调用方保证尚未消费）。
+        if putil.peek_tag() != lex_ltplus {
+            if !saw {
+                putil.set_err(putil.peek_line(), putil.peek_col(),
+                    errors.syn_annot_bind_dir("<+"))
+                return -1
+            }
+            done = true
+        } else {
+            putil.advance()   // <+
+            // `<+` 与注解之间的换行不构成屏障：吃掉 ASI 可能补的分号。
+            // （tag 127 不在 is_bin_op 区间，行尾本不该补；这里吃掉是为了
+            // 容忍源码里显式写的 `;`，与正向路径同款宽容。）
+            putil.eat(lex_semi)
+            if putil.peek_tag() != lex_at {
+                putil.set_err(putil.peek_line(), putil.peek_col(), errors.syn_annot_rev_need_annot())
+                return -1
+            }
+            var one: table<i64> = table_new_i64()
+            if parse_annot_bracket(one) < 0 {
+                return -1
+            }
+            var k: i64 = 0
+            while k < len(one) {
+                table_push(all, one[k])
+                k = k + 1
+            }
+            saw = true
+            putil.eat(lex_semi)
+        }
+    }
+    if len(all) == 0 {
+        putil.set_err(putil.peek_line(), putil.peek_col(), errors.syn_annot_empty())
+        return -1
+    }
+    // 查重必须跨全部组：`f <+ @[doc("a")] <+ @[doc("b")]` 是同一声明上的
+    // 同名注解重复，分组查会漏掉。声明 id 在这里才是权威——正向路径查重时
+    // 尚未知声明，反向路径已知，故这里能查得更准。
+    if !annot_check_dup(all) {
+        return -1
+    }
+    var r: i64 = 0
+    while r < len(all) {
+        g_ann_nodes[all[r]] = decl
+        r = r + 1
+    }
+    return 0
+}
+
+// 语句循环的反向绑定挂点：当前位置是 `<+` 就把它挂到上一轮产出的声明上。
+// 返回 1 = 已处理（调用方应 continue 回循环头）、0 = 当前不是 `<+`、-1 = 失败。
+//
+// 游标 g_ann_rev_target 由循环维护（入口清、出口按新增条数写回），见
+// pstmt_top.tie 的注释。这里的 -1 判定是「上一轮没产出声明」的唯一出口：
+// `#[unsafe.share] <+ @[x] func f` 这类写法在此报错，而不是把注解悄悄挂到
+// 更早那条声明上。
+pub func ann_rev_try() -> i64 {
+    if putil.peek_tag() != lex_ltplus {
+        return 0
+    }
+    if g_ann_rev_target < 0 {
+        putil.set_err(putil.peek_line(), putil.peek_col(), errors.syn_annot_rev_no_target())
+        return -1
+    }
+    if ann_bind_reverse(g_ann_rev_target) < 0 {
+        return -1
+    }
+    return 1
+}
+
+// 语句循环出口收账：把本轮的产出记进反向绑定游标。
+// before 是进入本轮前的语句表长度，cur 是当前长度，last 是末项（cur > 0 时有效）。
+//
+// 判定用「长度是否增加」而不是「末项是否像个声明」：collect_stmt 遇到
+// StmtList 会展开成多条，此时末项是展开后的最后一条、可能根本不是声明；
+// 但只要本轮确有新增，`<+` 能挂的目标就该是本轮产出的最后一条。
+// 四个不产语句的分支（module/lazy/eager 前缀、#[...] 属性）长度不变，
+// 游标写 -1，后续 `<+` 报「无可挂目标」。
+pub func ann_rev_mark(before: i64, cur: i64, last: i64) {
+    if cur > before {
+        g_ann_rev_target = last
+    } else {
+        g_ann_rev_target = -1
+    }
+    g_ann_rev_mark = cur
 }
 
 // 解析一个注解组 `@[ a, b(x), c: 1, d <- expr ]`：组内逗号分隔多条注解，

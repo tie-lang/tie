@@ -74,6 +74,26 @@ pub var g_ann_in_import: i64 = 0;
 pub var g_ann_last_start: i64 = 0;
 pub var g_ann_last_end: i64 = 0;
 
+// 反向绑定 `声明 <+ @[...]` 的待挂目标：上一轮语句循环里成功产出的声明节点 id
+// （-1 = 上一轮没有产出声明）。循环入口清、循环出口按「本轮是否追加了语句」
+// 写回，于是 `<+` 出现在语句边界时这里恰是它要指向的那条声明。
+//
+// # 为什么不直接用 stmts[len-1]
+// 顶层循环有四个分支只消费 token、不产出语句——`module` 命名空间前缀、
+// `lazy`/`eager` 导入与变量时机前缀、`#[...]` 通用声明属性。这些分支走完
+// 一轮后 `stmts` 末项仍指向**更早**的那条语句，此时若出现 `<+`，回看会挂到
+// 错误的声明上，且完全静默。游标按「本轮有无新增」判定，这类分支写回 -1，
+// `<+` 随即报「无可挂目标」而不是错挂。
+//
+// 每轮重置、不跨语句残留，与 g_pending_import_mod 同一纪律。
+pub var g_ann_rev_target: i64 = -1;
+
+// 上一轮语句循环结束时的语句表长度。与 g_ann_rev_target 配对：只有长度
+// 确实增加了，才认为「上一轮产出了一条声明」。分开存是因为顶层循环里
+// collect_stmt 可能展开 StmtList（多语句），此时末项仍是最后一条，
+// 但「本轮无产出」与「本轮产出 N 条」必须能区分。
+pub var g_ann_rev_mark: i64 = -1;
+
 // doc 注释 `///`：声明前连续 ///（或 /** */）行经词法 collect_doc/
 // flush_doc 落表后，此处按「doc 声明起始行 == ast.line(声明节点)」完成归属
 // 登记（@注解同路：解析期注册表，零运行时；tsp/工具链消费经 pdoc_* 接口，
@@ -103,6 +123,28 @@ pub func parse_program() -> i64 {
     var stmts: table<i64> = table_new_i64()
     var done = false
     while !done {
+        // 反向绑定挂点：`声明 <+ @[...]`。`<+` 只能出现在语句边界上——上一轮
+        // 解析完一条声明，当前 token 就是 `<+`。这里先处理它，把注解组挂到
+        // 上一轮产出的声明（g_ann_rev_target），然后直接回循环头，让下一条
+        // 声明按正常路径解析。
+        var rev = ann_rev_try()
+        if rev < 0 {
+            return -1
+        }
+        if rev > 0 {
+            continue
+        }
+        // `+>` 写在声明之后：方向写反了（正确形态是 `@[...] +> 声明`）。
+        // 不做这条分派时它会落到最外层 else，报成「顶层只允许…实际是 Token126」，
+        // 读者看到的是一个不认识的记号编号，而不是「方向符号放错位置」。
+        if putil.peek_tag() == lex_plusgt {
+            putil.set_err(putil.peek_line(), putil.peek_col(),
+                errors.syn_annot_bind_dir("+>"))
+            return -1
+        }
+        // 本轮产出的语句个数基线：出口据「长度是否增加」写回反向绑定游标，
+        // 从而区分「本轮产出一条声明」与「本轮只消费了前缀/属性」。
+        var stmt_base = len(stmts)
         // 每轮先清：前缀只作用于紧随其后那一条 import，绝不跨语句残留。
         g_pending_import_mod = 0
         // 时机前缀：lazy/eager 已升为保留字（lex_lazy=123 / lex_eager=122），按 tag
@@ -393,6 +435,13 @@ pub func parse_program() -> i64 {
             putil.set_err(putil.peek_line(), putil.peek_col(), "顶层只允许函数定义、import、using、struct、enum、命名空间声明、extern 声明、全局变量或宏定义，实际是 " + putil.describe(tag))
             return -1
         }
+        // 收账：本轮产出的最后一条进反向绑定游标。放在所有分支之后、循环尾，
+        // 故「本轮无产出」的分支（前缀/属性）自然走到 else 分支写 -1。
+        var rev_last: i64 = -1
+        if len(stmts) > stmt_base {
+            rev_last = stmts[len(stmts) - 1]
+        }
+        ann_rev_mark(stmt_base, len(stmts), rev_last)
     }
     // 回填延迟闭包函数体。parse_primary 解析闭包字面量时只解析头部
     // （pexpr 在 import 树底层无法调用 pstmt_flow 的语句解析——成环），
