@@ -800,6 +800,21 @@ func parse_ann_clause() -> i64 {
     }
     var cl = ast.new_node(N_ANN_CLAUSE, nm, kind, -1, line, col)
     if putil.eat(lex_rparen) {
+        // 子句级箭头形态：`requir() <- (载荷)`。与注解自身的箭头传参同构
+        // （`@[check <- 表达式]`），故 `requir(e)` 与 `requir() <- (e)`
+        // 表达同一件事——规范 §12.7 明确两者等价，必须都能写。
+        if putil.peek_tag() == lex_larrow {
+            putil.advance()   // <-
+            // 箭头右侧是「整个表达式」，与 `<+`/`<-` 传参一致。带括号时
+            // 由 parse_expr 经分组解析自然吃掉，两种写法等价。
+            var apay = pexpr.parse_expr()
+            if apay < 0 {
+                return -1
+            }
+            var ak = table_new_i64()
+            table_push(ak, apay)
+            ast.set_children(cl, ak)
+        }
         return cl
     }
     // 子句载荷：单个表达式。`requir() <- (e)` 形态由体项层另行支持，
