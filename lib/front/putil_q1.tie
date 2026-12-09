@@ -205,6 +205,39 @@ pub func eat(tag: i64) -> bool {
     return false
 }
 
+// 当前 token 是否位于「上一个已消费 token 的下一行或更后」——即二者之间
+// 存在换行。注解体用它实现「换行即子句分隔」：注解方括号内没有自动分号
+// 插入（实测 `@[...]` 跨行不补分号），故分隔判定必须由消费方显式询问。
+//
+// 与 expect_stmt_end 的 `peek_line() > g_last_line` 同源，但只回答「有没有
+// 换行」这一件事，不改写解析状态——体解析需要在任意子句边界反复问它。
+pub func nl_before() -> bool {
+    return peek_line() > g_last_line
+}
+
+// 进入/退出「禁跨行调用」区（注解体解析用；成对调用，可嵌套计数）。
+// 见 pst.tie 的 g_no_xline_call 注释：体里换行是项分隔符，而后缀调用不区分
+// 行会跨行吞掉下一项。只在体内生效，不影响普通代码（普通代码里跨行调用
+// `f(x)` 换行 `(y)` 是合法的连续调用，不能被禁）。
+pub func no_xline_call_enter() {
+    g_no_xline_call = g_no_xline_call + 1
+}
+
+pub func no_xline_call_exit() {
+    if g_no_xline_call > 0 {
+        g_no_xline_call = g_no_xline_call - 1
+    }
+}
+
+// 当前位置的 `(` 是否可作为调用括号：禁跨行区里，若它与上一 token 之间有换行，
+// 则它是下一项的开头，不能当调用。
+pub func call_paren_ok() -> bool {
+    if g_no_xline_call == 0 {
+        return true
+    }
+    return peek_line() == g_last_line
+}
+
 // 第 n 个后续 token 的 tag（n=0 当前，1 下一…；合并 pending 与真实流的合成视图）
 pub func peek_n(n: i64) -> i64 {
     var pn = pending_n()

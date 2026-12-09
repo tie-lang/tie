@@ -57,6 +57,11 @@ pub var g_ann_arg_ids: table<i64>;
 pub var g_ann_lines: table<i64>;
 pub var g_ann_cols: table<i64>;
 pub var g_ann_arg_fbase: table<i64>;   // 该条注解参数节点所属文件基址
+// 该条注解的**体根**节点 id（N_ANN_BODY；无体为 -1）。与 g_ann_arg_ids 分开
+// 存：体在 arg_ids 里是「单个实参」，形态上与普通实参无从区分，而 dbgem 回归
+// 需要能单独断言「这条注解有没有体」。体根是 AST 节点 id，同样要加文件基址
+// （见 pann_rebase_file）。
+pub var g_ann_body: table<i64>;
 // 当前文件基址（parse_program 入口发布；-1 = 尚未开始/独立编译）
 pub var g_ann_base: i64 = -1;
 // 是否处于「import 展开的多文件编译」中：0 = 独立（每份文件重置），
@@ -473,6 +478,7 @@ pub func pann_begin_unit() {
     g_ann_lines = table_new_i64()
     g_ann_cols = table_new_i64()
     g_ann_arg_fbase = table_new_i64()
+    g_ann_body = table_new_i64()
 }
 
 // 把 [start, end) 区间的注解节点 id 加上 base，使之进入全局域。
@@ -487,6 +493,11 @@ pub func pann_rebase_file(start: i64, end: i64, base: i64) {
     while i < end && i < len(g_ann_nodes) {
         if g_ann_nodes[i] >= 0 {
             g_ann_nodes[i] = g_ann_nodes[i] + base
+        }
+        // 体根与声明节点同域，同样要抬基址——漏了这个，多文件编译时体的
+        // dbgem 列会指向错误的（或越界的）节点，回归读出来是别人的体。
+        if g_ann_body[i] >= 0 {
+            g_ann_body[i] = g_ann_body[i] + base
         }
         g_ann_arg_fbase[i] = base
         i = i + 1

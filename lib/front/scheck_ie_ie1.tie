@@ -586,6 +586,17 @@ pub func check_stmt_return(s: i64) -> i64 {
                 sm_err_msg = "return 类型不匹配：函数返回 " + types.type_name(ret_ty) + "，实际返回 " + types.type_name(vt)
                 return -1
             }
+            // 返回处契约判定：把返回值代入 ensure 的载荷求值（规范 §12.7）。
+            // 口径是「可判才算」——能算出就检查，算不出放行（返回处拿不到
+            // 调用点实参，`ensure(result <= capacity)` 里 capacity 通常算不出，
+            // 让它通过是设计选择，不是遗漏）。
+            // g_curfn 是**签名 id**（上方 sg_ret[g_curfn] 即此用法），声明节点
+            // 经 sg_defnode 取得。闭包体内不判：注解只挂在具名声明上。
+            if g_clo_ret_top == 0 && g_curfn >= 0 && g_curfn < len(sg_defnode) {
+                if ann_policy.check_return_contract(sg_defnode[g_curfn], v, s_lines[s], s_cols[s]) < 0 {
+                    return -1
+                }
+            }
         }
         return 0
 }

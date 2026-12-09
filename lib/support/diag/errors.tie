@@ -214,6 +214,35 @@ pub func syn_annot_dot_name() -> string {
     return "注解名点号后必须是名字（点分形式为 '族名.形态名'，如 'safety.provided'）"
 }
 
+// ---------- 注解体（规范 §12.7） ----------
+
+// 边的左端未加括号：`p != null -> n <= cap`。
+// 表达式位的 `->` 是管道运算符；不加括号则「担保关系」与「管道」在字形上
+// 无从分辨，而括号在 AST 中透明，事后无法补查，只能在解析现场拒绝。
+pub func syn_ann_edge_paren() -> string {
+    return "边的左端必须加括号：'(左端) -> 右端'（表达式位的 '->' 是管道运算符，括号用于区分二者）"
+}
+
+// 边是二元的：`(a) -> (b) -> c` 无法表达，须拆成两条边。
+pub func syn_ann_edge_binary() -> string {
+    return "边是二元的：'(左端) -> 右端' 之后不能再接 '->'，链式担保请拆成多条边"
+}
+
+// 体中出现裸表达式：既不是子句（requir/ensure/note），也不成边。
+pub func syn_ann_body_bare() -> string {
+    return "注解体的每一项必须是子句（requir/ensure/note）或边（'(左端) -> 右端'）；要写说明请用 note(\"...\")"
+}
+
+// 体项之间缺少分隔：两个体项之间必须有逗号或换行。
+pub func syn_ann_body_sep() -> string {
+    return "注解体的子句之间需要逗号或换行分隔"
+}
+
+// 子句名不在闭集内（`reqiur` 这类笔误）。给出候选名，避免读者以为是别的问题。
+pub func syn_ann_clause_name(actual: string) -> string {
+    return "未知的契约子句 '" + actual + "'（子句名只有 requir / ensure / note）"
+}
+
 // ---------- 注解判员：safety 安全契约 ----------
 // 安全契约的核心主张：`unsafe func` 必须把「调用者要担保什么」写成编译器
 // 可见的文本。没有这句承诺，调用者只能靠读实现来猜，而实现一改就失真。
@@ -251,6 +280,74 @@ pub func syn_annot_dup(name: string) -> string {
 // 注解另行扩展）。
 pub func syn_annot_dangling() -> string {
     return "悬空注解：@ 注解后必须是函数、struct 或 enum 声明"
+}
+
+// ---------- 契约判定（规范 §12.7 注解体） ----------
+
+// 契约载荷里的名字无法解析：既不是形参，也不是常量。
+// 这条检查存在的原因是一次实测：旧实现下 `@[safety(z <= 99)]` 静默通过，
+// 而 z 根本不存在——注解连名字存不存在都不判，等于纯文本。
+pub func sem_ann_name_unresolved(name: string) -> string {
+    return "契约载荷中的 '" + name + "' 无法解析（既不是形参，也不是常量）"
+}
+
+// requir/ensure 的载荷不是布尔表达式。
+pub func sem_ann_payload_not_bool(clause: string) -> string {
+    return clause + " 的载荷必须是布尔表达式；要写说明文字请用 note(\"...\")（字符串不是布尔表达式）"
+}
+
+// note 的载荷不是字符串。
+pub func sem_ann_payload_not_string() -> string {
+    return "note 的载荷必须是字符串字面量（note 只承载说明文字，不参与判定）"
+}
+
+// 契约载荷里含函数调用。
+pub func sem_ann_payload_impure() -> string {
+    return "契约载荷中不允许调用函数（注解在编译期求值，调用会引入副作用；谓词以裸名表示）"
+}
+
+// result 出现在 requir 里。
+pub func sem_ann_result_in_requir() -> string {
+    return "requir 中不能引用 result（调用前返回值尚不存在；result 只在 ensure 中有效）"
+}
+
+// result 出现在返回 void 的函数的 ensure 里。
+pub func sem_ann_result_void() -> string {
+    return "返回类型为 void 的函数不能在 ensure 中引用 result（没有返回值可引用）"
+}
+
+// 契约子句没有载荷。
+pub func sem_ann_clause_empty(clause: string) -> string {
+    return "契约子句 '" + clause + "()' 缺少载荷（空契约没有意义，可能是漏写了表达式）"
+}
+
+// 边的两端构不成担保关系（本批只做结构检查，此处保留给后续扩展）。
+pub func sem_ann_edge_kind() -> string {
+    return "边的两端必须是值、表达式或返回 bool 的谓词函数"
+}
+
+// 边构成环：互为前提即无法担保。
+pub func sem_ann_edge_cycle(key: string) -> string {
+    return "契约的边构成循环（" + key + " 经由其它边回到自身）：互为前提的条件无法担保"
+}
+
+// 调用点可判定的契约违反。
+// 调用点可判定地违反了 requir。
+// 括号内刻意不写全角逗号：渲染层把尾段里的「，」统一改写成「；」（见
+// diagcode.tail_fix），括号里出现分号会让「前提为假」这个唯一信息淹没在
+// 断句噪声里。要断句就用句号，不用逗号。
+pub func sem_contract_violated(fname: string, cond: string) -> string {
+    return "调用 '" + fname + "' 违反了它的前提：" + cond + " 不成立（编译期已算出该前提为假）"
+}
+
+// 调用点无法证明契约（安全上下文）。
+pub func sem_contract_unproven(fname: string, cond: string) -> string {
+    return "无法证明 '" + fname + "' 的前提：" + cond + "（实参含运行期值。确需如此请在 unsafe 块内调用并自行承担前提）"
+}
+
+// 返回处违反了 ensure。
+pub func sem_ensure_violated(fname: string, cond: string) -> string {
+    return "'" + fname + "' 的返回值违反了它的保证：" + cond + " 不成立"
 }
 
 // 注解暂不支持 extern 声明（本批次以 func/struct/enum 为界）。

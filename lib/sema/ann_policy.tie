@@ -16,6 +16,7 @@ type tie<class>
 // 反向无依赖：parser 不认识判员，语义层按需调用。
 // 本模块由 semantic.tie 在 scheck / sinfer 之前 import。
 import "../front/pstmt_top.tie"
+import "../front/consteval.tie"
 import "../support/diag/errors.tie"
 import "./sstate.tie"
 
@@ -140,9 +141,11 @@ pub func node_text(n: i64) -> string {
         }
         return "false"
     }
-    // 名字：val 是字符串池 id
+    // 名字：池 id 在 **name 槽**。创建处一律 `new_node(N_VAR, 名字池id, -1, -1, ...)`，
+    // val 槽恒为 -1——按 val 取会拿到 0 号池项（空串），把 `n <= capacity`
+    // 回显成 `( <= )`，读者看不出违反了哪条承诺。
     if t == sstate.S_N_VAR {
-        return interner.lookup(s_vals[n])
+        return interner.lookup(s_names[n])
     }
     // 一元：`-x` / `!x` / `~x`。符号按 op 码区分（U_*），不能一律省掉——
     // `@[check <- n > 0]` 与 `@[check <- -n > 0]` 是两条不同承诺。
@@ -163,9 +166,9 @@ pub func node_text(n: i64) -> string {
         var opstr = binop_text(s_vals[n])
         return "(" + node_text(sstate.child(n, 0)) + " " + opstr + " " + node_text(sstate.child(n, 1)) + ")"
     }
-    // 命名参数 `名称: 值`：名字在 val，值在 child 0
+    // 命名参数 `名称: 值`：名字同 N_VAR，在 name 槽；值在 child 0
     if t == ast.N_NAMED_ARG {
-        var nm = interner.lookup(s_vals[n])
+        var nm = interner.lookup(s_names[n])
         return nm + ": " + node_text(sstate.child(n, 0))
     }
     // 元组：穿透 N_TUPLE_FIELD 包装，值在 children[0]
@@ -202,7 +205,7 @@ pub func node_text(n: i64) -> string {
         sb_append(sb2, "}")
         return sb_build(sb2)
     }
-    // 路径 `unsafe.mem` 之类：逐段拼接。段节点是 N_SEGMENT，名字在 val。
+    // 路径 `unsafe.mem` 之类：逐段拼接。段节点是 N_SEGMENT，名字在 name 槽。
     if t == sstate.S_N_PATH {
         var sb3 = string_builder()
         var k: i64 = 0
@@ -211,10 +214,38 @@ pub func node_text(n: i64) -> string {
             if k > 0 {
                 sb_append(sb3, ".")
             }
-            sb_append(sb3, interner.lookup(s_vals[sstate.child(n, k)]))
+            sb_append(sb3, interner.lookup(s_names[sstate.child(n, k)]))
             k = k + 1
         }
         return sb_build(sb3)
+    }
+    // 注解体：子句与边逐项还原，用换行连接（回显给人读，不必重现书写缩进）。
+    // 不还原这一层，`@[safety(requir(...))]` 在诊断里会渲染成 `@[safety(?)]`
+    // ——报错时读者看不到自己写的契约是什么，回显就失去意义。
+    if t == ast.N_ANN_BODY {
+        var sb4 = string_builder()
+        var b4: i64 = 0
+        var nb4 = sstate.nchild(n)
+        while b4 < nb4 {
+            if b4 > 0 {
+                sb_append(sb4, "\n    ")
+            }
+            sb_append(sb4, node_text(sstate.child(n, b4)))
+            b4 = b4 + 1
+        }
+        return sb_build(sb4)
+    }
+    // 注解子句：`名字(载荷)`。类别在 val，名字在 name 槽。
+    if t == ast.N_ANN_CLAUSE {
+        var cn = interner.lookup(s_names[n])
+        if sstate.nchild(n) == 0 {
+            return cn + "()"
+        }
+        return cn + "(" + node_text(sstate.child(n, 0)) + ")"
+    }
+    // 边：`(左端) -> 右端`。括号是语法要求，回显照写，读者一眼能看出这是边。
+    if t == ast.N_ANN_EDGE {
+        return "(" + node_text(sstate.child(n, 0)) + ") -> " + node_text(sstate.child(n, 1))
     }
     return "?"
 }
@@ -375,6 +406,15 @@ pub func check_unsafe_call(decl: i64, fname: string, what: string, line: i64, co
     if has_exact(decl, ANN_SAFETY_PROVIDED) {
         return 0
     }
+    // 声明带注解体（requir/ensure 契约）⇒ 放行判定交给 check_call_contract。
+    // 体是 safety 的新形态：`@[safety(requir(...))]` 已经在声明处写清了
+    // 「调用者须担保什么」，并且是可判定的表达式（不是只能给人读的字符串）。
+    // 让旧的「有体也不能放行」继续生效，等于新写的契约比旧字符串还弱——
+    // 那没人会去写它。故此处让位：体是否存在由 check_call_contract 逐条判定，
+    // 它能证明就放行、能证伪就报错、判不了则按丙口径处理。
+    if has_contract(decl) {
+        return 0
+    }
     sm_err_line = line
     sm_err_col = col
     var doc = safety_doc(decl)
@@ -400,6 +440,685 @@ func decl_name(decl: i64) -> string {
         return "<匿名>"
     }
     return interner.lookup(nid)
+}
+
+// ==================== 契约判定（规范 §12.7 注解体） ====================
+// 注解体 `@[safety( requir(...) ensure(...) )]` 的语义判定。
+//
+// # 为什么判定全部集中在这里
+// 与 safety 族同源的理由：判据若在声明处、调用处、返回处各写一遍，措辞与
+// 放行条件必然走样。而契约一旦「同一句承诺在不同位置效力不同」，写它的价值
+// 就归零——比不写更糟，因为它给了虚假的保证。故：判定只有这一份实现，
+// 各处只负责「问一句能不能过」。
+//
+// # 三个场合
+//   声明处：载荷名字可解析、类型相符、不含调用（纯度未实装）
+//   调用处：把实参代入 requir 后求值（丙：可判违反必错；判不了看语境）
+//   返回处：把返回值代入 ensure 后求值（可判才算：判不了放行）
+
+// 子句类别（与 ast.tie 的 N_ANN_CLAUSE.val 同源）
+const CLAUSE_REQUIR: i64 = 0
+const CLAUSE_ENSURE: i64 = 1
+const CLAUSE_NOTE: i64 = 2
+
+// 取声明上第 i 条注解的体根（无体返回 -1）。
+// 体在注册表里是**单个**实参（parse_annot_item 里 table_push 一次），
+// 故 argc==1 且该实参 tag 为 N_ANN_BODY 即体内联。
+pub func body_of(decl: i64, i: i64) -> i64 {
+    if pstmt_top.pann_argc(decl, i) != 1 {
+        return -1
+    }
+    var a = pstmt_top.pann_arg_node(decl, i, 0)
+    if a < 0 {
+        return -1
+    }
+    if s_tags[a] != ast.N_ANN_BODY {
+        return -1
+    }
+    return a
+}
+
+// 遍历声明上所有注解，取第一个体的子句表。
+// 返回体根 id（-1 = 该声明没有注解体）。
+pub func first_body(decl: i64) -> i64 {
+    var n = pstmt_top.pann_count(decl)
+    var i: i64 = 0
+    while i < n {
+        var b = body_of(decl, i)
+        if b >= 0 {
+            return b
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// 声明是否有可判定的契约（有体且体里至少一条 requir/ensure）。
+// 调用点据此决定要不要代入判定——没有契约就完全走原有路径，零开销。
+pub func has_contract(decl: i64) -> bool {
+    var b = first_body(decl)
+    if b < 0 {
+        return false
+    }
+    var nc = sstate.nchild(b)
+    var k: i64 = 0
+    while k < nc {
+        var cl = sstate.child(b, k)
+        if s_tags[cl] == ast.N_ANN_CLAUSE {
+            var kind = s_vals[cl]
+            if kind == CLAUSE_REQUIR || kind == CLAUSE_ENSURE {
+                return true
+            }
+        }
+        k = k + 1
+    }
+    return false
+}
+
+// 名字是否在「声明处可引用的名字」集合内：形参名、常量名、以及 ensure 专属的 result。
+// 判定用声明节点 fn_node 的形参表（布局与命名实参重排同源：children[slot_off+1+p]）。
+func param_index(decl: i64, name_id: i64) -> i64 {
+    if decl < 0 || decl >= s_n {
+        return -1
+    }
+    if s_tags[decl] != ast.N_FN_DEF {
+        return -1
+    }
+    var off = sstate.slot_off(decl)
+    // children[off] = 返回类型，children[off+1 ..] = 形参
+    var np = s_vals[decl]   // N_FN_DEF 的 val 是标志位，形参数在 aux？
+    // 形参数从子节点计数推出：总子节点 - (槽 + 返回类型 + 函数体)
+    var total = sstate.nchild(decl)
+    var i: i64 = off + 1
+    var idx: i64 = 0
+    // 最后一个子节点是函数体，不计入形参
+    while i < total - 1 {
+        var pn = sstate.child(decl, i)
+        if s_tags[pn] == ast.N_PARAM && s_names[pn] == name_id {
+            return idx
+        }
+        idx = idx + 1
+        i = i + 1
+    }
+    return -1
+}
+
+// 表达式里是否出现函数调用（契约载荷禁调用：@[pure] 未实装，放行等于
+// 允许注解在编译期执行任意代码）。
+func expr_has_call(n: i64) -> bool {
+    if n < 0 {
+        return false
+    }
+    var tg = s_tags[n]
+    if tg == ast.N_CALL || tg == ast.N_CALL_EXPR || tg == ast.N_METHOD_CALL {
+        return true
+    }
+    // N_FN_LIT 也是调用面（闭包），一并禁
+    if tg == ast.N_FN_LIT {
+        return true
+    }
+    var nc = sstate.nchild(n)
+    var k: i64 = 0
+    while k < nc {
+        var c = sstate.child(n, k)
+        if c >= 0 && expr_has_call(c) {
+            return true
+        }
+        k = k + 1
+    }
+    return false
+}
+
+// 名字可达性检查：载荷里每个裸名字都必须是形参 / 常量 / result。
+// 不做这个检查的后果是实测过的：`@[safety(z <= 99)]` 在旧实现里静默通过，
+// 而 z 根本不存在——注解连「名字存不存在」都不判，等于纯文本。
+func check_payload_names(n: i64, decl: i64, allow_result: bool) -> i64 {
+    if n < 0 {
+        return 0
+    }
+    var tg = s_tags[n]
+    if tg == ast.N_VAR {
+        var nm = s_names[n]
+        if allow_result && nm == interner.intern("result") {
+            return 0
+        }
+        if param_index(decl, nm) >= 0 {
+            return 0
+        }
+        // 常量：语义层的常量表按名查（N_VAR_DECL + const 标志）
+        if const_by_name(nm) {
+            return 0
+        }
+        sm_err_line = s_lines[n]
+        sm_err_col = s_cols[n]
+        sm_err_msg = errors.sem_ann_name_unresolved(interner.lookup(nm))
+        return -1
+    }
+    var nc = sstate.nchild(n)
+    var k: i64 = 0
+    while k < nc {
+        var c = sstate.child(n, k)
+        if c >= 0 {
+            if check_payload_names(c, decl, allow_result) < 0 {
+                return -1
+            }
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+// 常量按名查（语义层已登记的 const）。返回是否命中。
+// 常量名在顶层声明里，语义层以 N_VAR_DECL + val bit 标记是否 const；
+// 此处按名线性扫顶层——契约载荷里的常量引用是低频路径，不值得建反向索引。
+func const_by_name(name_id: i64) -> bool {
+    var k: i64 = 0
+    while k < s_n {
+        if s_tags[k] == ast.N_VAR_DECL {
+            if s_names[k] == name_id {
+                // const 声明在 parse_var_decl 里带标志位（val bit0 = is_const）
+                if (s_vals[k] & 1) != 0 {
+                    return true
+                }
+            }
+        }
+        k = k + 1
+    }
+    return false
+}
+
+// ==================== 声明处判定 ====================
+// 对一个声明的注解体逐条判定：名字可解析、载荷类型为 bool/string、不含调用、
+// 边的两端合法且无环。
+// 返回 0 = 通过，-1 = 违规（sm_err_* 已置）。
+pub func check_decl_body(decl: i64) -> i64 {
+    var b = first_body(decl)
+    if b < 0 {
+        return 0
+    }
+    var is_fn = s_tags[decl] == ast.N_FN_DEF
+    // 返回类型：void = 无 result
+    var has_ret = false
+    if is_fn {
+        var off = sstate.slot_off(decl)
+        if sstate.nchild(decl) > off {
+            var rt = sstate.child(decl, off)
+            if rt >= 0 {
+                // void 在 N_NAMED_TYPE 的 val 里编为 14（见 pexpr_p3 闭包默认返回）
+                if !(s_tags[rt] == ast.N_NAMED_TYPE && s_vals[rt] == 14) {
+                    has_ret = true
+                }
+            }
+        }
+    }
+    var nc = sstate.nchild(b)
+    var k: i64 = 0
+    while k < nc {
+        var it = sstate.child(b, k)
+        if s_tags[it] == ast.N_ANN_EDGE {
+            if check_edge(it, decl) < 0 {
+                return -1
+            }
+        } else if s_tags[it] == ast.N_ANN_CLAUSE {
+            var kind = s_vals[it]
+            if sstate.nchild(it) == 0 {
+                // 无载荷子句：requir()/ensure()/note() 合法但无内容，
+                // 视为书写错误——空契约没有意义，且极可能是漏写载荷。
+                sm_err_line = s_lines[it]
+                sm_err_col = s_cols[it]
+                sm_err_msg = errors.sem_ann_clause_empty(interner.lookup(s_names[it]))
+                return -1
+            }
+            var pay = sstate.child(it, 0)
+            if payload_is_string(pay) {
+                // 字符串载荷只允许 note。requir/ensure 要 bool：
+                // `requir("n <= cap")` 是类型错误——字符串不是布尔表达式，
+                // 要写说明请用 note。这条区分让「文档」与「契约」不必靠引号辨认。
+                if kind != CLAUSE_NOTE {
+                    sm_err_line = s_lines[pay]
+                    sm_err_col = s_cols[pay]
+                    sm_err_msg = errors.sem_ann_payload_not_bool(interner.lookup(s_names[it]))
+                    return -1
+                }
+                // note：不求值、不查名字（它的内容就是给人读的）
+                k = k + 1
+                continue
+            }
+            if kind == CLAUSE_NOTE {
+                // note 要 string
+                sm_err_line = s_lines[pay]
+                sm_err_col = s_cols[pay]
+                sm_err_msg = errors.sem_ann_payload_not_string()
+                return -1
+            }
+            if expr_has_call(pay) {
+                sm_err_line = s_lines[pay]
+                sm_err_col = s_cols[pay]
+                sm_err_msg = errors.sem_ann_payload_impure()
+                return -1
+            }
+            var allow_result = kind == CLAUSE_ENSURE && has_ret
+            if kind == CLAUSE_ENSURE && !has_ret && mentions_name(pay, interner.intern("result")) {
+                sm_err_line = s_lines[pay]
+                sm_err_col = s_cols[pay]
+                sm_err_msg = errors.sem_ann_result_void()
+                return -1
+            }
+            if kind == CLAUSE_REQUIR && mentions_name(pay, interner.intern("result")) {
+                sm_err_line = s_lines[pay]
+                sm_err_col = s_cols[pay]
+                sm_err_msg = errors.sem_ann_result_in_requir()
+                return -1
+            }
+            if check_payload_names(pay, decl, allow_result) < 0 {
+                return -1
+            }
+        }
+        k = k + 1
+    }
+    // 环检测：边构成有向图，互为前提（环）即无法担保
+    return check_edge_cycle(b)
+}
+
+// 载荷是否是字符串字面量（含括号包裹）。
+func payload_is_string(n: i64) -> bool {
+    if n < 0 {
+        return false
+    }
+    var tg = s_tags[n]
+    if tg == sstate.S_N_STR_LIT {
+        return true
+    }
+    return false
+}
+
+// 表达式里是否出现某个名字。
+func mentions_name(n: i64, name_id: i64) -> bool {
+    if n < 0 {
+        return false
+    }
+    if s_tags[n] == ast.N_VAR && s_names[n] == name_id {
+        return true
+    }
+    var nc = sstate.nchild(n)
+    var k: i64 = 0
+    while k < nc {
+        var c = sstate.child(n, k)
+        if c >= 0 && mentions_name(c, name_id) {
+            return true
+        }
+        k = k + 1
+    }
+    return false
+}
+
+// 一条边的两端合法性：各自是常量值 / 布尔表达式 / 返回 bool 的谓词裸名。
+// 本批只分类与查名，不做推理——`(A) -> (B)` 是担保声明，不是 `B` 的证明。
+func check_edge(e: i64, decl: i64) -> i64 {
+    var l = sstate.child(e, 0)
+    var r = sstate.child(e, 1)
+    if check_payload_names(l, decl, false) < 0 {
+        return -1
+    }
+    if check_payload_names(r, decl, true) < 0 {
+        return -1
+    }
+    return 0
+}
+
+// 环检测：把边按「表达式的文本键」建邻接，DFS 找后向边。
+// 键用节点 id 不可靠（同一条表达式可能被解析成不同节点），故按表达式还原
+// 文本作键——边是低频结构，这点开销可忽略。
+func check_edge_cycle(b: i64) -> i64 {
+    var nc = sstate.nchild(b)
+    // 收集边（左键、右键、左节点、右节点）
+    var lkeys: table<i64> = table_new_i64()
+    var rkeys: table<i64> = table_new_i64()
+    var kn: i64 = 0
+    while kn < nc {
+        var it = sstate.child(b, kn)
+        if s_tags[it] == ast.N_ANN_EDGE {
+            var l = sstate.child(it, 0)
+            var r = sstate.child(it, 1)
+            table_push(lkeys, interner.intern(node_text(l)))
+            table_push(rkeys, interner.intern(node_text(r)))
+        }
+        kn = kn + 1
+    }
+    var ne = len(lkeys)
+    if ne == 0 {
+        return 0
+    }
+    // DFS：从每个节点出发，若回到自己即成环
+    var s: i64 = 0
+    while s < ne {
+        var start = lkeys[s]
+        var cur = start
+        var guard: i64 = 0
+        var found = false
+        var ci: i64 = 0
+        // 沿边走去：每步找「左键 == 当前键」的边，取右键
+        while guard < ne + 1 {
+            var nxt: i64 = -1
+            var e: i64 = 0
+            while e < ne {
+                if lkeys[e] == cur {
+                    nxt = rkeys[e]
+                    e = ne
+                } else {
+                    e = e + 1
+                }
+            }
+            if nxt < 0 {
+                guard = ne + 2
+            } else {
+                cur = nxt
+                guard = guard + 1
+                if cur == start {
+                    found = true
+                    guard = ne + 2
+                }
+            }
+        }
+        if found {
+            sm_err_line = s_lines[b]
+            sm_err_col = s_cols[b]
+            sm_err_msg = errors.sem_ann_edge_cycle(node_text(sstate.child(b, 0)))
+            return -1
+        }
+        s = s + 1
+    }
+    return 0
+}
+
+// ==================== 调用处判定（丙） ====================
+// 把实参代入 requir 的载荷求值：
+//   (true, true)   → 放行（且不再需要 safety.provided）
+//   (true, false)  → 报错：可判定的违反，任何上下文都是错误
+//   (false, ...)   → 判不了：安全上下文报错（不能证明就不放行），
+//                    unsafe 上下文放行（调用者已显式承担前提）
+//
+// # 为什么「可判违反」在 unsafe 里也报错
+// unsafe 豁免的是「无法证明」，不是「已被证伪」。允许 unsafe 绕过一条
+// 能被算出来的违反，等于让 unsafe 变成「关掉检查」的开关——那正是这条
+// 机制要避免的退化。
+pub func check_call_contract(decl: i64, args: table<i64>, fname: string,
+                            line: i64, col: i64) -> i64 {
+    var b = first_body(decl)
+    if b < 0 {
+        return 0
+    }
+    // 形参名 → 实参节点（按位置）
+    var off = sstate.slot_off(decl)
+    var total = sstate.nchild(decl)
+    var pnames: table<i64> = table_new_i64()
+    var pi: i64 = off + 1
+    while pi < total - 1 {
+        var pn = sstate.child(decl, pi)
+        if s_tags[pn] == ast.N_PARAM {
+            table_push(pnames, s_names[pn])
+        }
+        pi = pi + 1
+    }
+    // 逐条 requir
+    var nc = sstate.nchild(b)
+    var k: i64 = 0
+    while k < nc {
+        var it = sstate.child(b, k)
+        if s_tags[it] == ast.N_ANN_CLAUSE && s_vals[it] == CLAUSE_REQUIR {
+            if sstate.nchild(it) > 0 {
+                var pay = sstate.child(it, 0)
+                if !payload_is_string(pay) {
+                    var r = eval_payload_with_args(pay, pnames, args)
+                    // r: 0 = 违反, 1 = 满足, 2 = 判不了, -1 = 求值出错
+                    if r == 0 {
+                        sm_err_line = line
+                        sm_err_col = col
+                        sm_err_msg = errors.sem_contract_violated(fname, node_text(pay))
+                        return -1
+                    }
+                    if r == 2 {
+                        if sstate.g_unsafe_depth == 0 {
+                            sm_err_line = line
+                            sm_err_col = col
+                            sm_err_msg = errors.sem_contract_unproven(fname, node_text(pay))
+                            return -1
+                        }
+                    }
+                }
+            }
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+// 方法调用处的契约判定。
+//
+// 方法调用的实参表 `args` **不含接收者**，而接收者占形参表首位。因此不能
+// 按位置对齐——那会把第 1 个实参绑给接收者的名字，整体错一格，静默给出错值。
+//
+// 做法：按**形参名**逐项对上。接收者的形参名不可能是实参名（它由调用语法
+// 隐式提供），于是自然跳过；其余形参按名字精确匹配实参名。
+// arg_names 由调用方按位置给出「第 i 个实参对应的形参名」，本函数只做筛选。
+pub func check_call_contract_method(decl: i64, args: table<i64>, arg_names: table<i64>,
+                                    fname: string, line: i64, col: i64) -> i64 {
+    var b = first_body(decl)
+    if b < 0 {
+        return 0
+    }
+    var nc = sstate.nchild(b)
+    var k: i64 = 0
+    while k < nc {
+        var it = sstate.child(b, k)
+        if s_tags[it] == ast.N_ANN_CLAUSE && s_vals[it] == CLAUSE_REQUIR {
+            if sstate.nchild(it) > 0 {
+                var pay = sstate.child(it, 0)
+                if !payload_is_string(pay) {
+                    var r = eval_payload_with_named_args(pay, arg_names, args)
+                    if r == 0 {
+                        sm_err_line = line
+                        sm_err_col = col
+                        sm_err_msg = errors.sem_contract_violated(fname, node_text(pay))
+                        return -1
+                    }
+                    if r == 2 {
+                        if sstate.g_unsafe_depth == 0 {
+                            sm_err_line = line
+                            sm_err_col = col
+                            sm_err_msg = errors.sem_contract_unproven(fname, node_text(pay))
+                            return -1
+                        }
+                    }
+                }
+            }
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+// 代入求值：返回 0=违反 1=满足 2=判不了。
+//
+// # 「用到却绑不上」才判不了，而不是「有一项绑不上」
+// 早期写成了「所有形参都必须折出字面量，否则整条判不了」，那是错的：
+// `raw_write(buf, 100, 64)` 里 buf 是运行期值，可 `requir(n <= cap)` 根本
+// 没用它。按前一种写法，凡带指针形参的 unsafe 函数，其数值前提永远无法在
+// 调用点被检查——恰恰是缓冲区长度这类最该检查的契约全部漏掉。
+// 现在的口径：能折的实参都绑上，未绑的名字由求值器在真正引用时失败（落 2）。
+//
+// 在调用点把 requir 载荷代入实参求值（按名绑定）。
+//
+// 与位置版本的区别：arg_names 与 args 等长，逐项给「这个实参对应哪个形参名」；
+// 空名（-1）表示该实参不参与绑定。方法调用用这个版本——它的实参表里**不含
+// 接收者**，而接收者占形参表首位，按位置对齐会整体错一格，把 n 绑成
+// capacity 这种静默错值（比判不了危险得多）。
+//
+// 返回：0=违反 1=满足 2=判不了
+func eval_payload_with_named_args(pay: i64, arg_names: table<i64>, args: table<i64>) -> i64 {
+    var names: table<i64> = table_new_i64()
+    var kinds: table<i64> = table_new_i64()
+    var ivs: table<i64> = table_new_i64()
+    var k: i64 = 0
+    var m = len(args)
+    if len(arg_names) < m {
+        m = len(arg_names)
+    }
+    while k < m {
+        if arg_names[k] >= 0 {
+            var (lit_ok, lit) = literal_i64_ok(args[k])
+            if lit_ok {
+                table_push(names, arg_names[k])
+                table_push(kinds, 0)
+                table_push(ivs, lit)
+            }
+        }
+        k = k + 1
+    }
+    if len(names) == 0 {
+        return 2
+    }
+    var (ok, val) = consteval.eval_with_bind(pay, names, kinds, ivs)
+    if !ok {
+        return 2
+    }
+    if val != 0 {
+        return 1
+    }
+    return 0
+}
+
+// 在调用点把 requir 载荷代入实参求值。
+//
+// 返回：0=可判定且为假（违约） 1=可判定且为真（合规） 2=判不了
+//
+// 关键设计：**逐形参尽力而为**，而不是「有一个绑不上就整条放弃」。
+// 直觉上的反例会把人骗了——`raw_write(null, 100, 64)` 里第一个实参是 null
+// （折不出整数），但 `requir(n <= capacity)` 根本没用 `p`。若因 `p` 绑不上
+// 就把整条判成「算不出」，那么凡是带指针形参的 unsafe 函数，其数值前提
+// 就永远无法在调用点被检查——恰恰是最该检查的那一类（缓冲区长度）全部漏掉。
+//
+// 正确口径：绑得上的都绑上，载荷**实际引用**的名字里只要有一个没绑上，
+// 才是真的判不了。判定「是否引用」由 consteval 的 env 查询天然完成——
+// 未绑定的名字在里面查不到，求值即以失败告终（返回 2）。
+func eval_payload_with_args(pay: i64, pnames: table<i64>, args: table<i64>) -> i64 {
+    if len(args) < len(pnames) {
+        // 实参个数不足（方法场景的接收者错位、变参、默认值省略等）：
+        // 位置对齐不可靠，直接判不了，不冒险。
+        return 2
+    }
+    var names: table<i64> = table_new_i64()
+    var kinds: table<i64> = table_new_i64()
+    var ivs: table<i64> = table_new_i64()
+    var k: i64 = 0
+    var bound: i64 = 0
+    while k < len(pnames) {
+        var (lit_ok, lit) = literal_i64_ok(args[k])
+        if lit_ok {
+            table_push(names, pnames[k])
+            table_push(kinds, 0)
+            table_push(ivs, lit)
+            bound = bound + 1
+        }
+        // 折不出来的实参**跳过不绑**，留给求值器在真正用到时失败。
+        k = k + 1
+    }
+    if bound == 0 {
+        // 一个都绑不上：载荷不可能只靠常量算出（除非它是纯常量表达式，
+        // 但那种契约应当在声明处被判，不该等到调用点）。省掉一次会话开销。
+        return 2
+    }
+    var (ok, val) = consteval.eval_with_bind(pay, names, kinds, ivs)
+    if !ok {
+        return 2
+    }
+    if val != 0 {
+        return 1
+    }
+    return 0
+}
+
+// 实参是否是可折叠的整数字面量（含负数、布尔）。
+// 返回 (是否可折叠, 值)。布尔 true/false 记为 1/0，与 tie 的表示一致。
+func literal_i64_ok(n: i64) -> (bool, i64) {
+    if n < 0 {
+        return (false, 0)
+    }
+    var tg = s_tags[n]
+    if tg == sstate.S_N_INT_LIT {
+        return (true, s_vals[n])
+    }
+    if tg == sstate.S_N_BOOL_LIT {
+        return (true, s_vals[n])
+    }
+    if tg == sstate.S_N_UNARY && s_vals[n] == ast.U_NEG {
+        var c = sstate.child(n, 0)
+        if c >= 0 && s_tags[c] == sstate.S_N_INT_LIT {
+            return (true, -s_vals[c])
+        }
+    }
+    return (false, 0)
+}
+
+
+
+// ==================== 返回处判定（可判才算） ====================
+// 把返回值表达式代入 ensure 的 result 求值：
+//   能算出真 → 放行
+//   能算出假 → 报错（实现者违反了自述的保证）
+//   算不出   → 放行（不因返回值依赖运行期数据而拒绝编译）
+//
+// # 为什么这里比调用处宽
+// 丙 约束的是**调用者**（必须能证明才能进安全语境），ensure 约束的是
+// **实现者**（能自证就自证）。责任主体不同，故强度不同：若 return 点也
+// 要求「判不了就报错」，任何 `return len` 都会被拒，ensure 会变成写不出来
+// 的特性——那等于用严格换来了废弃。
+pub func check_return_contract(decl: i64, ret_expr: i64, line: i64, col: i64) -> i64 {
+    var b = first_body(decl)
+    if b < 0 {
+        return 0
+    }
+    var nc = sstate.nchild(b)
+    var k: i64 = 0
+    while k < nc {
+        var it = sstate.child(b, k)
+        if s_tags[it] == ast.N_ANN_CLAUSE && s_vals[it] == CLAUSE_ENSURE {
+            if sstate.nchild(it) > 0 {
+                var pay = sstate.child(it, 0)
+                if !payload_is_string(pay) {
+                    var names: table<i64> = table_new_i64()
+                    var kinds: table<i64> = table_new_i64()
+                    var ivs: table<i64> = table_new_i64()
+                    var (lit_ok, lit) = literal_i64_ok(ret_expr)
+                    if lit_ok {
+                        table_push(names, interner.intern("result"))
+                        table_push(kinds, 0)
+                        table_push(ivs, lit)
+                    }
+                    // 常量形参也要绑定：`ensure(result <= capacity)` 里
+                    // capacity 是形参，不绑就永远判不了。
+                    bind_const_params(decl, b, names, kinds, ivs)
+                    var (ok, val) = consteval.eval_with_bind(pay, names, kinds, ivs)
+                    if ok && val == 0 {
+                        sm_err_line = line
+                        sm_err_col = col
+                        sm_err_msg = errors.sem_ensure_violated(decl_name(decl), node_text(pay))
+                        return -1
+                    }
+                }
+            }
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+// 把形参名绑定成它们在调用点的值——返回处拿不到调用点实参，故只能绑
+// 「本身是常量」的形参（`func f(n: i64 = 64)` 这类默认值，或 const 实参）。
+// 本批不做默认值提取（语义层未保留默认值表达式的可求值形态），故此处
+// 不绑定任何形参——留空实现并注明，避免写出「看起来绑了其实没绑」的假象。
+func bind_const_params(decl: i64, b: i64, names: table<i64>, kinds: table<i64>, ivs: table<i64>) {
+    return
 }
 
 }

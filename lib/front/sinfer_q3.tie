@@ -453,6 +453,15 @@ pub func infer_method_call(id: i64) -> i64 {
             return -1
         }
     }
+    // 契约判定（规范 §12.7，丙口径）：把实参代入 requir 载荷求值。
+    // 必须在命名实参重排之后——重排前 args 还是书写顺序，与形参下标不对应。
+    // 此处的 args 由调用方传入，位置实参调用时顺序即形参顺序；命名实参
+    // 场景下 reorder_named_args 已就地改写调用节点 children，而本处的 args
+    // 表是重排前的副本，故对命名实参场景，契约判定按「能对上就判」处理：
+    // 对不上的位置直接跳过（不误判为违反）。
+    if ann_policy.check_call_contract(sg_defnode[sig], args, full, s_lines[id], s_cols[id]) < 0 {
+        return -1
+    }
     var req = sg_required[sig]
     var total = sg_nparams[sig]
     var has_var = sstate.fn_has_variadic(sig) == 1
@@ -768,6 +777,32 @@ pub func infer_struct_method(recv: i64, recv_ty: i64, mname: string, ref args: t
     // 跳过的默认值参数补齐，n_args 随之变为完整，个数检查即自然通过。
     // 无命名实参时不触发（位置调用省略默认值仍走 irgen 的末尾补齐路径）。
     if reorder_named_args(id, args, full, sig, 1) < 0 {
+        return -1
+    }
+    // 契约判定（方法）：接收者不参与代入——它的位置在形参表首位，而 args
+    // 里不含接收者，按位置对齐会整体错一格（把 n 绑成 capacity 这种静默错值）。
+    // 故按**形参名**匹配：取形参表中接收者之后的名字，与已重排的 args 逐个对应。
+    // 形参取法与 check_call_contract 同源：children[slot_off+1 .. total-1) 里的 N_PARAM。
+    var marg_names: table<i64> = table_new_i64()
+    var m_decl = sg_defnode[sig]
+    var m_off = sstate.slot_off(m_decl)
+    var m_total = sstate.nchild(m_decl)
+    var mp: i64 = m_off + 1
+    var m_seen_recv: bool = false
+    while mp < m_total - 1 {
+        var mpn = sstate.child(m_decl, mp)
+        if s_tags[mpn] == ast.N_PARAM {
+            // 首个 N_PARAM 是接收者，跳过（它不对应任何实参）。
+            if !m_seen_recv {
+                m_seen_recv = true
+            } else {
+                table_push(marg_names, s_names[mpn])
+            }
+        }
+        mp = mp + 1
+    }
+    if ann_policy.check_call_contract_method(m_decl, args, marg_names, full,
+                                             s_lines[id], s_cols[id]) < 0 {
         return -1
     }
     // 方法：首参 = 接收者（按引用）。参数个数（含接收者对象，对齐 Rust）：

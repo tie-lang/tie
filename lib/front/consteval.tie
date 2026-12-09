@@ -195,6 +195,48 @@ func const_str_cat(sid1: i64, sid2: i64) -> i64 {
     return intern.intern(sb_build(sb))
 }
 
+// ==================== 带名字绑定的单次求值（契约判定用）====================
+// 注解契约的判定需要「把实参代入形参名后再求值」：`requir(n <= capacity)`
+// 在调用点 `raw_write(p, 10, 64)` 处要算出 `10 <= 64` 的真假。
+//
+// # 为什么不复用 const func 的会话
+// const func 的求值会话（cv_depth / cv_flow / env_*）有进入/退出协议，且
+// cv_failed 一旦置位就会**短路后续所有求值**——那是为「一个 const func 调用
+// 求值失败即整体失败」设计的，套到「一条契约求值失败不影响下一条」会互相污染。
+// 故此处自带一次性会话：进入时清空状态，退出时无条件清空，与调用方隔离。
+//
+// # 绑定表
+// 形参名用**字符串池 id** 作键：consteval 的 N_VAR 分支本来就是按
+// `intern.intern(name_str(id))` 查表的，故按池 id 绑值即可直接被读到。
+// 值只支持整数与布尔（契约载荷的常见形态）；其余类型（表/结构/浮点）
+// 不绑定，求值自然失败并如实返回。
+pub func eval_with_bind(id: i64, names: table<i64>, kinds: table<i64>,
+                        ivs: table<i64>) -> (bool, i64) {
+    cv_flow = 0
+    cv_failed = false
+    cv_depth = 0
+    env_reset()
+    var k: i64 = 0
+    while k < len(names) {
+        // kinds: 0 = 整数绑定（含 bool，tie 侧同表示）
+        env_set(names[k], 0, ivs[k], -1)
+        k = k + 1
+    }
+    var (has, is_str, is_fp, iv, sid) = eval_const_expr(id)
+    var ok = has
+    if is_str {
+        // 契约载荷的期望类型是 bool，字符串值一律视为「判不了」
+        ok = false
+    }
+    var result = iv
+    // 无条件收尾：不让一次判定污染下一次
+    cv_flow = 0
+    cv_failed = false
+    cv_depth = 0
+    env_reset()
+    return (ok, result)
+}
+
 // 表达式编译期求值 → (has, is_str, is_fp, intv, sid)
 pub func eval_const_expr(id: i64) -> (bool, bool, bool, i64, i64) {
     if cv_failed {

@@ -507,6 +507,316 @@ func annot_name_tok(t: i64) -> bool {
 //   ② 判员只需按族名做前缀判定（`pann_has_family(decl, "safety")`），
 //      再按完整名区分形态，比维护一棵注解名树轻得多。
 // 段数不限（`a.b.c` 合法），空段（`a..b` / `a.`）报错而不是静默忽略。
+// ==================== 注解体（规范 §12.7） ====================
+// `@[safety( requir(n <= cap), ensure(result <= cap) )]` 括号里的一组契约子句。
+//
+// # 为什么分隔符是「逗号或换行」两套
+// 注解方括号内没有自动分号插入（实测：`@[...]` 跨行不补分号），故换行分隔必须
+// 由体解析显式询问 putil.nl_before()。而子句之间用逗号与实参列表同形，读起来
+// 更紧凑（单行体），两者都接受。注解组内条目也用逗号，靠**括号嵌套**区分：
+// `@[a(x), b(y)]` 的两层逗号分属不同括号，不靠猜。
+//
+// # 子句名是闭集
+// 只有 requir / ensure / note 三个。名字写错（`reqiur`）走不进子句产生式，
+// 会落到实参路径并撞上 is_annot_literal 的「不允许调用」，错误消息里附候选名。
+// 闭集换来的是：写错立刻报错，而不是静默变成一条没人读的元数据。
+
+// 子句名判定：返回类别（0 requir / 1 ensure / 2 note），非子句名返回 -1。
+// 这三个词不是保留字（词法期是普通标识符），故只在体位置按此表识别。
+func ann_clause_kind(lx: string) -> i64 {
+    if lx == "requir" {
+        return 0
+    }
+    if lx == "ensure" {
+        return 1
+    }
+    if lx == "note" {
+        return 2
+    }
+    return -1
+}
+
+// 当前位置是否是「子句名 + (」——用于体分派与体项分派。
+// 只做词法前瞻（标识符 + 左圆括号），不看更远；子句名闭集保证不会误判。
+func ann_clause_ahead() -> bool {
+    if putil.peek_tag() != lex_ident {
+        return false
+    }
+    if ann_clause_kind(putil.peek_lexeme()) < 0 {
+        return false
+    }
+    return putil.peek_n(1) == lex_lparen
+}
+
+// `名字(` 之后是否该走体。
+//
+// # 判据不能只看「第一个 token 是子句名」
+// `@[safety( (p != null) -> (n <= cap) )]` 的第一项是**边**，起点是 `(`；
+// `@[safety( p != null -> n <= cap )]` 的第一项起点是裸标识符。若只认子句名
+// 当头，这两种体都会退回实参路径——那里 `->` 会被当管道消费，报出一个与
+// 真实意图无关的错误（实测 E00547「箭头目标必须是函数」）。
+//
+// 故判据取三者之一：
+//   ① 子句名 + '('                     —— requir/ensure/note
+//   ② '(' 开头且「配平括号后紧跟 ->」   —— 边
+//   ③ 顶层出现 `->`                     —— 边（未加括号，交给体报括号错误）
+//
+// ③ 的安全性：旧实参路径下，注解参数经 parse_expr 解析，`->` 是管道运算符，
+// 其左侧必须是函数/调用/可赋值变量。`p != 0 -> x` 这类写法在旧语法下**必然
+// 编译失败**（实测 E00547），因此把它归给体不会改变任何既有合法写法的含义。
+func ann_body_ahead() -> bool {
+    if ann_clause_ahead() {
+        return true
+    }
+    if putil.peek_tag() == lex_lparen {
+        if ann_looks_like_edge() {
+            return true
+        }
+    }
+    if ann_body_has_top_arrow() {
+        return true
+    }
+    return ann_body_nested_call()
+}
+
+// 注解实参位出现 `标识符 (` —— 这在本语言里只有一种解释：**注解体**。
+//
+// 依据：实参位不存在合法的「调用」形态。注解实参必须是编译期可求值的表达式，
+// is_annot_literal 明确拒绝 N_CALL（调用会引入副作用，不属于编译期常量）。
+// 也就是说 `@[safety(f(x))]` 在旧语法下**本来就编译不过**，报的是「注解参数
+// 必须是编译期可求值的表达式」。
+//
+// 既然如此，把这种形态归给体不会改变任何既有合法写法的含义，却能把两类真实
+// 笔误归到正确的诊断上：
+//   ① `requir` 拼错（`reqiur(n <= cap)`）→ 未知的契约子句 'reqiur'
+//   ② 把函数调用当契约写（`f(x)`）        → 未知的契约子句 'f'
+// 两者都比「注解参数必须是编译期可求值」准确：读者会立刻去看那个名字。
+func ann_body_nested_call() -> bool {
+    return putil.peek_tag() == lex_ident && putil.peek_n(1) == lex_lparen
+}
+
+// 从当前位置起，到「体结束的 ')' 」之前，顶层是否出现 `->`。
+// 顶层 = 不在任何括号/方括号深度内。只做词法前瞻，不动游标。
+// 窗口设上限，避免病态输入拖慢解析。
+func ann_body_has_top_arrow() -> bool {
+    var depth: i64 = 0
+    var i: i64 = 0
+    var LIMIT: i64 = 4096
+    while i < LIMIT {
+        var tg = putil.peek_n(i)
+        if tg == lex_eof {
+            return false
+        }
+        if tg == lex_lparen || tg == lex_lbracket {
+            depth = depth + 1
+        } else if tg == lex_rparen || tg == lex_rbracket {
+            if depth == 0 {
+                return false   // 回到注解的右括号，体已结束
+            }
+            depth = depth - 1
+        } else if tg == lex_arrow && depth == 0 {
+            return true
+        } else if tg == lex_comma && depth == 0 {
+            return false   // 顶层逗号 = 注解组的下一条，不是体
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// 判断「从当前位置起，一个配平括号之后是否紧跟 ->」。
+// 只用词法前瞻（不动游标），深度只数圆括号：方括号/花括号在表达式位
+// 不可能是「一个配平单元」的外框（`[` 是表字面量、`{` 是块），故不计。
+// 前瞻窗口设上限，避免病态输入（几千层嵌套）拖慢解析。
+func ann_looks_like_edge() -> bool {
+    var depth: i64 = 0
+    var i: i64 = 0
+    var LIMIT: i64 = 4096
+    while i < LIMIT {
+        var tg = putil.peek_n(i)
+        if tg == lex_eof {
+            return false
+        }
+        if tg == lex_lparen {
+            depth = depth + 1
+        } else if tg == lex_rparen {
+            depth = depth - 1
+            if depth == 0 {
+                return putil.peek_n(i + 1) == lex_arrow
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// 解析注解体：调用时 '(' 已消费，体内容到配对的 ')' 为止。
+// 返回 N_ANN_BODY 节点 id；失败返回 -1（putil 错误已置）。
+//
+// # 体的形态
+//   body := item ( (',' | 换行) item )*
+//   item := 子句 | 边 | 裸值
+// 裸值只有一条合法形态：**体里只有一个字符串字面量**——此时自动合成
+// note 子句（规范 §12.7「文档位的两种归属」），使 `@[safety("...")]` 与
+// `@[safety(note("..."))]` 等价。体中一旦出现 requir/ensure，裸字符串即报错
+// （要求显式写 note），避免读者误以为字符串参与判定。
+func parse_ann_body() -> i64 {
+    var line = putil.peek_line()
+    var col = putil.peek_col()
+    var items: table<i64> = table_new_i64()
+    // 体解析全程禁跨行调用（见 pst.tie g_no_xline_call）。所有 return 路径
+    // 都必须走 done 标签收尾，否则屏障计数泄漏会让**后续普通代码**也生效，
+    // 表现为「换行后的调用莫名不被识别」——这类泄漏极难定位。
+    putil.no_xline_call_enter()
+    var r: i64 = parse_ann_body_loop(items)
+    putil.no_xline_call_exit()
+    if r < 0 {
+        return -1
+    }
+    var n = ast.new_node(N_ANN_BODY, -1, -1, -1, line, col)
+    ast.set_children(n, items)
+    return n
+}
+
+// 体的项循环：成功返回 0，失败返回 -1（putil 错误已置）。
+func parse_ann_body_loop(ref items: table<i64>) -> i64 {
+    while true {
+        var it = parse_ann_body_item()
+        if it < 0 {
+            return -1
+        }
+        table_push(items, it)
+        // 已到体尾
+        if putil.peek_tag() == lex_rparen {
+            putil.advance()
+            break
+        }
+        // 分隔：逗号（可带换行）或纯换行。两者都算分隔，且可混用
+        // （`a,\n b` 与 `a\n b` 等价）——体是列表，不是语句序列，
+        // 没有「换行是否结束语句」的语义纠葛。
+        var sep = false
+        if putil.eat(lex_comma) {
+            sep = true
+        }
+        if putil.nl_before() {
+            sep = true
+        }
+        if !sep {
+            putil.set_err(putil.peek_line(), putil.peek_col(), errors.syn_ann_body_sep())
+            return -1
+        }
+    }
+    var k: i64 = 0
+    while k < len(items) {
+        var tg = ast.tag(items[k])
+        if tg != N_ANN_CLAUSE && tg != N_ANN_EDGE {
+            putil.set_err(ast.line(items[k]), ast.col(items[k]), errors.syn_ann_body_bare())
+            return -1
+        }
+        k = k + 1
+    }
+    return 0
+}
+
+// 体中的一项：子句 / 边 / 裸值。
+//
+// # 边的括号纪律
+// 表达式位的 `->` 是管道运算符（pexpr_p1.parse_arrow）。体里要表达担保关系
+// 就必须把左端括起来，读者才能从字形分辨「(`(p != null) -> x`)」是边而不是
+// 管道。括号在 AST 中透明（不产 N_PAREN），故这里在项起点记 had_paren，
+// 解析完再据它校验——**事后无法补查**，只能在现场判断。
+func parse_ann_body_item() -> i64 {
+    var line = putil.peek_line()
+    var col = putil.peek_col()
+    // 子句优先：闭集名字 + '('
+    if ann_clause_ahead() {
+        return parse_ann_clause()
+    }
+    // 体里出现「标识符 + '('」却不是闭集子句名：必是子句名写错（`reqiur`）。
+    // 若放任它走表达式路径，会当成一次函数调用——报「未声明的函数 reqiur」
+    // 或「注解参数必须是编译期可求值」，两种都说不到点子上：读者明明是照
+    // 着 requir 写的，只是拼错一个字母。故在体项入口直接按「未知子句」拒绝。
+    if putil.peek_tag() == lex_ident && putil.peek_n(1) == lex_lparen {
+        putil.set_err(line, col, errors.syn_ann_clause_name(putil.peek_lexeme()))
+        return -1
+    }
+    // 边：左端必须带括号
+    var lhs: i64 = -1
+    var had_paren = false
+    if putil.peek_tag() == lex_lparen {
+        had_paren = true
+        putil.advance()   // (
+        lhs = pexpr.parse_ternary()
+        if lhs < 0 {
+            return -1
+        }
+        if !putil.expect(lex_rparen, "')'（边左端）") {
+            return -1
+        }
+    } else {
+        lhs = pexpr.parse_ternary()
+        if lhs < 0 {
+            return -1
+        }
+    }
+    if putil.peek_tag() == lex_arrow {
+        if !had_paren {
+            putil.set_err(line, col, errors.syn_ann_edge_paren())
+            return -1
+        }
+        putil.advance()   // ->
+        var rhs = pexpr.parse_ternary()
+        if rhs < 0 {
+            return -1
+        }
+        if putil.peek_tag() == lex_arrow {
+            putil.set_err(putil.peek_line(), putil.peek_col(), errors.syn_ann_edge_binary())
+            return -1
+        }
+        var e = ast.new_node(N_ANN_EDGE, -1, -1, -1, line, col)
+        var ek: table<i64> = table_new_i64()
+        table_push(ek, lhs)
+        table_push(ek, rhs)
+        ast.set_children(e, ek)
+        return e
+    }
+    // 不是边：体里不允许裸表达式。左端已按表达式解析完却没有 `->`，
+    // 说明这一项既不是子句也不成边——立即在此报错，错误位置指向该项本身
+    // （若留到体收尾再判，位置会偏到下一个 token 上）。
+    putil.set_err(line, col, errors.syn_ann_body_bare())
+    return -1
+}
+
+// 一个子句：`requir(载荷)` / `ensure(载荷)` / `note(载荷)` / `名字()`。
+// 子句名已确认为闭集成员（ann_clause_ahead 判过），此处直接取类别。
+func parse_ann_clause() -> i64 {
+    var line = putil.peek_line()
+    var col = putil.peek_col()
+    var nm = interner.intern(putil.peek_lexeme())
+    var kind = ann_clause_kind(interner.lookup(nm))
+    putil.advance()   // 子句名
+    if !putil.expect(lex_lparen, "'('（子句实参）") {
+        return -1
+    }
+    var cl = ast.new_node(N_ANN_CLAUSE, nm, kind, -1, line, col)
+    if putil.eat(lex_rparen) {
+        return cl
+    }
+    // 子句载荷：单个表达式。`requir() <- (e)` 形态由体项层另行支持，
+    // 这里只处理 `requir(e)`。
+    var pay = pexpr.parse_expr()
+    if pay < 0 {
+        return -1
+    }
+    if !putil.expect(lex_rparen, "')'（子句实参结束）") {
+        return -1
+    }
+    var ck: table<i64> = table_new_i64()
+    table_push(ck, pay)
+    ast.set_children(cl, ck)
+    return cl
+}
+
 func parse_annot_item(ref out: table<i64>) -> i64 {
     var line = putil.peek_line()
     var col = putil.peek_col()
@@ -537,8 +847,21 @@ func parse_annot_item(ref out: table<i64>) -> i64 {
     }
     var arg_off = len(g_ann_arg_ids)
     var argc: i64 = 0
+    var body_root: i64 = -1
     if putil.eat(lex_lparen) {
-        if !putil.eat(lex_rparen) {
+        // 体分派：`名字(` 之后若紧跟子句名（闭集 requir/ensure/note）且其后再跟
+        // `(`，此处是**注解体**而不是实参列表。前瞻两个 token 即可判定，无需回溯
+        // ——子句名是闭集，实参位上出现 `requir(` 这类形态在旧语法里本就是被
+        // is_annot_literal 拒绝的调用，故不存在「旧写法被改变含义」的可能。
+        if ann_body_ahead() {
+            var body = parse_ann_body()
+            if body < 0 {
+                return -1
+            }
+            body_root = body
+            table_push(g_ann_arg_ids, body)
+            argc = 1
+        } else if !putil.eat(lex_rparen) {
             var d = false
             while !d {
                 var a = parse_annot_arg()
@@ -594,6 +917,7 @@ func parse_annot_item(ref out: table<i64>) -> i64 {
     table_push(g_ann_lines, line)
     table_push(g_ann_cols, col)
     table_push(g_ann_arg_fbase, g_ann_base)
+    table_push(g_ann_body, body_root)
     table_push(out, idx)
     return idx
 }
@@ -727,6 +1051,11 @@ func is_annot_literal(n: i64) -> bool {
     if tag == N_NAMED_ARG {
         // 命名参数：值在 children[0]
         return is_annot_literal(ast.child_at(n, 0))
+    }
+    if tag == N_ANN_BODY {
+        // 注解体：体内是契约子句，不是「编译期常量」，不能套用字面量判据。
+        // 体的合法性由语义层逐条判定（名字解析、类型、纯度），解析期放行。
+        return true
     }
     if tag == N_TABLE_LIT {
         // 表字面量 cell children = [TableId 或 -1, 值]；值递归字面量检查
