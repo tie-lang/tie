@@ -1,0 +1,114 @@
+type tie<class>
+// lib/tieir/unit/semsys.tie —— 段 8 语义符号表（解析与访问器）
+// ============================================================
+// 段 8 是**可选**段：调用方先构建列组字节，再经 unit/write.tie 的 set_sec8
+// 注入「段头 + 段体」完整字节。无注入 = 与 v2 同构的字节流。
+//
+// # 列组形态
+//   列数(u32/i64) + 每列 [字段号, kind, 行数, 行值...]
+//   kind 0 = 纯 i64 值；kind 1 = 字符串池 id（读入时按 pool_remap 重映射）。
+// 扁平存储：tieir_ss_val 是全部行的连续值，tieir_ss_off[c] 是第 c 列的起点。
+//
+// # 边界（为什么不用 tieir → dbgem 的反向依赖）
+// 本库不 import driver/dbgem——段 8 的**构建**在调用方（driver 经 dbgem），
+// 读侧只负责解析与访问。这样 tieir 的依赖方向恒为「被消费」，不会反向
+// 拉进诊断模块。
+
+import "../shared/codec.tie"
+import "../shared/layout.tie"
+import "./codec.tie"
+import "../../ir/ir_meta.tie"
+
+namespace tieir_unit;
+
+// 读侧：段 8 是否已解析（1 = 有）。
+pub func semsym_present() -> i64 {
+    if tieir_ss_n > 0 {
+        return 1
+    }
+    return 0
+}
+
+// 读侧：段 8 列数 / 列行数（越界 0）。
+pub func semsym_cols() -> i64 {
+    return tieir_ss_n
+}
+pub func semsym_len(c: i64) -> i64 {
+    if c < 0 || c >= tieir_ss_n {
+        return 0
+    }
+    return tieir_ss_len[c]
+}
+pub func semsym_fno(c: i64) -> i64 {
+    if c < 0 || c >= tieir_ss_n {
+        return 0
+    }
+    return tieir_ss_fno[c]
+}
+pub func semsym_kind(c: i64) -> i64 {
+    if c < 0 || c >= tieir_ss_n {
+        return 0
+    }
+    return tieir_ss_kind[c]
+}
+// 列第 r 行值（kind 0 = 值；kind 1 = 字符串池 id，经读入池重映射）。
+pub func semsym_at(c: i64, r: i64) -> i64 {
+    if c < 0 || c >= tieir_ss_n {
+        return -1
+    }
+    if r < 0 || r >= tieir_ss_len[c] {
+        return -1
+    }
+    return tieir_ss_val[tieir_ss_off[c] + r]
+}
+
+// 段 8 解析：列数 + 每列「字段号 + kind + 行数 + 行值（kind1 = 池 id，
+// 经 pool_remap 重映射）」。返回 true 成功。
+func parse_semsys(t: table<i64>, body_end: i64, pool_remap: table<i64>) -> bool {
+    tieir_sec_end = body_end
+    var nc = tieir_rd_i64(t)
+    if tieir_err != "" || !tieir_in_sec() {
+        return false
+    }
+    if nc < 0 || nc > 10000 {
+        tieir_set_err("tieir 段 8 列数非法（" + to_string(nc) + "）")
+        return false
+    }
+    tieir_ss_n = nc
+    var c: i64 = 0
+    while c < nc {
+        var fno = tieir_rd_i64(t)
+        var kd = tieir_rd_i64(t)
+        var ln = tieir_rd_i64(t)
+        if tieir_err != "" || !tieir_in_sec() {
+            return false
+        }
+        if (kd != 0 && kd != 1) || ln < 0 || ln > 10000000 {
+            tieir_set_err("tieir 段 8 列头非法（列 " + to_string(c) + "）")
+            return false
+        }
+        table_push(tieir_ss_fno, fno)
+        table_push(tieir_ss_kind, kd)
+        table_push(tieir_ss_len, ln)
+        table_push(tieir_ss_off, len(tieir_ss_val))
+        var r: i64 = 0
+        while r < ln {
+            var v = tieir_rd_i64(t)
+            if tieir_err != "" || !tieir_in_sec() {
+                return false
+            }
+            if kd == 1 {
+                v = pool_remap_id(pool_remap, v)
+            }
+            table_push(tieir_ss_val, v)
+            r = r + 1
+        }
+        c = c + 1
+    }
+    // 列体必须恰好用尽段体（防段内尾随垃圾）
+    if tieir_pos != body_end {
+        tieir_set_err("tieir 段 8 尾部多余数据（" + to_string(body_end - tieir_pos) + " 字节）")
+        return false
+    }
+    return true
+}

@@ -1,0 +1,61 @@
+type tie<class>
+// lib/tieir/shared/pool/refs.tie —— 池引用操作数判据（Q1 唯一实现）
+// ============================================================
+// 职责：回答**唯一一个问题**——某条指令的某个操作数槽位，其 payload 是不是
+// 字符串池 id（而不是 SSA 值 id / 块 id / 立即数）。
+//
+// 这个判据此前在五个位置手写维护，其中四处漏了 const_global(63) 与
+// inline_asm(65)，导致模块级切片的池重映射漏掉这两个 opcode 的槽位：
+// 写侧把池 id 当值 id 平移、读侧按值 id 还原，符号名静默错位
+// （`tie_s_pool_worker` → `tiec-modslice`），而写/读两侧都返回成功。
+// 现收敛到本文件，四个调用方一律改为调用 pool_slot —— 单一真相源。
+//
+// # 三个不同的问题，不要混
+//   Q1（本文件）：哪些操作数①是池 id —— 决定**序列化/切片的池重映射**。
+//   Q2（llvmgen.collect_strings）：哪些池引用要在 .ll 里发射 .str 常量
+//      —— 用的是 {62, 41}，因为它只关心「要不要建常量」；call 符号名走
+//      declare、const_f 浮点文本内联进 fadd，都不需要常量池。
+//   Q3（verify.is_sym_slot / passes_p1.is_sym_slot）：哪些槽位**不装 SSA 值**
+//      —— 值传播与 DCE 扫描必须跳过。集合恰好与 Q1 相同，但语义不同：
+//      Q1 问「要不要重映射」，Q3 问「像不像一个值 id」。两者不能合并实现，
+//      改动任一处必须同步核对另一处。
+//
+// # 为什么是这 7 个
+// 判据的权威来源是生产侧：lib/codegen/ 里哪个 opcode 用 interner.intern(...)
+// 作为 add_operand(.., 0) 传入，它就是池引用。逐个的出处：
+//   35 call          —— 被调符号名（irgen 各调用点）
+//   36 extern_call   —— 外部符号名
+//   41 call_vararg   —— 可变参数调用的格式串
+//   51 const_f       —— 浮点文本（llvmgen_inst_gen_p1 用 intern.lookup 取回）
+//   62 const_str     —— 字符串常量
+//   63 const_global  —— 全局符号名；**两种登记方式**：kind=3（irgen_str_p1）
+//                      与 kind=0（irgen_rt_p3 / irgen_vtable）。kind=3 由下面的
+//                      前置判断覆盖，kind=0 走 opcode 表
+//   65 inline_asm    —— 汇编模板串（tig_expr_seg2，恒 kind=0，无 kind=3 兜底）
+//
+// # 为什么单个 opcode 显式一行
+// 便于 grep 与审阅：新增池引用 opcode 时 diff 一眼可见；test/pool.tie 的
+// 双向校验也据此锁定集合，防止第六次漂移。
+
+namespace tieir_shared;
+
+// 操作数槽位是否是池 id 载荷。
+//   op   —— 指令 opcode
+//   kind —— 操作数 kind（0 = 值/池，1 = 块，2 = 立即数，3 = 全局名）
+//   idx  —— 操作数下标（池载荷只可能在首操作数）
+pub func pool_slot(op: i64, kind: i64, idx: i64) -> bool {
+    if kind == 3 {
+        return true          // 全局名槽恒为池引用
+    }
+    if kind != 0 || idx != 0 {
+        return false         // 池引用只可能在 kind=0 的首操作数
+    }
+    if op == 35 { return true }   // call          [0] 符号名
+    if op == 36 { return true }   // extern_call   [0] 符号名
+    if op == 41 { return true }   // call_vararg   [0] 格式串
+    if op == 51 { return true }   // const_f       [0] 浮点文本
+    if op == 62 { return true }   // const_str     [0] 字符串
+    if op == 63 { return true }   // const_global  [0] 符号名
+    if op == 65 { return true }   // inline_asm    [0] 模板串
+    return false
+}

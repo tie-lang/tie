@@ -1,0 +1,196 @@
+type tie<class>
+// lib/tieir/unit/write.tie —— 全量 .tir 序列化（段 1-8 写出）与落盘
+// ============================================================
+// 职责：把当前 ir + ir_meta 状态写成 .tir 字节表，并支持落盘。
+//
+// # 写出顺序（与 unit/read_head|read_body|read_tail 的读入顺序一一对应）
+//   段 1 魔数 + 版本 → 段 2 模块头 → 段 3 字符串池（全量）→ 段 4 符号表
+//   → 段 5 IR 主体（函数表/块表/指令表交织操作数）→ 段 6 导出表
+//   → 段 7 span → 段 8 语义符号表（可选，注入式）
+//
+// # 体积事实（决定了片段格式为什么要做池过滤）
+// 两函数最小程序的全量 .tir 是 864957 字节，其中段 5 IR 主体占 94.4%。
+// serialize() 序列化的是**整个 interner 池**，不是「被引用的名字」——
+// 这是全量格式的设计前提（分发单元要能独立重建编译上下文）。
+// 片段（slice/write.tie）才是池过滤的那一侧，两者不要混。
+//
+// # 块归属
+// 指令的所属块用 ir.blk_attr_fill 一次回填（区间回填、表序后者覆盖），
+// 再逐条写出——不要改回单游标推进：irgen 乱序建块时（块表序 ≠ 指令 id 序）
+// 游标会越过目标块再也回不来，其后所有指令归属写成越界值（实测
+// 663730/663974 条 own == block_count）。
+
+import "../shared/codec.tie"
+import "../shared/layout.tie"
+import "../shared/pool/refs.tie"
+import "./codec.tie"
+import "../../ir/ir_meta.tie"
+import "../../ir/ir_blkattr.tie"
+import "../../support/interner.tie"
+import "/std/bytes.tie"
+
+namespace tieir_unit;
+
+// ---------- 序列化（段 1-8） ----------
+
+// 把当前 ir + ir_meta 状态序列化为字节表。
+pub func serialize() -> table<i64> {
+    tieir_err = ""
+    tieir_out = table_new_i64()
+    // ---- 段 1：魔数 + 版本 ----
+    table_push(tieir_out, TIEIR_MAGIC0)
+    table_push(tieir_out, TIEIR_MAGIC1)
+    table_push(tieir_out, TIEIR_MAGIC2)
+    table_push(tieir_out, TIEIR_MAGIC3)
+    table_push(tieir_out, TIEIR_MAGIC4)
+    tieir_wr_i64(tieir_out, TIEIR_VERSION)
+    // ---- 段 2：模块头 ----
+    var hp = tieir_wr_sec_head(tieir_out, SEC_HEAD)
+    var hs = len(tieir_out)
+    tieir_wr_str(tieir_out, tieir_pool_str(ir_meta.get_pkg_name()))
+    tieir_wr_str(tieir_out, tieir_pool_str(ir_meta.get_pkg_version()))
+    tieir_wr_i64(tieir_out, ir_meta.get_ir_version())
+    tieir_wr_str(tieir_out, tieir_pool_str(ir_meta.get_compiler_version()))
+    // t 轴档位 + pass 管道版本（单元头可自证复现条件；格式版本 2 起）
+    tieir_wr_i64(tieir_out, ir_meta.get_tie_opt())
+    tieir_wr_i64(tieir_out, ir_meta.get_pass_ver())
+    tieir_wr_i64(tieir_out, ir_meta.dep_count())
+    var di: i64 = 0
+    while di < ir_meta.dep_count() {
+        tieir_wr_str(tieir_out, tieir_pool_str(ir_meta.dep_name(di)))
+        tieir_wr_str(tieir_out, tieir_pool_str(ir_meta.dep_ver(di)))
+        di = di + 1
+    }
+    tieir_wr_sec_end(tieir_out, hp, hs)
+    // ---- 段 3：字符串池（0..len 全量，id 即下标） ----
+    var sp = tieir_wr_sec_head(tieir_out, SEC_STRPOOL)
+    var ss = len(tieir_out)
+    var pool_n = interner.len()
+    tieir_wr_i64(tieir_out, pool_n)
+    var pi: i64 = 0
+    while pi < pool_n {
+        tieir_wr_str(tieir_out, interner.name_str(pi))
+        pi = pi + 1
+    }
+    tieir_wr_sec_end(tieir_out, sp, ss)
+    // ---- 段 4：符号表 ----
+    var yp = tieir_wr_sec_head(tieir_out, SEC_SYMTAB)
+    var ys = len(tieir_out)
+    tieir_wr_i64(tieir_out, ir_meta.sym_count())
+    var si: i64 = 0
+    while si < ir_meta.sym_count() {
+        tieir_wr_i64(tieir_out, ir_meta.sym_name(si))
+        tieir_wr_i64(tieir_out, ir_meta.sym_sig(si))
+        tieir_wr_i64(tieir_out, ir_meta.sym_kind(si))
+        tieir_wr_i64(tieir_out, ir_meta.sym_vis(si))
+        tieir_wr_i64(tieir_out, ir_meta.sym_line(si))
+        tieir_wr_i64(tieir_out, ir_meta.sym_col(si))
+        si = si + 1
+    }
+    tieir_wr_sec_end(tieir_out, yp, ys)
+    // ---- 段 5：IR 主体（函数表/块表/指令表/操作数段） ----
+    var ip = tieir_wr_sec_head(tieir_out, SEC_IRBODY)
+    var is_ = len(tieir_out)
+    // 函数表
+    tieir_wr_i64(tieir_out, ir.func_count())
+    var fi: i64 = 0
+    while fi < ir.func_count() {
+        tieir_wr_i64(tieir_out, ir.func_name(fi))
+        tieir_wr_i64(tieir_out, ir.func_ret(fi))
+        tieir_wr_i64(tieir_out, ir.func_params_off(fi))
+        tieir_wr_i64(tieir_out, ir.func_params_cnt(fi))
+        tieir_wr_i64(tieir_out, ir.func_entry(fi))
+        tieir_wr_i64(tieir_out, ir.func_inst_total(fi))
+        tieir_wr_i64(tieir_out, ir.func_exported(fi))
+        // 参数类型段（扁平，按函数顺序）
+        var pk: i64 = 0
+        while pk < ir.func_params_cnt(fi) {
+            tieir_wr_i64(tieir_out, ir.func_param_ty(fi, pk))
+            pk = pk + 1
+        }
+        fi = fi + 1
+    }
+    // 块表
+    tieir_wr_i64(tieir_out, ir.block_count())
+    var bi: i64 = 0
+    while bi < ir.block_count() {
+        tieir_wr_i64(tieir_out, ir.block_func(bi))
+        tieir_wr_i64(tieir_out, ir.block_name(bi))
+        tieir_wr_i64(tieir_out, ir.block_start(bi))
+        tieir_wr_i64(tieir_out, ir.block_end(bi))
+        bi = bi + 1
+    }
+    // 指令表（操作数段交织：每操作数 = 值 + kind；每条指令前写所属块 id——
+    // 反序列化时块区间尚未重建，归属须显式携带）。
+    // 块归属改**归属表**（每块回填自己的区间 → O(ni)）——原单向
+    // 游标在「块表序 ≠ 指令 id 序」（irgen 乱序建块，区间不交叠但乱序）时
+    // 会越过目标块再也回不来，其后所有指令的 own 全部写成越界值
+    //（driver 实测 663730/663974 条 own==block_count）。
+    // §5.1：归属逻辑统一到 ir.blk_attr_fill（区间回填、表序后者
+    // 覆盖——与原内联回填逐位一致；空 sel 表 = 全部块参与）。
+    var blk_of: table<i64> = ir.blk_attr_fill(ir.inst_count(), table_new_i64())
+    tieir_wr_i64(tieir_out, ir.inst_count())
+    var ii: i64 = 0
+    while ii < ir.inst_count() {
+        tieir_wr_i64(tieir_out, blk_of[ii])
+        tieir_wr_i64(tieir_out, ir.ins_op(ii))
+        tieir_wr_i64(tieir_out, ir.ins_ty(ii))
+        tieir_wr_i64(tieir_out, ir.ins_val(ii))
+        tieir_wr_i64(tieir_out, ir.ins_ops_off(ii))
+        tieir_wr_i64(tieir_out, ir.ins_ops_cnt(ii))
+        var ok: i64 = 0
+        while ok < ir.ins_ops_cnt(ii) {
+            tieir_wr_i64(tieir_out, ir.ins_opnd(ii, ok))
+            tieir_wr_i64(tieir_out, ir.ins_opnd_kind(ii, ok))
+            ok = ok + 1
+        }
+        ii = ii + 1
+    }
+    tieir_wr_sec_end(tieir_out, ip, is_)
+    // ---- 段 6：导出表 ----
+    var ep = tieir_wr_sec_head(tieir_out, SEC_EXPORT)
+    var es = len(tieir_out)
+    tieir_wr_i64(tieir_out, ir_meta.export_count())
+    var ei: i64 = 0
+    while ei < ir_meta.export_count() {
+        tieir_wr_i64(tieir_out, ir_meta.exp_name(ei))
+        tieir_wr_i64(tieir_out, ir_meta.exp_sig(ei))
+        tieir_wr_i64(tieir_out, ir_meta.exp_line(ei))
+        tieir_wr_i64(tieir_out, ir_meta.exp_col(ei))
+        ei = ei + 1
+    }
+    tieir_wr_sec_end(tieir_out, ep, es)
+    // ---- 段 7：span 段 ----
+    var pp = tieir_wr_sec_head(tieir_out, SEC_SPAN)
+    var ps = len(tieir_out)
+    tieir_wr_i64(tieir_out, ir_meta.span_count())
+    var spi: i64 = 0
+    while spi < ir_meta.span_count() {
+        tieir_wr_i64(tieir_out, ir_meta.inst_file(spi))
+        tieir_wr_i64(tieir_out, ir_meta.inst_line(spi))
+        tieir_wr_i64(tieir_out, ir_meta.inst_col(spi))
+        spi = spi + 1
+    }
+    tieir_wr_sec_end(tieir_out, pp, ps)
+    // ---- 段 8：语义符号表（可选注入；字节 = 段头 + 段体，见 set_sec8） ----
+    if len(sec8_tail) > 0 {
+        tieir_out = byte_concat(tieir_out, sec8_tail)
+    }
+    return tieir_out
+}
+
+// ---------- 段 8 注入与访问器 + 落盘 ----------
+
+// 注入段 8（含段头；空表 = 清除）。调用方须在 write/serialize 之前调用。
+pub func set_sec8(t: table<i64>) {
+    sec8_tail = t
+}
+
+// 序列化并写入文件（字节表直写）。成功返回 true。
+pub func write(path: string) -> bool {
+    var t = serialize()
+    if tieir_err != "" {
+        return false
+    }
+    return bytes.write(path, t)
+}

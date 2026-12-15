@@ -1,0 +1,99 @@
+type tie<class>
+// lib/tieir/unit/read_tail.tie —— 全量 .tir 反序列化段 6-7 + 尾部段循环
+// ============================================================
+// 收尾段：导出表（段 6）、span 段（段 7），以及**尾部段循环**（段 8 与未知段）。
+//
+// # 尾部段循环为什么必须"宽松"
+//   段号大于已知最大段的段，按「段号 + 段长」整体跳过，不致命——这是前向
+//   兼容路径（旧编译器读新版本写出的文件仍可用）。跳过必须严格落在段体末尾
+//   且不越界，否则报错：宽而不松，防"尾随垃圾"被当合法数据。
+//
+// # 段 8 的分派
+//   段 8 = 语义符号表，交 unit/semsys.tie 的 parse_semsys 解析
+//   （kind 1 列按池重映射还原）。
+
+import "../shared/codec.tie"
+import "../shared/layout.tie"
+import "./codec.tie"
+import "./semsys.tie"
+import "../../ir/ir_meta.tie"
+import "../../support/interner.tie"
+
+namespace tieir_unit;
+
+// 重建导出表与 span 段，并处理尾部可选段。返回 0 成功 / -1 失败。
+func read_tail(t: table<i64>) -> i64 {
+    // ---- 段 6：导出表 ----
+    if !tieir_rd_sec_head(t, SEC_EXPORT) {
+        return -1
+    }
+    var exp_n = tieir_rd_i64(t)
+    if tieir_err != "" {
+        return -1
+    }
+    if exp_n < 0 || exp_n > 1000000 {
+        tieir_set_err("tieir 导出表行数非法（" + to_string(exp_n) + "）")
+        return -1
+    }
+    var ei2: i64 = 0
+    while ei2 < exp_n {
+        var enm = tieir_rd_i64(t)
+        var esg = tieir_rd_i64(t)
+        var eln = tieir_rd_i64(t)
+        var ecl = tieir_rd_i64(t)
+        if tieir_err != "" {
+            return -1
+        }
+        ir_meta.export_add(pool_remap_id(tieir_pool_remap, enm), pool_remap_id(tieir_pool_remap, esg), eln, ecl)
+        ei2 = ei2 + 1
+    }
+    tieir_pos = tieir_sec_end
+    // ---- 段 7：span 段 ----
+    if !tieir_rd_sec_head(t, SEC_SPAN) {
+        return -1
+    }
+    var span_n = tieir_rd_i64(t)
+    if tieir_err != "" {
+        return -1
+    }
+    if span_n < 0 || span_n > 10000000 {
+        tieir_set_err("tieir span 行数非法（" + to_string(span_n) + "）")
+        return -1
+    }
+    var spi2: i64 = 0
+    while spi2 < span_n {
+        var sfl = tieir_rd_i64(t)
+        var sln = tieir_rd_i64(t)
+        var scl = tieir_rd_i64(t)
+        if tieir_err != "" {
+            return -1
+        }
+        ir_meta.set_inst_span(spi2, sln, scl)
+        ir_meta.set_inst_file(spi2, sfl)
+        spi2 = spi2 + 1
+    }
+    tieir_pos = tieir_sec_end
+    var n = len(t)
+    // ---- 尾部段循环：段 8 = 语义符号表；未知段（段号 > 已知
+    // 最大段）按「段号 + 段长」整体跳过——前向兼容路径，防尾随垃圾仍成立
+    // （跳过必须严格落在段体末尾且不越界）。
+    while tieir_pos < n {
+        var tsec = tieir_rd_i64(t)
+        var tlen = tieir_rd_i64(t)
+        if tieir_err != "" {
+            return -1
+        }
+        if tlen < 0 || tieir_pos + tlen > n {
+            tieir_set_err("tieir 尾部段体越界（段 " + to_string(tsec) + "，长度 " + to_string(tlen) + "）")
+            return -1
+        }
+        if tsec == SEC_SEMSYS {
+            if !parse_semsys(t, tieir_pos + tlen, tieir_pool_remap) {
+                return -1
+            }
+        }
+        // 未知段（含未来段号）：整体跳过，不致命。
+        tieir_pos = tieir_pos + tlen
+    }
+    return 0
+}

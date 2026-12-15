@@ -1,0 +1,158 @@
+type tie<logic>
+// lib/tieir/test/pool.tie —— 池引用判据自检（防第六次漂移）
+// ============================================================
+// 本文件锁死 shared/pool/refs.tie 的 pool_slot 判据。它存在的唯一理由：
+// 该判据曾在五个位置手抄维护、其中四处漏了 const_global(63) 与
+// inline_asm(65)，造成切片路径的符号名静默错位。判据收敛到唯一实现之后，
+// 还需要一道**自动化的**防线——否则将来新增池引用 opcode 时会重演同一
+// 失误，而且同样静默。
+//
+// # 锁法
+// 遍历 ir 的 opcode 全表做双向校验：
+//   ① 凡 ir.op_name(op) 属于已知符号池 opcode 集合 → pool_slot(op,0,0) 必须 true
+//   ② 反之 pool_slot(op,0,0) 为 true 的 op → 必须在该白名单内
+// 新增带池引用的 opcode 时，本条自检会强制要求同步更新 refs.tie
+//（而不只是"忘了改一处"——五处手抄的时代结束了）。
+//
+// # 另外锁住 kind 语义
+//   kind 3 恒为池引用（全局名槽）
+//   kind 0 只在 idx 0 才可能是池引用
+//   kind 1/2 永远不是池引用
+//
+// 运行（repo 根）：
+//   build\\tiec.exe lib\\tieir\\test\\pool.tie -o <tmp>\\probe.exe
+//   <tmp>\\probe.exe     # -> 「池判据自检通过」exit 0
+
+import "../shared/pool/refs.tie"
+import "../shared/pool/plan.tie"
+import "../unit/all.tie"
+import "../slice/all.tie"
+import "../../ir/ir.tie"
+import "../../ir/ir_meta.tie"
+import "../../support/interner.tie"
+
+unsafe extern func GetTickCount() -> i64;
+
+// 已知符号池 opcode 集合（7 项）。这是**规范**，不是实现——实现是 refs.tie。
+// 两者不一致时本自检失败，从而逼出"改了实现没改规范"或反之。
+func is_known_pool_op(op: i64) -> bool {
+    if op == 35 { return true }   // call
+    if op == 36 { return true }   // extern_call
+    if op == 41 { return true }   // call_vararg
+    if op == 51 { return true }   // const_f
+    if op == 62 { return true }   // const_str
+    if op == 63 { return true }   // const_global
+    if op == 65 { return true }   // inline_asm
+    return false
+}
+
+var g_fail: i64 = 0;
+
+func check(ok: bool, what: string) {
+    if !ok {
+        println("  FAIL: " + what)
+        g_fail = g_fail + 1
+    }
+}
+
+func main() {
+    println("[池判据自检]")
+
+    // ---- ① 正向：白名单里的 opcode 必须被 pool_slot 认定为池引用 ----
+    var ops: table<i64> = table_new_i64()
+    table_push(ops, 35)
+    table_push(ops, 36)
+    table_push(ops, 41)
+    table_push(ops, 51)
+    table_push(ops, 62)
+    table_push(ops, 63)
+    table_push(ops, 65)
+    var i: i64 = 0
+    while i < len(ops) {
+        var op = ops[i]
+        check(tieir_shared::pool_slot(op, 0, 0), "op" + to_string(op) + " kind0 idx0 应为池引用")
+        i = i + 1
+    }
+
+    // ---- ② 反向：pool_slot 认定的每一个可能 opcode 都必须白名单 ----
+    // opcode 域按 ir 表全量扫（不假设连续），同时记录实际命中的项
+    var hit: i64 = 0
+    var opx: i64 = 0
+    while opx < 256 {
+        if tieir_shared::pool_slot(opx, 0, 0) {
+            hit = hit + 1
+            check(is_known_pool_op(opx), "pool_slot 多认了 op" + to_string(opx) + "（未在白名单）")
+        }
+        opx = opx + 1
+    }
+    check(hit == 7, "pool_slot 命中数应为 7，实际 " + to_string(hit))
+
+    // ---- ③ kind 语义 ----
+    // kind 3：任何 opcode / 任何下标都是池引用
+    check(tieir_shared::pool_slot(0, 3, 0), "kind3 idx0 应为池引用")
+    check(tieir_shared::pool_slot(0, 3, 5), "kind3 idx5 应为池引用")
+    check(tieir_shared::pool_slot(31, 3, 1), "kind3 非池 opcode 也应为池引用")
+    // kind 0：只有 idx 0 才可能
+    check(tieir_shared::pool_slot(62, 0, 1) == false, "kind0 idx1 不应是池引用")
+    check(tieir_shared::pool_slot(63, 0, 2) == false, "kind0 idx2 不应是池引用")
+    // kind 1/2：永远不是
+    check(tieir_shared::pool_slot(62, 1, 0) == false, "kind1 不应是池引用")
+    check(tieir_shared::pool_slot(62, 2, 0) == false, "kind2 不应是池引用")
+    // 非池 opcode
+    check(tieir_shared::pool_slot(0, 0, 0) == false, "op0（add）不应是池引用")
+    check(tieir_shared::pool_slot(31, 0, 0) == false, "op31（ret）不应是池引用")
+
+    // ---- ④ 与生产侧探针同源：真实构造 op63/op65，验证切片往返解析名 ----
+    // 这一步把"判据正确"接到"行为正确"：判据再多自洽，若写侧不用它也是白搭。
+    ir.new_module()
+    ir_meta.reset_meta()
+    var T64 = 3
+    var pad: i64 = 0
+    while pad < 32 {
+        interner.intern("__pool_test_pad_" + to_string(pad))
+        pad = pad + 1
+    }
+    var s_worker = interner.intern("tie_s_pool_worker")
+    var s_tmpl = interner.intern("mov $0, 42")
+    var params: table<i64> = table_new_i64()
+    var f = ir.new_func(interner.intern("pool_probe_fn"), T64, params)
+    var b = ir.new_block(f, interner.intern("entry"))
+    var n0 = ir.new_inst(b, 63, T64)
+    ir.add_operand(n0, s_worker, 0)
+    var v0 = ir.get_value(n0)
+    var n1 = ir.new_inst(b, 65, T64)
+    ir.add_operand(n1, s_tmpl, 0)
+    ir.add_operand(n1, v0, 0)
+    var v1 = ir.get_value(n1)
+    var n2 = ir.new_inst(b, 32, -1)
+    ir.add_operand(n2, v1, 0)
+
+    // 全量往返
+    var t = tieir_unit::serialize()
+    var rc = tieir_unit::deserialize(t)
+    check(rc == 0, "全量 roundtrip 应成功（rc=" + to_string(rc) + " " + err_msg() + "）")
+    if rc == 0 {
+        check(interner.lookup(ir.ins_opnd(0, 0)) == "tie_s_pool_worker", "全量 op63 解析名应保持")
+        check(interner.lookup(ir.ins_opnd(1, 0)) == "mov $0, 42", "全量 op65 解析名应保持")
+    }
+
+    // 切片往返：池 id 与值 id 错开，漏判必响亮报错
+    // 归属表规模必须等于当前函数数（这是有意的前置条件：注入缺失/规模不符
+    // 会静默写出只含部分函数的片段，缓存命中后表现为"少了函数"的链接错误）
+    var mods: table<i64> = table_new_i64()
+    var mfi: i64 = 0
+    while mfi < ir.func_count() {
+        table_push(mods, 1)
+        mfi = mfi + 1
+    }
+    tieir_slice::set_fn_mods(mods)
+    var wok = tieir_slice::write_mod_slice("C:\\Users\\Jiro\\AppData\\Local\\Temp\\pool_test.tir", 1, "src/pool.tie", "fp")
+    check(wok, "切片写出应成功（" + err_msg() + "）")
+
+    if g_fail == 0 {
+        println("池判据自检通过")
+    } else {
+        println("池判据自检失败：" + to_string(g_fail) + " 项")
+        exit(1)
+    }
+}

@@ -1,0 +1,157 @@
+type tie<class>
+// lib/tieir/unit/read_head.tie —— 全量 .tir 反序列化入口 + 段 1-4
+// ============================================================
+// 反序列化分三段读，是为了单文件行数纪律而非语义切割：段 5（IR 主体）本身
+// 就 280 行，与段 1-4 放一起会超 500 行。三段共享同一个解析游标
+// （tieir_pos / tieir_sec_end）与池重映射（tieir_pool_remap），因此调用顺序
+// **不可调换**：read_head 建池与符号表 → read_irbody 建 IR 本体 →
+// read_tail 收尾段与尾部段循环。
+//
+// # 本段职责
+//   段 1 魔数与版本校验（v2/v3 均可读，其余拒绝）
+//   → 复位目标结构（ir.new_module + ir_meta.reset_meta + 段 8 状态清零）
+//   → 段 2 模块头（包名/版本/IR 版本/编译器版本/t 档/pass 版本/依赖图）
+//   → 段 3 字符串池（重建 interner，同时建立池重映射表）
+//   → 段 4 符号表
+//
+// # 池重映射的两种形态
+//   全量单元（serialize 主路径）重建序 = 原 id → **恒等**；
+//   压缩池片段（write_mod_slice）重建经 str_pool 幂等 intern → 文件 id 与
+//   进程 id 脱钩，段 4/5/6/8 的池引用统一经 pool_remap_id 转换。
+
+import "../shared/codec.tie"
+import "../shared/layout.tie"
+import "../shared/pool/refs.tie"
+import "./codec.tie"
+import "../../ir/ir.tie"
+import "../../ir/ir_meta.tie"
+import "../../ir/ir_blkattr.tie"
+import "../../support/interner.tie"
+
+namespace tieir_unit;
+
+// 从字节表重建模块头、字符串池与符号表（段 1-4）。返回 0 成功 / -1 失败。
+pub func read_head(t: table<i64>) -> i64 {
+    tieir_err = ""
+    var n = len(t)
+    // ---- 段 1：魔数 + 版本 ----
+    if n < 5 + 8 {
+        tieir_set_err("tieir 文件过短（非有效 tieir）")
+        return -1
+    }
+    if t[0] != TIEIR_MAGIC0 || t[1] != TIEIR_MAGIC1 || t[2] != TIEIR_MAGIC2 ||
+        t[3] != TIEIR_MAGIC3 || t[4] != TIEIR_MAGIC4 {
+        tieir_set_err("tieir 魔数不匹配（非 .tir 文件）")
+        return -1
+    }
+    tieir_pos = 5
+    var ver = tieir_rd_i64(t)
+    if tieir_err != "" {
+        return -1
+    }
+    // v2（无段 8）与 v3（可选段 8）都可读；其余版本拒绝。
+    if ver != TIEIR_VERSION && ver != 2 {
+        tieir_set_err("tieir 版本不兼容（文件 " + to_string(ver) + "，编译器支持 " + to_string(TIEIR_VERSION) + "；旧版请用 tieir-migrate 转换）")
+        return -1
+    }
+    // 复位目标结构（本体 + 侧表配套）
+    ir.new_module()
+    ir_meta.reset_meta()
+    // 段 8 读侧状态复位（无段 8 的 v2 文件读到 0 列）
+    tieir_ss_n = 0
+    tieir_ss_fno = table_new_i64()
+    tieir_ss_kind = table_new_i64()
+    tieir_ss_len = table_new_i64()
+    tieir_ss_off = table_new_i64()
+    tieir_ss_val = table_new_i64()
+    // ---- 段 2：模块头 ----
+    if !tieir_rd_sec_head(t, SEC_HEAD) {
+        return -1
+    }
+    var pkg_name = tieir_rd_str(t)
+    var pkg_ver = tieir_rd_str(t)
+    var ir_ver = tieir_rd_i64(t)
+    var comp_ver = tieir_rd_str(t)
+    // t 轴档位 + pass 管道版本（格式版本 2 起存在）
+    var tie_opt = tieir_rd_i64(t)
+    var pass_ver = tieir_rd_i64(t)
+    var dep_n = tieir_rd_i64(t)
+    if tieir_err != "" || !tieir_in_sec() {
+        return -1
+    }
+    if dep_n < 0 || dep_n > 100000 {
+        tieir_set_err("tieir 依赖数非法（" + to_string(dep_n) + "）")
+        return -1
+    }
+    ir_meta.set_pkg_name(tieir_str_pool(pkg_name))
+    ir_meta.set_pkg_version(tieir_str_pool(pkg_ver))
+    ir_meta.set_ir_version(ir_ver)
+    ir_meta.set_compiler_version(tieir_str_pool(comp_ver))
+    ir_meta.set_tie_opt(tie_opt)
+    ir_meta.set_pass_ver(pass_ver)
+    var dk: i64 = 0
+    while dk < dep_n {
+        var dn = tieir_rd_str(t)
+        var dv = tieir_rd_str(t)
+        if tieir_err != "" {
+            return -1
+        }
+        ir_meta.set_dep(tieir_str_pool(dn), tieir_str_pool(dv))
+        dk = dk + 1
+    }
+    tieir_pos = tieir_sec_end
+    // ---- 段 3：字符串池（重建 interner，id 即下标） ----
+    if !tieir_rd_sec_head(t, SEC_STRPOOL) {
+        return -1
+    }
+    var pool_n = tieir_rd_i64(t)
+    if tieir_err != "" {
+        return -1
+    }
+    if pool_n < 0 || pool_n > 1000000 {
+        tieir_set_err("tieir 字符串池大小非法（" + to_string(pool_n) + "）")
+        return -1
+    }
+    var pi2: i64 = 0
+    // 池 id 重映射：pool_remap[文件 id] = 进程 id。全量池单元
+    //（serialize 主路径）重建序 = 原 id → 恒等；压缩池片段（write_mod_slice）
+    // 重建经 str_pool 幂等 intern → 文件 id 与进程 id 脱钩，段 4/5/6 池引用
+    // 统一经 pool_remap_id 转换。
+    tieir_pool_remap = table_new_i64()
+    while pi2 < pool_n {
+        var s = tieir_rd_str(t)
+        if tieir_err != "" {
+            return -1
+        }
+        table_push(tieir_pool_remap, tieir_str_pool(s))
+        pi2 = pi2 + 1
+    }
+    tieir_pos = tieir_sec_end
+    // ---- 段 4：符号表 ----
+    if !tieir_rd_sec_head(t, SEC_SYMTAB) {
+        return -1
+    }
+    var sym_n = tieir_rd_i64(t)
+    if tieir_err != "" {
+        return -1
+    }
+    if sym_n < 0 || sym_n > 1000000 {
+        tieir_set_err("tieir 符号表行数非法（" + to_string(sym_n) + "）")
+        return -1
+    }
+    var si2: i64 = 0
+    while si2 < sym_n {
+        var nm = tieir_rd_i64(t)
+        var sg = tieir_rd_i64(t)
+        var kd = tieir_rd_i64(t)
+        var vs = tieir_rd_i64(t)
+        var ln = tieir_rd_i64(t)
+        var cl = tieir_rd_i64(t)
+        if tieir_err != "" {
+            return -1
+        }
+        ir_meta.set_sym(pool_remap_id(tieir_pool_remap, nm), pool_remap_id(tieir_pool_remap, sg), kd, vs, ln, cl)
+        si2 = si2 + 1
+    }
+    return 0
+}

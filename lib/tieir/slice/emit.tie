@@ -1,0 +1,304 @@
+type tie<class>
+// lib/tieir/slice/emit.tie —— 片段段 1-6 字节写出（格式阶段）
+// ============================================================
+// 职责：把 slice/plan.tie 算好的选区与重映射，按 v3 紧凑格式逐段写出字节。
+// 语义决策全部在 plan 阶段完成，本阶段只做「查表 + 写字节 + 校验」，任何
+// 查表失败都立刻中止（不允许错位字节流继续写）。
+//
+// # 段布局（v3）
+//   段 1 魔数 + u32 版本 3
+//   段 2 模块头（包名恒 "tiec-modslice"；依赖段 = 来源路径 + 指纹，片段自述）
+//   段 3 字符串池（引用过滤 + 保序压缩，新 id = 片段内下标）
+//   段 4 符号表（选中函数同名行子集）
+//   段 5 IR 主体（选中子集 + 三张重映射）
+//   段 6 导出表（选中函数同名行子集）
+//   段 7 span —— v3 **整体移除**（片段 span 恒为全 0 冗余，装配器从不消费）
+//
+// # 写侧响亮中断（首版缺陷的教训）
+// 任一 wr3_* 越界（set_err）后立即 return false——绝不允许错位字节流继续写。
+// 首版是 ty 野值越界后仍线性推进，产物损坏且"写入成功"，装配端读到远处才炸，
+// 定位极难。
+
+import "../shared/codec.tie"
+import "../shared/layout.tie"
+import "../shared/pool/refs.tie"
+import "../shared/pool/plan.tie"
+import "./layout.tie"
+import "./codec.tie"
+import "../../ir/ir.tie"
+import "../../ir/ir_meta.tie"
+import "../../support/interner.tie"
+
+namespace tieir_slice;
+
+// 把计划状态按 v3 格式写出到 tieir_out。成功 true；失败 false。
+// 前置条件：write_plan 已成功返回 true。
+func write_emit() -> bool {
+    var i: i64 = 0
+    var bi: i64 = 0
+    var nb = ir.block_count()
+    var n_inst = ir.inst_count()
+    // ---- 序列化（v3 紧凑二进制：u32 小端 + UTF-8 字符串；布局见 tieir_fmt_v3 头注） ----
+    tieir_out = table_new_i64()
+    // 段 1：魔数 + v3 版本（u32 LE = 3；与全量 v2 的 8B 大端版本天然可区分）
+    table_push(tieir_out, TIEIR_MAGIC0)
+    table_push(tieir_out, TIEIR_MAGIC1)
+    table_push(tieir_out, TIEIR_MAGIC2)
+    table_push(tieir_out, TIEIR_MAGIC3)
+    table_push(tieir_out, TIEIR_MAGIC4)
+    wr3_u32(tieir_out, SLICE_VERSION)
+    // 段 2：模块头（包名标片段；依赖段 = 来源路径 + 指纹，片段自述）
+    var hp = wr3_sec_head(tieir_out, SEC_HEAD)
+    var hs = len(tieir_out)
+    wr3_str(tieir_out, "tiec-modslice")
+    wr3_str(tieir_out, "mod:" + to_string(sp_mod_id))
+    wr3_u32(tieir_out, ir_meta.get_ir_version())
+    wr3_str(tieir_out, tieir_pool_str(ir_meta.get_compiler_version()))
+    wr3_u32(tieir_out, ir_meta.get_tie_opt())
+    wr3_u32(tieir_out, ir_meta.get_pass_ver())
+    wr3_u32(tieir_out, 1)
+    wr3_str(tieir_out, sp_src_path)
+    wr3_str(tieir_out, sp_src_fp)
+    wr3_sec_end(tieir_out, hp, hs)
+    // 段 3：字符串池（引用过滤 + 保序压缩；新 id = 片段内下标）
+    var sp = wr3_sec_head(tieir_out, SEC_STRPOOL)
+    var ss = len(tieir_out)
+    wr3_u32(tieir_out, sp_pool_new_n)
+    var pi: i64 = 0
+    while pi < sp_pool_new_n {
+        wr3_str(tieir_out, interner.name_str(sp_pool_new_old[pi]))
+        pi = pi + 1
+    }
+    wr3_sec_end(tieir_out, sp, ss)
+    // 段 4：符号表（选中函数同名行子集）
+    var yp = wr3_sec_head(tieir_out, SEC_SYMTAB)
+    var ys = len(tieir_out)
+    var sym_sel: i64 = 0
+    var si: i64 = 0
+    while si < ir_meta.sym_count() {
+        var matched: bool = false
+        if sp_n_sel > 0 {
+            var fk = 0
+            while fk < sp_n_sel {
+                if ir_meta.sym_name(si) == ir.func_name(sp_sel_fn[fk]) {
+                    matched = true
+                }
+                fk = fk + 1
+            }
+        }
+        if matched {
+            sym_sel = sym_sel + 1
+        }
+        si = si + 1
+    }
+    wr3_u32(tieir_out, sym_sel)
+    si = 0
+    while si < ir_meta.sym_count() {
+        var matched2: bool = false
+        if sp_n_sel > 0 {
+            var fk2 = 0
+            while fk2 < sp_n_sel {
+                if ir_meta.sym_name(si) == ir.func_name(sp_sel_fn[fk2]) {
+                    matched2 = true
+                }
+                fk2 = fk2 + 1
+            }
+        }
+        if matched2 {
+            if tieir_shared::plan_write(tieir_out, sp_pool_map, ir_meta.sym_name(si)) == 0 {
+                return false
+            }
+            if tieir_shared::plan_write(tieir_out, sp_pool_map, ir_meta.sym_sig(si)) == 0 {
+                return false
+            }
+            wr3_u32(tieir_out, ir_meta.sym_kind(si))
+            wr3_u32(tieir_out, ir_meta.sym_vis(si))
+            wr3_u32p1(tieir_out, ir_meta.sym_line(si))
+            wr3_u32p1(tieir_out, ir_meta.sym_col(si))
+        }
+        si = si + 1
+    }
+    wr3_sec_end(tieir_out, yp, ys)
+    // 段 5：IR 主体（选中子集 + 重映射）
+    var ip = wr3_sec_head(tieir_out, SEC_IRBODY)
+    var is_ = len(tieir_out)
+    // 函数表
+    wr3_u32(tieir_out, sp_n_sel)
+    i = 0
+    while i < sp_n_sel {
+        var f = sp_sel_fn[i]
+        if tieir_shared::plan_write(tieir_out, sp_pool_map, ir.func_name(f)) == 0 {
+            return false
+        }
+        // ret/参数类型：+1 偏置（类型 id 域 -1 起防御）
+        wr3_u32p1(tieir_out, ir.func_ret(f))
+        // params_off 新值 = 前序选中函数的参数+操作数累计（与重建自然偏移一致）
+        wr3_u32(tieir_out, sp_f_obase[i])
+        wr3_u32(tieir_out, ir.func_params_cnt(f))
+        // 入口块重映射（-1 = 无块 → +1 偏置）
+        var en = ir.func_entry(f)
+        if en >= 0 {
+            en = sp_blk_new[en]
+        }
+        wr3_u32p1(tieir_out, en)
+        wr3_u32(tieir_out, ir.func_inst_total(f))
+        wr3_u32(tieir_out, ir.func_exported(f))
+        var pk: i64 = 0
+        while pk < ir.func_params_cnt(f) {
+            wr3_u32p1(tieir_out, ir.func_param_ty(f, pk))
+            pk = pk + 1
+        }
+        i = i + 1
+    }
+    // 块表
+    wr3_u32(tieir_out, sp_sel_blk_cnt)
+    bi = 0
+    while bi < nb {
+        if sp_blk_new[bi] >= 0 {
+            wr3_u32(tieir_out, sp_fn_new[ir.block_func(bi)])
+            if tieir_shared::plan_write(tieir_out, sp_pool_map, ir.block_name(bi)) == 0 {
+                return false
+            }
+            wr3_u32p1(tieir_out, sp_blk_nstart[sp_blk_new[bi]])
+            wr3_u32p1(tieir_out, sp_blk_nend[sp_blk_new[bi]])
+        }
+        bi = bi + 1
+    }
+    // 指令表（按指令 id 序 = 创建序单遍；own = 真归属块新 id——
+    // 与全量 serialize 的规范形态一致，装配重放无前向引用）
+    wr3_u32(tieir_out, sp_sel_inst_cnt)
+    // 每函数操作数游标（重算：走选中函数序，逐步累加）
+    // （sp_f_ocur 由计划状态持有，见 slice/layout.tie）
+    i = 0
+    while i < sp_n_sel {
+        table_push(sp_f_ocur, sp_f_obase[i] + ir.func_params_cnt(sp_sel_fn[i]))
+        i = i + 1
+    }
+    var ii5: i64 = 0
+    while ii5 < n_inst {
+        var ba2 = sp_sel_of[ii5]
+        if ba2 >= 0 {
+            var sfi = sp_fn_new[ir.block_func(ba2)]
+            wr3_u32(tieir_out, sp_blk_new[ba2])
+            wr3_u32(tieir_out, ir.ins_op(ii5))
+            wr3_u32p1(tieir_out, ir.ins_ty(ii5))
+            // 结果值平移（-1 = 无结果，+1 偏置）
+            var vv = ir.ins_val(ii5)
+            if vv >= 0 {
+                if sp_f_vstart[sfi] < 0 || vv < sp_f_vstart[sfi] || vv > sp_f_vmax[sfi] {
+                    tieir_set_err("片段值引用越界（指令 " + to_string(ii5) + " 值 " + to_string(vv) + "）")
+                    return false
+                }
+                vv = sp_f_vbase[sfi] + (vv - sp_f_vstart[sfi])
+            }
+            wr3_u32p1(tieir_out, vv)
+            // 操作数偏移：函数内顺序累计（与重建自然偏移一致）
+            wr3_u32(tieir_out, sp_f_ocur[sfi])
+            sp_f_ocur[sfi] = sp_f_ocur[sfi] + ir.ins_ops_cnt(ii5)
+            wr3_u32(tieir_out, ir.ins_ops_cnt(ii5))
+            var iop3 = ir.ins_op(ii5)
+            var ok: i64 = 0
+            while ok < ir.ins_ops_cnt(ii5) {
+                var ov = ir.ins_opnd(ii5, ok)
+                var kd = ir.ins_opnd_kind(ii5, ok)
+                // kind 0 = SSA 值（函数内平移）；池载荷槽位（判据见
+                // tieir_shared::pool_slot）走池重映射；1 = 块（查表）；
+                // 2 = 立即数（全值域 i64 LE）；3 = 全局名（池重映射）
+                var is_pool = 0
+                if tieir_shared::pool_slot(iop3, kd, ok) {
+                    is_pool = 1
+                }
+                // v3 操作数序 = [kind, payload]（payload 宽度依赖 kind）
+                wr3_u32(tieir_out, kd)
+                if is_pool == 1 {
+                    if tieir_shared::plan_write(tieir_out, sp_pool_map, ov) == 0 {
+                        return false
+                    }
+                } else {
+                    if kd == 0 {
+                        if ov < sp_f_vstart[sfi] || ov > sp_f_vmax[sfi] {
+                            tieir_set_err("片段值操作数越界（指令 " + to_string(ii5) + " 值 " + to_string(ov) + "）")
+                            return false
+                        }
+                        ov = sp_f_vbase[sfi] + (ov - sp_f_vstart[sfi])
+                        wr3_u32(tieir_out, ov)
+                    } else {
+                        if kd == 1 {
+                            if ov < 0 || ov >= nb || sp_blk_new[ov] < 0 {
+                                tieir_set_err("片段块操作数越界（指令 " + to_string(ii5) + " 块 " + to_string(ov) + "）")
+                                return false
+                            }
+                            wr3_u32(tieir_out, sp_blk_new[ov])
+                        } else {
+                            // 立即数及其他未知 kind：全值域 i64 小端
+                            wr3_i64_le(tieir_out, ov)
+                        }
+                    }
+                }
+                ok = ok + 1
+            }
+            // v3 写侧响亮中断：任一 wr_* 越界（set_err）后立即中止——绝不允许
+            // 错位字节流继续写（首版缺陷：ty 野值越界后仍线性推进，产物损坏
+            // 且写入"成功"，装配端 deserialize 到远处才炸，定位极难）。
+            if tieir_err != "" {
+                return false
+            }
+        }
+        ii5 = ii5 + 1
+    }
+    wr3_sec_end(tieir_out, ip, is_)
+    // 段 6：导出表（选中函数同名行子集）
+    var ep = wr3_sec_head(tieir_out, SEC_EXPORT)
+    var es = len(tieir_out)
+    var exp_sel: i64 = 0
+    var ei: i64 = 0
+    while ei < ir_meta.export_count() {
+        var m3: bool = false
+        if sp_n_sel > 0 {
+            var fk3 = 0
+            while fk3 < sp_n_sel {
+                if ir_meta.exp_name(ei) == ir.func_name(sp_sel_fn[fk3]) {
+                    m3 = true
+                }
+                fk3 = fk3 + 1
+            }
+        }
+        if m3 {
+            exp_sel = exp_sel + 1
+        }
+        ei = ei + 1
+    }
+    wr3_u32(tieir_out, exp_sel)
+    ei = 0
+    while ei < ir_meta.export_count() {
+        var m4: bool = false
+        if sp_n_sel > 0 {
+            var fk4 = 0
+            while fk4 < sp_n_sel {
+                if ir_meta.exp_name(ei) == ir.func_name(sp_sel_fn[fk4]) {
+                    m4 = true
+                }
+                fk4 = fk4 + 1
+            }
+        }
+        if m4 {
+            if tieir_shared::plan_write(tieir_out, sp_pool_map, ir_meta.exp_name(ei)) == 0 {
+                return false
+            }
+            if tieir_shared::plan_write(tieir_out, sp_pool_map, ir_meta.exp_sig(ei)) == 0 {
+                return false
+            }
+            wr3_u32p1(tieir_out, ir_meta.exp_line(ei))
+            wr3_u32p1(tieir_out, ir_meta.exp_col(ei))
+        }
+        ei = ei + 1
+    }
+    wr3_sec_end(tieir_out, ep, es)
+    // 段 7（span）：v3 整体移除——片段 span 恒为全 0 冗余、装配器从不消费
+    //（findings §9 勘误；全量路径 span 段亦恒空，语义无损）。
+    if tieir_err != "" {
+        return false
+    }
+    // 落盘由 write_mod_slice 统一做（emit 只负责字节，不碰文件）
+    return true
+}

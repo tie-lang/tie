@@ -1,0 +1,71 @@
+type tie<class>
+// lib/tieir/unit/dump.tie —— 全量 .tir 状态的可读摘要
+// ============================================================
+// 序列化或反序列化后均可调用：打印包名/版本/IR 规模/侧表规模/依赖明细/
+// 符号表明细/导出表明细。定位「读回来的东西和我写进去的一样吗」的第一现场。
+//
+// 只读不写：不推进 tieir_pos、不改任何全局状态。
+
+import "../shared/codec.tie"
+import "../shared/layout.tie"
+import "./codec.tie"
+import "../../ir/ir_meta.tie"
+import "../../support/interner.tie"
+
+namespace tieir_unit;
+
+// ---------- dump ----------
+
+// 输出当前状态的可读摘要文本（序列化或反序列化后均可调用）。
+pub func dump_text() -> string {
+    var s = "[tieir 摘要] 包=" + tieir_pool_str(ir_meta.get_pkg_name())
+    s = s + " 版本=" + tieir_pool_str(ir_meta.get_pkg_version())
+    s = s + " IR版本=" + to_string(ir_meta.get_ir_version())
+    s = s + " 编译器=" + tieir_pool_str(ir_meta.get_compiler_version())
+    s = s + " t档=" + to_string(ir_meta.get_tie_opt())
+    s = s + " pass版本=" + to_string(ir_meta.get_pass_ver())
+    s = s + " 依赖=" + to_string(ir_meta.dep_count())
+    s = s + " | IR 规模: 函数=" + to_string(ir.func_count())
+    s = s + " 块=" + to_string(ir.block_count())
+    s = s + " 指令=" + to_string(ir.inst_count())
+    s = s + " 值=" + to_string(ir.value_count())
+    s = s + " | 侧表: span=" + to_string(ir_meta.span_count())
+    if tieir_ss_n > 0 {
+        var ss_rows: i64 = 0
+        var ssc: i64 = 0
+        while ssc < tieir_ss_n {
+            ss_rows = ss_rows + tieir_ss_len[ssc]
+            ssc = ssc + 1
+        }
+        s = s + " 语义符号表: " + to_string(tieir_ss_n) + " 列/" + to_string(ss_rows) + " 行"
+    }
+    s = s + " 符号=" + to_string(ir_meta.sym_count())
+    s = s + " 导出=" + to_string(ir_meta.export_count())
+    s = s + " doc=" + to_string(ir_meta.doc_count())
+    s = s + "\n"
+    // 依赖明细
+    var di3: i64 = 0
+    while di3 < ir_meta.dep_count() {
+        s = s + "  [依赖] " + tieir_pool_str(ir_meta.dep_name(di3)) + "@" + tieir_pool_str(ir_meta.dep_ver(di3)) + "\n"
+        di3 = di3 + 1
+    }
+    // 符号表明细
+    var si3: i64 = 0
+    while si3 < ir_meta.sym_count() {
+        s = s + "  [符号] " + tieir_pool_str(ir_meta.sym_name(si3))
+        s = s + " sig=" + tieir_pool_str(ir_meta.sym_sig(si3))
+        s = s + " kind=" + to_string(ir_meta.sym_kind(si3))
+        s = s + " vis=" + to_string(ir_meta.sym_vis(si3))
+        s = s + " @" + to_string(ir_meta.sym_line(si3)) + ":" + to_string(ir_meta.sym_col(si3)) + "\n"
+        si3 = si3 + 1
+    }
+    // 导出表明细（L4b 载体：公共 API 清单）
+    var ei3: i64 = 0
+    while ei3 < ir_meta.export_count() {
+        s = s + "  [导出] " + tieir_pool_str(ir_meta.exp_name(ei3))
+        s = s + " sig=" + tieir_pool_str(ir_meta.exp_sig(ei3))
+        s = s + " @" + to_string(ir_meta.exp_line(ei3)) + ":" + to_string(ir_meta.exp_col(ei3)) + "\n"
+        ei3 = ei3 + 1
+    }
+    return s
+}

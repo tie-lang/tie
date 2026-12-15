@@ -1,0 +1,342 @@
+type tie<class>
+// lib/tieir/slice/plan.tie —— 片段选区与重映射计算（语义阶段）
+// ============================================================
+// 职责：给定「模块 id」，算出要写进片段的**函数/块/指令子集**，以及三张
+// 重映射表（函数、块、指令）和每函数值域/操作数基址。不做任何字节写出。
+//
+// # 为什么切片要选区
+// 模块级缓存以「编译单元内的模块」为粒度，一个模块只引用它自己的函数。
+// 若整单元写出，片段体积与全量同量级，缓存反而变成负担（实测：两函数最小
+// 程序全量 864957 字节；单函数片段只有 1125 字节）。
+//
+// # 为什么是「指令 id 序 + 区间回填」而不是「块序推算」
+// irgen 会乱序建块（块表序 ≠ 指令 id 序）。早期按块区间单向游标推进，
+// 一旦块序乱就再也回不到目标块，其后所有指令归属写成越界值（实测
+// 663730/663974 条 own == block_count）。现在统一走 ir.blk_attr_fill
+// 区间回填，交叠/越界由它报出——片段写要求**唯一归属**，检测器语义逐位保留。
+//
+// # 值域用跨度不用计数
+// 见 slice/layout.tie 的 sp_f_vstart 注释：irgen 交错生成使 span > count，
+// 按 count 累计会让相邻函数片段值域交叠 → 装配错值。
+
+import "../shared/codec.tie"
+import "../shared/layout.tie"
+import "../shared/pool/refs.tie"
+import "../shared/pool/plan.tie"
+import "./layout.tie"
+import "./codec.tie"
+import "../../ir/ir.tie"
+import "../../ir/ir_meta.tie"
+import "../../ir/ir_blkattr.tie"
+import "../../support/interner.tie"
+
+namespace tieir_slice;
+
+// 计算模块 mod_id 的片段选区与全部重映射表（写入 slice/layout.tie 的
+// sp_* 计划状态）。成功 true；失败 false（err_msg 取因，计划状态不保证有效）。
+pub func write_plan(mod_id: i64) -> bool {
+    var nf = ir.func_count()
+    if len(frag_fn_mods) != nf {
+        tieir_set_err("片段归属表未注入或规模不符（" + to_string(len(frag_fn_mods)) + "/" + to_string(nf) + "）")
+        return false
+    }
+    // ---- 选中函数集（原序）----
+    // （sp_sel_fn 由计划状态持有，见 slice/layout.tie）
+    var fi: i64 = 0
+    while fi < nf {
+        if frag_fn_mods[fi] == mod_id {
+            table_push(sp_sel_fn, fi)
+        }
+        fi = fi + 1
+    }
+    sp_n_sel = len(sp_sel_fn)
+    // 函数重映射表（原 id → 子集序号；未选中 = -1）
+    // （sp_fn_new 由计划状态持有，见 slice/layout.tie）
+    fi = 0
+    while fi < nf {
+        table_push(sp_fn_new, -1)
+        fi = fi + 1
+    }
+    var i: i64 = 0
+    while i < sp_n_sel {
+        sp_fn_new[sp_sel_fn[i]] = i
+        i = i + 1
+    }
+    // ---- 块/指令重映射 + 每函数值信息（预扫）----
+    // 选中块的平行表（原 id 顺 / 新 id 顺）与其新指令区间
+    // （sp_blk_new 由计划状态持有，见 slice/layout.tie）
+    var bi: i64 = 0
+    var nb = ir.block_count()
+    while bi < nb {
+        table_push(sp_blk_new, -1)
+        bi = bi + 1
+    }
+    // （sp_inst_new 由计划状态持有，见 slice/layout.tie）
+    var ii: i64 = 0
+    var ni = ir.inst_count()
+    while ii < ni {
+        table_push(sp_inst_new, -1)
+        ii = ii + 1
+    }
+    // 每选中函数：v_start（值起点=最小值 id）/ v_max（最大值 id）/ 值数 / 操作数总数
+    // 值域跨度（max-min+1）替代值数（count）作压缩基数——irgen 交错
+    // 生成时他函数的值会插进本函数值域内部（span > count），按 count 累计的
+    // sp_f_vbase 会让相邻函数的片段值域**交叠**（值 id 碰撞 → 装配错值）。
+    sp_f_vstart = table_new_i64()
+    sp_f_vmax = table_new_i64()
+    sp_f_vsize = table_new_i64()
+    sp_f_opcnt = table_new_i64()
+    var f_vset: table<i64> = table_new_i64()    // v_start 是否已定（0/1）
+    i = 0
+    while i < sp_n_sel {
+        table_push(sp_f_vstart, -1)
+        table_push(sp_f_vmax, -1)
+        table_push(sp_f_vsize, 0)
+        table_push(sp_f_opcnt, 0)
+        table_push(f_vset, 0)
+        i = i + 1
+    }
+    // 块预扫（表序）：选中块分配新 id。
+    // （sp_sel_blk_cnt 由计划状态持有，见 slice/layout.tie）
+    // （sp_sel_inst_cnt 由计划状态持有，见 slice/layout.tie）
+    // （sp_blk_nstart 由计划状态持有，见 slice/layout.tie）
+    // （sp_blk_nend 由计划状态持有，见 slice/layout.tie）
+    bi = 0
+    while bi < nb {
+        var bf = ir.block_func(bi)
+        var si = -1
+        if bf >= 0 && bf < nf {
+            si = sp_fn_new[bf]
+        }
+        if si >= 0 {
+            sp_blk_new[bi] = sp_sel_blk_cnt
+            sp_sel_blk_cnt = sp_sel_blk_cnt + 1
+        }
+        bi = bi + 1
+    }
+    // （根治，方案 A）：指令流改**按指令 id 序（= 创建序）**写，
+    // 块归属由「选中块区间回填」唯一确定（勘察：区间互不交叠，每指令恰属
+    // 一块；irgen 乱序建块只造成块表序 ≠ id 序，不再需要拒写护栏）。
+    // 归属表（inst_total 大小，-1 = 非本模块指令）：同指令被两个选中块同时
+    // 认领（= 区间交叠，irgen 缺陷，C' 断言正常应拦截）→ 拒写。
+    // §5.1：归属逻辑统一到 ir.blk_attr_fill（区间回填、表序后者
+    // 覆盖）；交叠/越界经访问器读取——片段写要求唯一归属（检测器语义
+    // 逐位保留：越界/交叠均拒写，错误定位信息一致）。
+    var n_inst = ir.inst_count()
+    var sel_flag: table<i64> = table_new_i64()
+    bi = 0
+    while bi < nb {
+        if sp_blk_new[bi] >= 0 {
+            table_push(sel_flag, 1)
+        } else {
+            table_push(sel_flag, 0)
+        }
+        bi = bi + 1
+    }
+    sp_sel_of = ir.blk_attr_fill(n_inst, sel_flag)
+    if ir.blk_attr_badrange_cnt() > 0 {
+        tieir_set_err("片段块区间越界（块 " + to_string(ir.blk_attr_badrange_blk()) + "）")
+        return false
+    }
+    if ir.blk_attr_overlap_cnt() > 0 {
+        tieir_set_err("片段块区间交叠（指令 " + to_string(ir.blk_attr_overlap_inst()) + " 双重归属）")
+        return false
+    }
+    // id 序单遍：新流序号 + 每函数统计（v_start 取最小值——不再依赖遍历序）
+    var ii4: i64 = 0
+    while ii4 < n_inst {
+        var ba = sp_sel_of[ii4]
+        if ba >= 0 {
+            var sfi2 = sp_fn_new[ir.block_func(ba)]
+            sp_inst_new[ii4] = sp_sel_inst_cnt
+            sp_sel_inst_cnt = sp_sel_inst_cnt + 1
+            var iv2 = ir.ins_val(ii4)
+            if iv2 >= 0 {
+                if f_vset[sfi2] == 0 || iv2 < sp_f_vstart[sfi2] {
+                    sp_f_vstart[sfi2] = iv2
+                    f_vset[sfi2] = 1
+                }
+                if sp_f_vmax[sfi2] < 0 || iv2 > sp_f_vmax[sfi2] {
+                    sp_f_vmax[sfi2] = iv2
+                }
+                sp_f_vsize[sfi2] = sp_f_vsize[sfi2] + 1
+            }
+            sp_f_opcnt[sfi2] = sp_f_opcnt[sfi2] + ir.ins_ops_cnt(ii4)
+        }
+        ii4 = ii4 + 1
+    }
+    // 选中块的新指令区间（新流中各块指令连续；空块记 -1）
+    bi = 0
+    while bi < nb {
+        if sp_blk_new[bi] >= 0 {
+            var bs3 = ir.block_start(bi)
+            var be3 = ir.block_end(bi)
+            if bs3 == be3 {
+                table_push(sp_blk_nstart, -1)
+                table_push(sp_blk_nend, -1)
+            } else {
+                table_push(sp_blk_nstart, sp_inst_new[bs3])
+                table_push(sp_blk_nend, sp_inst_new[be3 - 1] + 1)
+            }
+        }
+        bi = bi + 1
+    }
+    // 参数计值（v_start 无参时取 param_val；v_size 含参数）
+    i = 0
+    while i < sp_n_sel {
+        var f = sp_sel_fn[i]
+        var pc = ir.func_params_cnt(f)
+        if pc > 0 {
+            // 参数在 new_func 时先于本函数任何结果值领号 → v_start 恒为参数段首值
+            sp_f_vstart[i] = ir.param_val(f, 0)
+            f_vset[i] = 1
+            if sp_f_vmax[i] < sp_f_vstart[i] + pc - 1 {
+                sp_f_vmax[i] = sp_f_vstart[i] + pc - 1
+            }
+            sp_f_vsize[i] = sp_f_vsize[i] + pc
+            sp_f_opcnt[i] = sp_f_opcnt[i] + pc
+        } else {
+            if f_vset[i] == 0 {
+                // 无参无结果：值域空，v_start 置 -1（无值引用可发生）
+                sp_f_vstart[i] = -1
+                f_vset[i] = 1
+            }
+        }
+        i = i + 1
+    }
+    // 每函数值基址/操作数基址累计（值基址按**跨度**累计）
+    sp_f_vbase = table_new_i64()
+    sp_f_obase = table_new_i64()
+    var vcum: i64 = 0
+    var ocum: i64 = 0
+    i = 0
+    while i < sp_n_sel {
+        table_push(sp_f_vbase, vcum)
+        table_push(sp_f_obase, ocum)
+        // 跨度 = v_max - v_start + 1（无值 = 0）；各函数片段值域因此互不交叠
+        if sp_f_vstart[i] >= 0 && sp_f_vmax[i] >= sp_f_vstart[i] {
+            vcum = vcum + (sp_f_vmax[i] - sp_f_vstart[i] + 1)
+        }
+        ocum = ocum + sp_f_opcnt[i]
+        i = i + 1
+    }
+    // ---- 池过滤：引用收集 → 保序压缩映射 ----
+    // 收集范围（与 llvmgen collect_strings/collect_externs 消费清单对齐）：
+    //   函数名/块名；符号表选中行 name/sig；导出表选中行 name/sig；
+    //   操作数 kind 3（全局名）；kind 0 载荷池 id 的操作数①
+    //   （const_str(62)/const_f(51)/call(35)/extern_call(36)/call_vararg(41)）。
+    var pc_pool_n = interner.len()
+    var pc_used: table<i64> = table_new_i64()
+    var pc_i: i64 = 0
+    while pc_i < pc_pool_n {
+        table_push(pc_used, 0)
+        pc_i = pc_i + 1
+    }
+    // 函数名（选中函数）
+    pc_i = 0
+    while pc_i < sp_n_sel {
+        if tieir_shared::plan_mark(pc_used, ir.func_name(sp_sel_fn[pc_i])) == 0 {
+            return false
+        }
+        pc_i = pc_i + 1
+    }
+    // 块名（选中块）
+    var pc_bi: i64 = 0
+    while pc_bi < nb {
+        if sp_blk_new[pc_bi] >= 0 {
+            if tieir_shared::plan_mark(pc_used, ir.block_name(pc_bi)) == 0 {
+                return false
+            }
+        }
+        pc_bi = pc_bi + 1
+    }
+    // 选中指令操作数：kind 3 / 池载荷操作数①（kind 0 + 特定 opcode）
+    pc_bi = 0
+    while pc_bi < nb {
+        if sp_blk_new[pc_bi] >= 0 {
+            var pc_bs = ir.block_start(pc_bi)
+            var pc_be = ir.block_end(pc_bi)
+            var pc_ii = pc_bs
+            while pc_ii < pc_be {
+                var pc_op = ir.ins_op(pc_ii)
+                var pc_ok: i64 = 0
+                while pc_ok < ir.ins_ops_cnt(pc_ii) {
+                    var pc_kd = ir.ins_opnd_kind(pc_ii, pc_ok)
+                    var pc_is_pool: i64 = 0
+                    if tieir_shared::pool_slot(pc_op, pc_kd, pc_ok) {
+                        pc_is_pool = 1
+                    }
+                    if pc_is_pool == 1 {
+                        if tieir_shared::plan_mark(pc_used, ir.ins_opnd(pc_ii, pc_ok)) == 0 {
+                            return false
+                        }
+                    }
+                    pc_ok = pc_ok + 1
+                }
+                pc_ii = pc_ii + 1
+            }
+        }
+        pc_bi = pc_bi + 1
+    }
+    // 符号表选中行 name/sig
+    var pc_si: i64 = 0
+    while pc_si < ir_meta.sym_count() {
+        var pc_m: bool = false
+        if sp_n_sel > 0 {
+            var pc_fk = 0
+            while pc_fk < sp_n_sel {
+                if ir_meta.sym_name(pc_si) == ir.func_name(sp_sel_fn[pc_fk]) {
+                    pc_m = true
+                }
+                pc_fk = pc_fk + 1
+            }
+        }
+        if pc_m {
+            if tieir_shared::plan_mark(pc_used, ir_meta.sym_name(pc_si)) == 0 {
+                return false
+            }
+            if tieir_shared::plan_mark(pc_used, ir_meta.sym_sig(pc_si)) == 0 {
+                return false
+            }
+        }
+        pc_si = pc_si + 1
+    }
+    // 导出表选中行 name/sig
+    var pc_ei: i64 = 0
+    while pc_ei < ir_meta.export_count() {
+        var pc_m2: bool = false
+        if sp_n_sel > 0 {
+            var pc_fk2 = 0
+            while pc_fk2 < sp_n_sel {
+                if ir_meta.exp_name(pc_ei) == ir.func_name(sp_sel_fn[pc_fk2]) {
+                    pc_m2 = true
+                }
+                pc_fk2 = pc_fk2 + 1
+            }
+        }
+        if pc_m2 {
+            if tieir_shared::plan_mark(pc_used, ir_meta.exp_name(pc_ei)) == 0 {
+                return false
+            }
+            if tieir_shared::plan_mark(pc_used, ir_meta.exp_sig(pc_ei)) == 0 {
+                return false
+            }
+        }
+        pc_ei = pc_ei + 1
+    }
+    // 保序压缩映射：sp_pool_map[旧 id] = 新 id（未引用 -1）；sp_pool_new_old[新 id] = 旧 id
+    // （sp_pool_map 由计划状态持有，见 slice/layout.tie）
+    // （sp_pool_new_old 由计划状态持有，见 slice/layout.tie）
+    pc_i = 0
+    while pc_i < pc_pool_n {
+        if pc_used[pc_i] == 1 {
+            table_push(sp_pool_map, len(sp_pool_new_old))
+            table_push(sp_pool_new_old, pc_i)
+        } else {
+            table_push(sp_pool_map, 0 - 1)
+        }
+        pc_i = pc_i + 1
+    }
+    sp_pool_new_n = len(sp_pool_new_old)
+    return true
+}

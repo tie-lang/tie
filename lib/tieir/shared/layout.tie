@@ -1,0 +1,71 @@
+type tie<class>
+// lib/tieir/shared/layout.tie —— 格式常量与共享状态（文件级，全库可见）
+// ============================================================
+// 本文件的符号声明**在 namespace 之前**，因此是文件级全局：
+// 同包任何文件的任何命名空间都能裸名访问/读写。tieir 的编码原语、错误
+// 状态、解析游标都靠这个机制在分片之间共享，避免每个函数体加前缀。
+//
+// 为什么共享状态放这里而不是各自文件：
+//   tieir_err / tieir_pos / tieir_sec_end 是**跨阶段**的单一状态机——
+//   写侧 set_err 后读侧要能看见，解析游标的推进要跨段连续。分片只是物理
+//   切分，语义上仍是一个模块。若每个命名空间各持一份，错位立刻变成静默
+//   错误（正是本次要根除的那类缺陷）。
+//
+// # 段布局（完整格式说明见 unit/layout.tie 与 slice/layout.tie 头注）
+//   全量（v2/v3，.tir）：段 1 魔数+版本 / 2 模块头 / 3 字符串池 / 4 符号表
+//                        / 5 IR 主体 / 6 导出表 / 7 span / 8 语义符号表（可选）
+//   片段（v3，.tieir）：同一套段号，但段体编码是 u32 小端紧凑形态。
+
+// ---------- 格式常量（字面量 + 注释，防 import 合并顶层重名）----------
+// 魔数 "TIEIR" 的 5 个 ASCII 码点
+pub const TIEIR_MAGIC0: i64 = 84;    // 'T'
+pub const TIEIR_MAGIC1: i64 = 73;    // 'I'
+pub const TIEIR_MAGIC2: i64 = 69;    // 'E'
+pub const TIEIR_MAGIC3: i64 = 73;    // 'I'
+pub const TIEIR_MAGIC4: i64 = 82;    // 'R'
+// 格式版本（V3 迁移转换器触发条件）。v2：模块头新增 t 轴档位与
+// pass 管道版本两个 i64——旧版读新版会错位，故 bump 并由版本校验拦截。
+// v3：尾部新增**段 8 语义符号表**（可选，由调用方经 set_sec8
+// 注入；无注入 = 与 v2 同构的字节流）；读侧放宽——段号大于已知最大段的段按
+// 「段号 + 段长」整体跳过（前向兼容路径），v2 文件仍可读。
+pub const TIEIR_VERSION: i64 = 3;
+pub const SEC_HEAD: i64 = 2;         // 段号：模块头
+pub const SEC_STRPOOL: i64 = 3;      // 段号：字符串池
+pub const SEC_SYMTAB: i64 = 4;       // 段号：符号表
+pub const SEC_IRBODY: i64 = 5;       // 段号：IR 主体
+pub const SEC_EXPORT: i64 = 6;       // 段号：导出表
+pub const SEC_SPAN: i64 = 7;         // 段号：span 段
+pub const SEC_SEMSYS: i64 = 8;       // 段号：语义符号表（可选段）
+
+// 片段格式版本（v3；与全量 .tir 的 TIEIR_VERSION 相互独立）。
+pub const SLICE_VERSION: i64 = 3;
+// rd_str3 字节长防御上限（标识符/路径量级；超出即响亮报错）。
+pub const SLICE_STR_MAX: i64 = 4194304;
+
+// ---------- 共享状态 ----------
+pub var tieir_out: table<i64>;       // 序列化输出字节表（写侧重入）
+pub var tieir_pos: i64 = 0;          // 反序列化解析游标（rd_* 推进）
+pub var tieir_err: string = "";      // 最近错误消息（空 = 无错误）
+pub var tieir_sec_end: i64 = 0;      // 当前段体结束位置（段边界校验）
+
+// 段 8 注入（模块边界纪律：本库不 import driver/dbgem——调用方
+// （driver 经 dbgem）先构建列组字节，再经 set_sec8 注入「段头 + 段体」完整
+// 字节；空 = 不写段 8。同 slice.set_fn_mods 注入先例。）
+pub var sec8_tail: table<i64>;
+
+// 读侧：段 8 解析结果（列头 + 扁平值；kind 1 列为池 id——已按读入池重映射）。
+pub var tieir_ss_n: i64 = 0;         // 列数（0 = 无段 8）
+pub var tieir_ss_fno: table<i64>;    // 列字段号
+pub var tieir_ss_kind: table<i64>;   // 0=i64 1=池 id
+pub var tieir_ss_len: table<i64>;    // 列行数
+pub var tieir_ss_off: table<i64>;    // 列在 tieir_ss_val 的起点
+pub var tieir_ss_val: table<i64>;    // 扁平值
+
+// 读侧池重映射：文件池 id → 进程池 id。由 unit.read_head 建立
+// （段 3 重建 interner 时按序 intern 得到），段 4/5/6/8 共用。
+// 全量路径恒等（全池原序），片段路径是真实重排——这就是为什么判据
+// （pool/refs.tie）的正确性必须用片段路径验证。
+pub var tieir_pool_remap: table<i64>;
+
+// 切片归属表（set_fn_mods 注入）：函数 id → 模块 id。
+pub var frag_fn_mods: table<i64>;

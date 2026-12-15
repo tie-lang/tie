@@ -1,0 +1,78 @@
+type tie<class>
+// lib/tieir/slice/layout.tie —— 片段格式布局与选区计划状态
+// ============================================================
+// 本文件声明的是**选区阶段（slice/plan.tie）算出的、写出阶段（slice/emit.tie）
+// 要用的**中间表。两阶段之间隔着 17 个互相依赖的表，塞进函数参数会让签名
+// 长到不可读、也容易错序；改成文件级计划状态后，两阶段的代码可以逐行保留
+// 原表达式（读写同一批表），语义与单函数形态完全等价。
+//
+// 这与 asm_* （装配侧）的既有做法一致：那是同一套「阶段产出表 → 文件级共享
+// → 下阶段消费」的形态。
+//
+// # 命名
+//   sp_* 前缀 = slice plan（片段选区计划）。不要与 asm_*（装配）、
+//   tieir_ss_*（段 8 语义符号表）混。
+//
+// # 生命周期
+//   write_mod_slice 进入时由 plan 阶段全量重建，emit 阶段只读（唯一例外
+//   sp_f_ocur 是写侧游标，随写出推进）。下次调用重新建表，不复用。
+
+namespace tieir_slice;
+
+// ---------- 选中集合与原 id → 新 id 的重映射 ----------
+
+// 选中函数（原 id，升序）。
+pub var sp_sel_fn: table<i64>;
+// 函数 原 id → 新 id（未选中 = -1）。
+pub var sp_fn_new: table<i64>;
+// 块 原 id → 新 id（未选中 = -1）。
+pub var sp_blk_new: table<i64>;
+// 指令 原 id → 新 id（未选中 = -1）。
+pub var sp_inst_new: table<i64>;
+// 指令 原 id → 归属块原 id（-1 = 非本模块指令；由 ir.blk_attr_fill 回填）。
+pub var sp_sel_of: table<i64>;
+
+// ---------- 规模 ----------
+
+// 选中函数数 / 选中块数 / 选中指令数。
+pub var sp_n_sel: i64 = 0;
+pub var sp_sel_blk_cnt: i64 = 0;
+pub var sp_sel_inst_cnt: i64 = 0;
+
+// ---------- 每函数值域与操作数信息（按选中序下标） ----------
+
+// 值起点（最小 id；无值 = -1）/ 值上界 / 值数 / 操作数总数。
+// 值域用**跨度**（max-min+1）而非 count 作压缩基数：irgen 交错生成时他函数
+// 的值会插进本函数值域内部（span > count），按 count 累计会让相邻函数的片段
+// 值域交叠 → 值 id 碰撞 → 装配错值。
+pub var sp_f_vstart: table<i64>;
+pub var sp_f_vmax: table<i64>;
+pub var sp_f_vsize: table<i64>;
+pub var sp_f_opcnt: table<i64>;
+// 值基址 / 操作数基址（按选中序累计）。
+pub var sp_f_vbase: table<i64>;
+pub var sp_f_obase: table<i64>;
+// 写侧游标：每函数下一个操作数偏移（emit 阶段推进）。
+pub var sp_f_ocur: table<i64>;
+
+// ---------- 选中块的新指令区间（按块新 id 下标；空块 = -1） ----------
+
+pub var sp_blk_nstart: table<i64>;
+pub var sp_blk_nend: table<i64>;
+
+// ---------- 池压缩映射 ----------
+
+// 旧池 id → 新片段下标（未引用 = -1）。
+pub var sp_pool_map: table<i64>;
+// 新片段下标 → 旧池 id（保序）。
+pub var sp_pool_new_old: table<i64>;
+// 新片段池大小。
+pub var sp_pool_new_n: i64 = 0;
+
+// ---------- 段 2 的片段自述字段（格式层，plan 不算） ----------
+
+// 模块 id（写入段 2 的 "mod:<id>" 版本串）。
+pub var sp_mod_id: i64 = 0;
+// 来源路径与指纹（写入段 2 依赖段，片段自述来源）。
+pub var sp_src_path: string = "";
+pub var sp_src_fp: string = "";

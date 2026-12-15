@@ -1,0 +1,74 @@
+type tie<class>
+// lib/tieir/slice/write.tie —— 片段写入对外入口（注入 + 编排 + 落盘）
+// ============================================================
+// 对外只有一个入口 write_mod_slice：注入校验 → 选区计算（plan 阶段）
+// → 字节写出（emit 阶段）→ 落盘。
+//
+// 为什么要分三段而不是一个大函数：
+//   原实现是 569 行单函数，局部变量 20 个、跨阶段共享。单文件行数纪律之外，
+//   真正的动因是**可验证性**：选区（语义）与写出（格式）分开后，任何一侧
+//   出问题都能立刻定位是"选错了函数"还是"写错了字节"，而不是对着一个巨型
+//   函数打日志。两阶段之间用 slice/layout.tie 的计划状态传递。
+//
+// # 归属表注入
+//   set_fn_mods 由 driver 按「函数 → 模块」建好表后注入。规模必须等于当前
+//   函数数，否则响亮失败——注入缺失是最常见的调用顺序错误，静默放过会写出
+//   只含部分函数的片段，而缓存命中后表现为"少了函数"的诡异链接错误。
+
+import "../shared/codec.tie"
+import "../shared/layout.tie"
+import "../shared/pool/refs.tie"
+import "../shared/pool/plan.tie"
+import "./layout.tie"
+import "./codec.tie"
+import "./plan.tie"
+import "./emit.tie"
+import "../../ir/ir.tie"
+import "../../ir/ir_meta.tie"
+import "../../support/interner.tie"
+import "/std/bytes.tie"
+
+namespace tieir_slice;
+
+// 注入「函数 id → 模块 id」归属表（长度须等于当前函数数）。
+pub func set_fn_mods(m: table<i64>) {
+    frag_fn_mods = m
+}
+
+// 写模块 mod_id 的 tieir 片段到 path。src_path/src_fp 写入模块头依赖段
+// （片段自述来源）。成功 true；失败 false（err_msg 取因）。
+pub func write_mod_slice(path: string, mod_id: i64, src_path: string, src_fp: string) -> bool {
+    tieir_err = ""
+    // 重置计划状态：每次调用全量重建，不复用上次的材料
+    sp_sel_fn = table_new_i64()
+    sp_fn_new = table_new_i64()
+    sp_blk_new = table_new_i64()
+    sp_inst_new = table_new_i64()
+    sp_sel_of = table_new_i64()
+    sp_f_vstart = table_new_i64()
+    sp_f_vmax = table_new_i64()
+    sp_f_vsize = table_new_i64()
+    sp_f_opcnt = table_new_i64()
+    sp_f_vbase = table_new_i64()
+    sp_f_obase = table_new_i64()
+    sp_f_ocur = table_new_i64()
+    sp_blk_nstart = table_new_i64()
+    sp_blk_nend = table_new_i64()
+    sp_pool_map = table_new_i64()
+    sp_pool_new_old = table_new_i64()
+    sp_n_sel = 0
+    sp_sel_blk_cnt = 0
+    sp_sel_inst_cnt = 0
+    sp_pool_new_n = 0
+    // 段 2 的片段自述字段（plan 阶段不算它们，属格式层，随 emit 一起用）
+    sp_mod_id = mod_id
+    sp_src_path = src_path
+    sp_src_fp = src_fp
+    if !write_plan(mod_id) {
+        return false
+    }
+    if !write_emit() {
+        return false
+    }
+    return bytes.write(path, tieir_out)
+}

@@ -1,0 +1,33 @@
+type tie<class>
+// lib/tieir/unit/codec.tie —— 全量 .tir 读侧辅助（池重映射）
+// ============================================================
+// 编码/解码原语本体在 shared/codec.tie（wr_i64/rd_i64/wr_str/rd_str/in_sec/
+// rd_sec_head 等，文件级 pub，全库裸名可见）。本文件只放**全量格式专属**的
+// 池重映射辅助。
+//
+// # 池重映射为什么要区分两条路径（关键，容易踩）
+//   全量路径（serialize → deserialize）：段 3 按 interner 池 0..len 原序写出，
+//     重建时 str_pool 幂等 intern 得到同样的 id ⇒ pool_remap 是**恒等映射**。
+//     漏判在这里只在"池 id 恰好等于合法值 id"时静默通过，否则报"值操作数越界"。
+//   片段路径（write_mod_slice → asm_parse_slice）：段 3 是**引用过滤 + 保序压缩**，
+//     文件池下标与新进程池 id 完全脱钩 ⇒ pool_remap 是真实重排。
+//     漏判在这里直接静默错名。
+// 所以判据（refs.pool_slot）的正确性必须**用片段路径**验证，全量路径验不出来。
+
+import "../shared/codec.tie"
+import "../shared/layout.tie"
+import "../shared/pool/refs.tie"
+
+namespace tieir_unit;
+
+// 池 id 文件 → 进程重映射（deserialize 池引用转换；越界透传防御）。
+// 越界不报错是有意的：池重映射表的边界由段 3 长度决定，而操作数里的池 id
+// 合法性由**上游判据**保证（pool_slot 认定它是池引用后才会走到这里）；
+// 若在此再报错，会把"判据漏项"与"数据损坏"两类问题混成一个错误码。
+// 真正的口径是：判据漏项的槽位根本不会调到这里，而是走值重映射路径。
+pub func pool_remap_id(pr: table<i64>, id: i64) -> i64 {
+    if id < 0 || id >= len(pr) {
+        return id
+    }
+    return pr[id]
+}

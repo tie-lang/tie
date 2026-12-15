@@ -1,8 +1,8 @@
 type tie<logic>
-// lib/ir/tieir_test.tie —— tie.tir 库独立自检
+// lib/tieir/test/unit.tie —— 全量 .tir 序列化库自检
 // ============================================================
-// 无 driver 可跑：本文件即入口（tie<logic>），只 import 被测库（tieir_ser
-// 链载 ir/ir_meta/interner/std/bytes），覆盖序列化模块的全部对外契约：
+// 无 driver 可跑：本文件即入口（tie<logic>），只 import 被测库，覆盖全量格式
+// 的全部对外契约：
 //   - serialize：当前模块 → 字节表（非空、含魔数/版本/段结构）；
 //   - content_hash：可复现（两次一致），与 hash_bytes 对字节区间一致；
 //   - deserialize：字节表 → 完整重建 IR + 元信息（函数/块/指令/值编号/
@@ -18,24 +18,24 @@ type tie<logic>
 //   }
 //   值编号 0..3 单调；ret 无结果值。附 2 条 span、1 条符号、1 条导出、1 条 doc。
 //
-// # 语言边界应用（同 ir_test.tie）
+// # 语言边界应用
 //   - import 文本内联后与本库顶层常量同作用域：**不定义本地常量**，
 //     opcode/类型 id 一律字面量 + 注释（op_name 访问器防漂移）；
-//   - 前缀调用（ir / ir_meta / tieir）；断言失败累积用嵌套 if。
+//   - 前缀调用（ir / ir_meta / tieir_unit）；断言失败累积用嵌套 if。
+//   - 类型 id 用字面量 + 注释（3 = TK_I64，10 = TK_F64）——不 import
+//     types.tie（那会造出 tieir → types 越界边；tieir 的合法依赖只有 ir）。
 //
 // 运行（repo 根）：
-//   compiler\tiec.exe compiler\middle\tieir_test.tie -o <tmp>\tieirtest.exe
+//   build\tiec.exe lib\tieir\test\unit.tie -o <tmp>\tieirtest.exe
 //   <tmp>\tieirtest.exe      # -> 「tieir 自检通过」exit 0
 
-// 注：只 import 被测库链（tieir_ser → ir_meta → interner → std/bytes）。
-// 类型 id 用字面量 + 注释（3 = TK_I64，10 = TK_F64）——若 import types.tie
-// 会造出 tieir → types 越界边（tieir 库的合法依赖只有 ir）。
-import "./tieir_ser.tie"
-import "./tieir_slice.tie"
-import "./tieir_asm.tie"
-import "./ir_meta.tie"
+import "../unit/all.tie"
+import "../slice/all.tie"
+import "../../ir/ir_meta.tie"
+import "../../support/interner.tie"
+import "/std/bytes.tie"
 
-// ASMDIAG 计时（tieir_asm 内 unsafe GetTickCount）在本单元的 extern 声明
+// ASMDIAG 计时（slice/asm.tie 内 unsafe GetTickCount）在本单元的 extern 声明
 unsafe extern func GetTickCount() -> i64;
 
 func check(ok: bool, what: string) -> bool {
@@ -113,21 +113,21 @@ func main() {
     var i1 = built[2]
 
     // ---------- 序列化 + 内容哈希 ----------
-    var t = tieir.serialize()
+    var t = tieir_unit::serialize()
     if !check(len(t) > 50, "序列化字节表非空") {
         ok = false
     }
-    var h1 = tieir.content_hash()
-    var h2 = tieir.content_hash()
+    var h1 = tieir_unit::content_hash()
+    var h2 = tieir_unit::content_hash()
     if !check(h1 == h2, "内容哈希可复现") {
         ok = false
     }
-    if !check(tieir.hash_bytes(t, 13, len(t)) == h1, "hash_bytes 与 content_hash 一致") {
+    if !check(tieir_unit::hash_bytes(t, 13, len(t)) == h1, "hash_bytes 与 content_hash 一致") {
         ok = false
     }
 
     // ---------- 反序列化 roundtrip ----------
-    var rc = tieir.deserialize(t)
+    var rc = tieir_unit::deserialize(t)
     if !check(rc == 0, "反序列化成功") {
         ok = false
     }
@@ -169,23 +169,23 @@ func main() {
         if !check(ir.ins_val(i1) == 3, "roundtrip 指令结果值") {
             ok = false
         }
-        var dump = tieir.dump_text()
+        var dump = tieir_unit::dump_text()
         if !check(len(dump) > 40, "dump_text 非空") {
             ok = false
         }
-        if !check(tieir.content_hash() == h1, "roundtrip 后内容哈希一致") {
+        if !check(tieir_unit::content_hash() == h1, "roundtrip 后内容哈希一致") {
             ok = false
         }
     }
 
     // ---------- 文件往返 ----------
     var path = "_tieir_test_tmp.tir"
-    if !check(tieir.write(path), "写入 tieir 文件") {
+    if !check(tieir_unit::write(path), "写入 tieir 文件") {
         ok = false
     }
     ir.new_module()
     ir_meta.reset_meta()
-    var rc2 = tieir.read(path)
+    var rc2 = tieir_unit::read(path)
     if !check(rc2 == 0, "读取 tieir 文件") {
         ok = false
     }
@@ -198,14 +198,14 @@ func main() {
     file_delete(path)
 
     // ---------- 防伪造校验 ----------
-    var t2 = tieir.serialize()
+    var t2 = tieir_unit::serialize()
     t2[5] = 99   // 破坏版本字节
-    if !check(tieir.deserialize(t2) != 0, "版本字节损坏 → 拒绝") {
+    if !check(tieir_unit::deserialize(t2) != 0, "版本字节损坏 → 拒绝") {
         ok = false
     }
-    var t3 = tieir.serialize()
+    var t3 = tieir_unit::serialize()
     t3[0] = 65   // 破坏魔数
-    if !check(tieir.deserialize(t3) != 0, "魔数损坏 → 拒绝") {
+    if !check(tieir_unit::deserialize(t3) != 0, "魔数损坏 → 拒绝") {
         ok = false
     }
 
@@ -266,9 +266,9 @@ func main() {
     var mods2: table<i64> = table_new_i64()
     table_push(mods2, 0)
     table_push(mods2, 1)
-    tieir.set_fn_mods(mods2)
+    tieir_slice::set_fn_mods(mods2)
     var slice_path = "_tieir_slice_test.tir"
-    var wok = tieir.write_mod_slice(slice_path, 1, "src/libg.tie", "fp123")
+    var wok = tieir_slice::write_mod_slice(slice_path, 1, "src/libg.tie", "fp123")
     if !check(wok, "片段写入成功") {
         ok = false
     }
@@ -280,7 +280,7 @@ func main() {
         var spaths: table<string> = table_new_string()
         table_push(spaths, slice_path)
         var sorder: table<string> = table_new_string()
-        var rrc = tieir.asm_from_slices(spaths, sorder)
+        var rrc = tieir_slice::asm_from_slices(spaths, sorder)
         if !check(rrc == 0, "片段 v3 装配回读成功（asm 路径）") {
             ok = false
         }
@@ -346,8 +346,8 @@ func main() {
     file_delete(slice_path)
     // 归属表规模不符 → 拒绝写入（防误用：空表 = 未注入）
     var bad_mods: table<i64> = table_new_i64()
-    tieir.set_fn_mods(bad_mods)
-    if !check(!tieir.write_mod_slice(slice_path, 0, "x.tie", "fp"), "归属表规模不符 → 拒绝") {
+    tieir_slice::set_fn_mods(bad_mods)
+    if !check(!tieir_slice::write_mod_slice(slice_path, 0, "x.tie", "fp"), "归属表规模不符 → 拒绝") {
         ok = false
     }
 
@@ -381,8 +381,8 @@ func main() {
               "D1 前置：2 函数 3 指令 5 值") {
         ok = false
     }
-    var t_d1 = tieir.serialize()
-    var rc_d1 = tieir.deserialize(t_d1)
+    var t_d1 = tieir_unit::serialize()
+    var rc_d1 = tieir_unit::deserialize(t_d1)
     if !check(rc_d1 == 0, "D1 多函数交错 roundtrip 成功") {
         ok = false
     }

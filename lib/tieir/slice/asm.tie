@@ -1,0 +1,270 @@
+type tie<class>
+// lib/tieir/slice/asm.tie —— 装配入口与跨片段状态表
+// ============================================================
+// 职责：把多个片段（.tieir）按给定顺序装配回进程内完整的 IR 模块。
+// 这是模块级缓存的消费端：driver 先 asm_from_slices 装配，装配失败则降级
+// 走全量 irgen（见 driver/pipeline）。**降级不是静默**——err_msg 会带因。
+//
+// # 为什么状态表在文件级而不是各函数局部
+// 装配是「多片段 → 一套全局记录」的过程：每个片段解析出的函数记录、块记录、
+// 指令记录、操作数段要拼进同一套扁平表，再统一重放建 IR。所有 asm_* 表因此
+// 是**模块级装配状态**，由 read/replay 两个阶段共同读写。
+//
+// # 三个阶段的顺序不可调换
+//   1) read（slice/read.tie）：逐片段解析字节 → 追加进全局记录表
+//   2) seq（asm_build_seq）：按 order 算装配序，标记命中
+//   3) replay（asm_replay）：单趟重放，真正 new_func/new_block/new_inst
+// 顺序错会出现"记录存在但未重放"或"重放了未解析的记录"。
+
+import "../shared/codec.tie"
+import "../shared/layout.tie"
+import "../shared/pool/refs.tie"
+import "../shared/pool/plan.tie"
+import "./layout.tie"
+import "./codec.tie"
+import "./state.tie"
+import "./read.tie"
+import "./replay.tie"
+import "../../ir/ir.tie"
+import "../../ir/ir_meta.tie"
+import "../../ir/types.tie"
+import "../../support/interner.tie"
+
+// asm_from_slices 的耗时诊断用（tie 要求本单元自声明，不跨文件引入）
+unsafe extern func GetTickCount() -> i64;
+
+namespace tieir_slice;
+
+// 装配状态表声明在 slice/state.tie（避免 read ↔ asm 循环依赖）。
+
+// ---------- 编排与访问器 ----------
+
+// 全局名归一化（去 '@' 前缀）：IR 里全局名带/不带前缀两种写法并存，
+// 白名单比对（置位恢复/登记完备校验）一律按裸名。
+// 单字符循环拼接 O(n²) → str_sub_bytes 单次拷贝（池载荷操作数
+// 热路径，每池引用一次；'@' 后必为 ASCII 标识符，码点数 = 字节数）。
+func asm_bare_name(s: string) -> string {
+    if str_len(s) > 1 && str_byte(s, 0) == 64 {   // '@'
+        return str_sub_bytes(s, 1, str_len(s))
+    }
+    return s
+}
+
+// 池 id 去重入表（is_ref = true → 全局名引用表 asm_grefs；false → extern
+// 符号表 asm_exts）。装配路径的 irgen 副作用恢复只关心「出现与否」，不关心序。
+func asm_push_dedup(gpid: i64, is_ref: bool) {
+    // ★ 必须直接写目标全局表（2026-10-07 修）：此前用 `var t = asm_exts` 取一份
+    //   再 push —— 值语义下那是**副本**，push 触发写前分离只改副本、函数返回即丢，
+    //   于是 asm_grefs / asm_exts **永远为空**（去重入表整体失效）。汇编恢复路径
+    //   （driver 据 asm_gref_count/asm_ext_count 判定 `tl_*` 符号与 extern 名）据此
+    //   误判，恒走「副作用恢复失败降级全量」。
+    //   由 W00031 第二形态（写入副本后未使用）在自编译时抓到。
+    var i: i64 = 0
+    if is_ref {
+        while i < len(asm_grefs) {
+            if asm_grefs[i] == gpid {
+                return
+            }
+            i = i + 1
+        }
+        table_push(asm_grefs, gpid)
+        return
+    }
+    while i < len(asm_exts) {
+        if asm_exts[i] == gpid {
+            return
+        }
+        i = i + 1
+    }
+    table_push(asm_exts, gpid)
+}
+
+// 指令记录 → 所属片段号（两趟法第二趟按指令序补操作数时用）
+func asm_inst_frag(gi: i64) -> i64 {
+    var m: i64 = 0
+    while m + 1 < len(asm_i_base) {
+        if gi >= asm_i_base[m] && gi < asm_i_base[m + 1] {
+            return m
+        }
+        m = m + 1
+    }
+    return 0
+}
+
+// 值映射表写入（按需增长，未登记槽 = -1）
+pub func asm_vmap_set(idx: i64, v: i64) {
+    while len(asm_vmap) <= idx {
+        table_push(asm_vmap, -1)
+    }
+    asm_vmap[idx] = v
+}
+
+// 记录下标 → 所属片段号（基址表线性定位；片段数十级，代价可忽略）。
+pub func asm_rec_frag(r: i64) -> i64 {
+    var m: i64 = 0
+    while m + 1 < len(asm_f_base) {
+        if r >= asm_f_base[m] && r < asm_f_base[m + 1] {
+            return m
+        }
+        m = m + 1
+    }
+    return 0
+}
+
+// ---------- 解析：片段 m 的字节表 → 转存（v3 格式，见 tieir_fmt_v3 头注） ----------
+pub func asm_flag_sso() -> bool { return asm_flag_sso_v }
+pub func asm_flag_wsock() -> bool { return asm_flag_wsock_v }
+pub func asm_flag_catch() -> bool { return asm_flag_catch_v }
+pub func asm_flag_sc() -> bool { return asm_flag_sc_v }
+pub func asm_flag_sl() -> bool { return asm_flag_sl_v }
+// 收口：装配路径副作用恢复素材（池 id，driver 侧 interner.name_str 取文本）
+pub func asm_gref_count() -> i64 { return len(asm_grefs) }
+pub func asm_gref_id(i: i64) -> i64 { return asm_grefs[i] }
+pub func asm_ext_count() -> i64 { return len(asm_exts) }
+pub func asm_ext_id(i: i64) -> i64 { return asm_exts[i] }
+
+pub func asm_from_slices(paths: table<string>, order: table<string>) -> i64 {
+    var n = len(paths)
+    if n == 0 {
+        tieir_set_err("asm: 空片段表")
+        return -1
+    }
+    // 复位转存表
+    asm_f_base = table_new_i64()
+    asm_f_gname = table_new_i64()
+    asm_f_ret = table_new_i64()
+    asm_f_pcnt = table_new_i64()
+    asm_f_ex = table_new_i64()
+    asm_f_vbase = table_new_i64()
+    asm_f_pty_base = table_new_i64()
+    asm_f_pty = table_new_i64()
+    asm_f_blk_base = table_new_i64()
+    asm_f_blk_cnt = table_new_i64()
+    asm_fb_idx = table_new_i64()
+    asm_bi_base = table_new_i64()
+    asm_bi_cnt = table_new_i64()
+    asm_i_blk = table_new_i64()
+    asm_f_used = table_new_i64()
+    asm_b_base = table_new_i64()
+    asm_b_fid = table_new_i64()
+    asm_b_gname = table_new_i64()
+    asm_b_gid = table_new_i64()
+    asm_i_base = table_new_i64()
+    asm_i_op = table_new_i64()
+    asm_i_ty = table_new_i64()
+    asm_i_val = table_new_i64()
+    asm_i_cnt = table_new_i64()
+    asm_i_obase = table_new_i64()
+    asm_o_v = table_new_i64()
+    asm_o_k = table_new_i64()
+    asm_o_pool = table_new_i64()
+    asm_pr_base = table_new_i64()
+    asm_pr = table_new_i64()
+    asm_frag_fn = table_new_i64()
+    asm_vmap = table_new_i64()
+    asm_frag_vbase = table_new_i64()
+    asm_frag_vtotal = 0
+    asm_i_gid = table_new_i64()
+    asm_seq = table_new_i64()
+    asm_grefs = table_new_i64()
+    asm_exts = table_new_i64()
+    asm_m_pkg = table_new_i64()
+    asm_m_ver = table_new_i64()
+    asm_m_irver = table_new_i64()
+    asm_m_topt = table_new_i64()
+    asm_m_pver = table_new_i64()
+    asm_m_cver = table_new_i64()
+    asm_m_dep_base = table_new_i64()
+    asm_m_dep = table_new_i64()
+    asm_sym_base = table_new_i64()
+    asm_sym = table_new_i64()
+    asm_exp_base = table_new_i64()
+    asm_exp = table_new_i64()
+    asm_flag_sso_v = false
+    asm_flag_wsock_v = false
+    asm_flag_catch_v = false
+    asm_flag_sc_v = false
+    asm_flag_sl_v = false
+    var m: i64 = 0
+    var dbg_t0: i64 = 0
+    unsafe { dbg_t0 = GetTickCount() }
+    var dbg_bytes: i64 = 0
+    while m < n {
+        var t = bytes.read(paths[m])
+        if len(t) == 0 {
+            tieir_set_err("asm: 片段读取失败: " + paths[m])
+            return -1
+        }
+        dbg_bytes = dbg_bytes + len(t)
+        if asm_parse_slice(t, m) != 0 {
+            return -1
+        }
+        m = m + 1
+    }
+    // 元数据转存表尾哨兵（replay 的 [mm, mm+1) 区间扫描需要）
+    asm_m_dep_base[n] = len(asm_m_dep)
+    asm_sym_base[n] = len(asm_sym)
+    asm_exp_base[n] = len(asm_exp)
+    var dbg_t1: i64 = 0
+    unsafe { dbg_t1 = GetTickCount() }
+    var dbg_t2: i64 = 0
+    unsafe { dbg_t2 = GetTickCount() }
+    // 尾哨兵（per-片段基址表统一长度 n+1）
+    asm_f_base[n] = len(asm_f_gname)
+    // 注意：asm_f_pty_base 是**函数记录**索引（push 式），此处绝不能写 [n]
+    //（n = 片段数）——曾越界改写第 n 号函数记录的类型基址，其参数类型全变
+    // 零值（driver 实测 putil::slice_str 签名 (ptr,i64,i64) → (i8,i8,i8)）。
+    // 该哨兵无消费者（重放只按函数记录读），直接移除。
+    if asm_build_seq(order) != 0 {
+        return -1
+    }
+    if asm_replay() != 0 {
+        return -1
+    }
+    var dbg_t3: i64 = 0
+    unsafe { dbg_t3 = GetTickCount() }
+    if get_env("TIEC_ASMDBG") == "1" {
+        println("ASMDIAG parse=" + to_string(dbg_t1 - dbg_t0) + "ms bytes=" + to_string(dbg_bytes) +
+            " seq+replay=" + to_string(dbg_t3 - dbg_t2) + "ms")
+    }
+    // 全覆盖：重放函数数 == 全部片段函数数
+    var total: i64 = 0
+    m = 0
+    while m < n {
+        total = total + asm_frag_fn[m]
+        m = m + 1
+    }
+    if ir.func_count() != total {
+        tieir_set_err("asm: 重放函数数不符（" + to_string(ir.func_count()) + "/" + to_string(total) + "）")
+        return -1
+    }
+    // 类型表守卫：片段只存类型 id，不存 type 表。装配路径跳过 irgen，代码
+    // 生成期才登记的类型（显式向量段等）在当前进程中是空表 ⇒ llvmgen 取
+    // 长度/元素越界，产物退化成 <-1 x ptr>。任一被引用的聚合类型无法还原
+    // 即降级全量 irgen，不静默产出坏 IR。
+    var tgi: i64 = 0
+    var tgn = ir.inst_count()
+    while tgi < tgn {
+        var tgt = ir.ins_ty(tgi)
+        if tgt >= 15393162788864 {
+            var tgk = types.kind(tgt)
+            if tgk == types.K_ARRAY {
+                if types.array_len(tgt) < 0 {
+                    tieir_set_err("asm: 片段引用了未登记的数组类型，降级全量")
+                    return -1
+                }
+            }
+            if tgk == types.K_VEC {
+                if types.vec_len(tgt) < 0 {
+                    tieir_set_err("asm: 片段引用了未登记的向量类型，降级全量")
+                    return -1
+                }
+            }
+        }
+        tgi = tgi + 1
+    }
+    return 0
+}
+
+
+

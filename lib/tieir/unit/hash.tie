@@ -1,0 +1,52 @@
+type tie<class>
+// lib/tieir/unit/hash.tie —— 内容哈希（签名载体）
+// ============================================================
+// 对段 2-7 字节区间计算 FNV-1a 32 位哈希（自实现字节版）。
+//
+// 为什么不复用 std/crypto 的 fnv1a：那个版本只收**字符串**，而这里要哈希
+// 任意字节表；非可打印字节经 to_ascii 往返会丢失，哈希就不再是字节指纹。
+//
+// 段 1 不计入（魔数+版本恒不变，计入无意义）——口径对齐「内容哈希：对段 2-7
+// 计算」。content_hash 从偏移 13 起算：段 1 = 5 魔数字节 + 8 字节版本 = 13。
+
+import "../shared/codec.tie"
+import "../shared/layout.tie"
+import "./write.tie"
+
+namespace tieir_unit;
+
+// ---------- 内容哈希（签名载体；段 2-7 字节区间） ----------
+
+// 对字节表 [from, to) 区间计算 FNV-1a 32 位哈希（自实现字节版；
+// 段 1 不计——对齐 §7「内容哈希：对段 2-7 计算」）。
+// 返回 32 位无符号值（0..0xFFFFFFFF）。
+pub func hash_bytes(t: table<i64>, from: i64, to: i64) -> i64 {
+    var h: i64 = 2166136261   // FNV offset basis（32 位）
+    var i: i64 = from
+    var end = to
+    var n = len(t)
+    if end > n {
+        end = n
+    }
+    while i < end {
+        var b = t[i]
+        if b < 0 || b > 255 {
+            b = 0
+        }
+        // FNV-1a：h = (h XOR byte) * prime（回绕式乘法；每步保持 32 位）
+        h = (h ^ b) * 16777619
+        h = h & 4294967295
+        i = i + 1
+    }
+    return h
+}
+
+// 便捷：对序列化产物（段 2 起）计算内容哈希。
+pub func content_hash() -> i64 {
+    var t = serialize()
+    if tieir_err != "" {
+        return 0
+    }
+    return hash_bytes(t, 13, len(t))
+}
+

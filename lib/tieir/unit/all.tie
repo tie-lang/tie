@@ -1,0 +1,56 @@
+type tie<class>
+// lib/tieir/unit/all.tie —— 全量单元体（.tir）聚合入口
+// ============================================================
+// 本文件只做两件事：①逐条 import 本单元的各个文件（import 只引入该文件
+// 自身，不带入同命名空间的其他文件——聚合是可调用性的前提）；②提供跨文件
+// 编排的对外入口 deserialize / read。
+//
+// 纪律：本文件**不得**出现任何手工维护的清单常量或另写一遍的判据。判据只有
+// shared/pool/refs.tie 一处（Q1）；段布局常量只有 shared/layout.tie 一处。
+// 聚合文件一旦开始"顺手放点东西"，就会退化成第六个手抄清单。
+
+import "../shared/codec.tie"
+import "../shared/layout.tie"
+import "../shared/pool/refs.tie"
+import "../shared/pool/plan.tie"
+import "./codec.tie"
+import "./write.tie"
+import "./read_head.tie"
+import "./read_body.tie"
+import "./read_tail.tie"
+import "./semsys.tie"
+import "./dump.tie"
+import "./hash.tie"
+import "../../ir/ir_meta.tie"
+import "../../support/interner.tie"
+import "/std/bytes.tie"
+
+namespace tieir_unit;
+
+// 从字节表重建 ir + ir_meta（先复位再逐段解析）。
+// 返回 0 成功 / -1 失败（err_msg 取原因）。
+//
+// 三段按序调用：段 1-4（建池与符号表）→ 段 5（IR 本体）→ 段 6-8（收尾）。
+// 顺序不可调换——后段依赖前段建立的池重映射与 IR 结构。
+pub func deserialize(t: table<i64>) -> i64 {
+    // 长度/魔数/版本校验全部在 read_head（与段 1 解析同处，避免两处判据漂移）。
+    var rc = read_head(t)
+    if rc != 0 {
+        return rc
+    }
+    rc = read_irbody(t)
+    if rc != 0 {
+        return rc
+    }
+    return read_tail(t)
+}
+
+// 从文件读取并反序列化。返回 0 成功 / -1 失败。
+pub func read(path: string) -> i64 {
+    var t = bytes.read(path)
+    if len(t) == 0 {
+        tieir_set_err("读取 tieir 文件失败: " + path)
+        return -1
+    }
+    return deserialize(t)
+}

@@ -1,0 +1,305 @@
+type tie<class>
+// lib/tieir/unit/read_body.tie —— 全量 .tir 反序列化段 5（IR 主体）
+// ============================================================
+// 段 5 是体积主体（两函数最小程序的段 5 占全量 94.4%），重建也是最复杂的一段：
+// 函数表 → 块表 → 指令表（操作数交织）。
+//
+// # 值空间重映射（本段最容易踩的地方）
+// 文件值 id = 原模块**交错创建序**（函数边界处参数领号、结果随指令领号）；
+// 重建模块是函数表先全部建好 → 参数 0..P-1 连续、结果 P.. 顺序领号。
+// 两套编号必须显式 remap[原 id] = 重建 id，且文件内部一致性由两条校验保证：
+//   ① 结果值连续性（ivl == next_orig）
+//   ② 函数边界参数段偏移连续性（fpos[k] == expected_fpo）
+// 少任一条，坏文件会被静默读成结构错乱但"合法"的模块。
+//
+// # 块区间校验
+// new_block 时 start/end 初始为 0，指令重建完才能比对——所以块区间先存
+// blk_starts/blk_ends，指令全部重建后再逐块校验。顺序不能提前。
+
+import "../shared/codec.tie"
+import "../shared/layout.tie"
+import "../shared/pool/refs.tie"
+import "./codec.tie"
+import "../../ir/ir.tie"
+import "../../ir/ir_meta.tie"
+import "../../ir/ir_blkattr.tie"
+import "../../support/interner.tie"
+
+namespace tieir_unit;
+
+// 重建 IR 本体（段 5）：函数表、块表、指令表与操作数段。
+// 返回 0 成功 / -1 失败（err_msg 取原因）。依赖 read_head 已建好的池重映射。
+func read_irbody(t: table<i64>) -> i64 {
+    // ---- 段 5：IR 主体 ----
+    if !tieir_rd_sec_head(t, SEC_IRBODY) {
+        return -1
+    }
+    // 函数表
+    var fn_n = tieir_rd_i64(t)
+    if tieir_err != "" {
+        return -1
+    }
+    if fn_n < 0 || fn_n > 1000000 {
+        tieir_set_err("tieir 函数数非法（" + to_string(fn_n) + "）")
+        return -1
+    }
+    var fi2: i64 = 0
+    // 文件布局 = 原模块交错序（每函数 [参数][指令操作数]），
+    // fpo/ops_off 是原布局位置——**不能**与重建自然偏移（函数表先建 → 参数
+    // 0..P-1 连续）比对。原布局一致性改由指令段的函数边界 fpo 连续性校验
+    //（见下方 inst 循环）；此处仅记录 + 基础边界检查。
+    var fpos = table_new_i64()
+    var fpcs = table_new_i64()
+    while fi2 < fn_n {
+        var fnm = tieir_rd_i64(t)
+        var frt = tieir_rd_i64(t)
+        var fpo = tieir_rd_i64(t)
+        var fpc = tieir_rd_i64(t)
+        var fen = tieir_rd_i64(t)
+        var fit = tieir_rd_i64(t)
+        var fex = tieir_rd_i64(t)
+        if tieir_err != "" {
+            return -1
+        }
+        if fpc < 0 || fpc > 10000 {
+            tieir_set_err("tieir 函数参数数非法（" + to_string(fpc) + "）")
+            return -1
+        }
+        if fpo < 0 {
+            tieir_set_err("tieir 函数参数段偏移非法（函数 " + to_string(fi2) + "）")
+            return -1
+        }
+        if fi2 == 0 && fpo != 0 {
+            tieir_set_err("tieir 首函数参数段偏移非 0")
+            return -1
+        }
+        var ptys = table_new_i64()
+        var pk2: i64 = 0
+        while pk2 < fpc {
+            var pt = tieir_rd_i64(t)
+            if tieir_err != "" {
+                return -1
+            }
+            table_push(ptys, pt)
+            pk2 = pk2 + 1
+        }
+        var fid = ir.new_func(pool_remap_id(tieir_pool_remap, fnm), frt, ptys)
+        ir.func_export_set(fid, fex)
+        // 入口块在块表重建后校验（此处记录期望值，用哨兵 -1 占位）
+        //（ir_meta 无函数入口槽，校验放块表重建后：块表 func 列一致性）
+        table_push(fpos, fpo)
+        table_push(fpcs, fpc)
+        fi2 = fi2 + 1
+    }
+    // 块表
+    var blk_n = tieir_rd_i64(t)
+    if tieir_err != "" {
+        return -1
+    }
+    if blk_n < 0 || blk_n > 1000000 {
+        tieir_set_err("tieir 块数非法（" + to_string(blk_n) + "）")
+        return -1
+    }
+    // 序列化的块区间暂存（指令重建后统一校验——重建时块先于指令创建，
+    // new_block 的 start/end 初始为 0，须等 new_inst 填充后再比对）
+    var blk_starts = table_new_i64()
+    var blk_ends = table_new_i64()
+    var bfunc = table_new_i64()
+    var bi2: i64 = 0
+    while bi2 < blk_n {
+        var bfn = tieir_rd_i64(t)
+        var bnm = tieir_rd_i64(t)
+        var bst = tieir_rd_i64(t)
+        var ben = tieir_rd_i64(t)
+        if tieir_err != "" {
+            return -1
+        }
+        if bfn < 0 || bfn >= fn_n {
+            tieir_set_err("tieir 块所属函数越界（块 " + to_string(bi2) + " → 函数 " + to_string(bfn) + "）")
+            return -1
+        }
+        table_push(bfunc, bfn)
+        var bid = ir.new_block(bfn, pool_remap_id(tieir_pool_remap, bnm))
+        table_push(blk_starts, bst)
+        table_push(blk_ends, ben)
+        bi2 = bi2 + 1
+    }
+    // 指令表（操作数交织：值 + kind）。
+    // 值空间重映射：文件值 id = 原模块交错创建序（函数边界处
+    // 参数领号、结果随指令领号）；重建模块函数表先建 → 参数 0..P-1、结果
+    // P.. 顺序领号。remap[原 id] = 重建 id；文件内部一致性由
+    // ①结果值连续性（ivl == next_orig）②函数边界 fpo 连续性 双校验保证。
+    var ins_n = tieir_rd_i64(t)
+    if tieir_err != "" {
+        return -1
+    }
+    if ins_n < 0 || ins_n > 10000000 {
+        tieir_set_err("tieir 指令数非法（" + to_string(ins_n) + "）")
+        return -1
+    }
+    // 累计参数基址（重建参数 id = cum_params[k] + j）
+    var cum_params = table_new_i64()
+    var p_total: i64 = 0
+    var ci: i64 = 0
+    while ci < fn_n {
+        table_push(cum_params, p_total)
+        p_total = p_total + fpcs[ci]
+        ci = ci + 1
+    }
+    var remap = table_new_i64()
+    var remap_n: i64 = 0
+    var next_orig: i64 = 0
+    var alloc_fns: i64 = 0
+    var result_ord: i64 = 0
+    var cur_fn: i64 = -1
+    var expected_fpo: i64 = 0
+    var fops_accum: i64 = 0
+    if fn_n > 0 {
+        expected_fpo = fpos[0]
+    }
+    var ii2: i64 = 0
+    while ii2 < ins_n {
+        var owner = tieir_rd_i64(t)
+        var iop = tieir_rd_i64(t)
+        var ity = tieir_rd_i64(t)
+        var ivl = tieir_rd_i64(t)
+        var iof = tieir_rd_i64(t)
+        var icn = tieir_rd_i64(t)
+        if tieir_err != "" {
+            return -1
+        }
+        if icn < 0 || icn > 100000 {
+            tieir_set_err("tieir 指令操作数个数非法（指令 " + to_string(ii2) + "）")
+            return -1
+        }
+        if owner < 0 || owner >= blk_n {
+            tieir_set_err("tieir 指令所属块越界（指令 " + to_string(ii2) + " → 块 " + to_string(owner) + "）")
+            return -1
+        }
+        var k = bfunc[owner]
+        if k < cur_fn {
+            tieir_set_err("tieir 指令所属函数乱序（指令 " + to_string(ii2) + "）")
+            return -1
+        }
+        if k > cur_fn {
+            // 收尾当前函数（fpo 连续性）+ 跳过空函数 + 进入函数 k
+            if cur_fn >= 0 {
+                expected_fpo = expected_fpo + fpcs[cur_fn] + fops_accum
+            }
+            var m = cur_fn + 1
+            while m < k {
+                expected_fpo = expected_fpo + fpcs[m]
+                m = m + 1
+            }
+            if fpos[k] != expected_fpo {
+                tieir_set_err("tieir 函数参数段偏移不连续（函数 " + to_string(k) + "）")
+                return -1
+            }
+            // 原值空间：函数 cur_fn+1..k 的参数在各自边界领号
+            var m2 = cur_fn + 1
+            while m2 <= k {
+                var j2: i64 = 0
+                while j2 < fpcs[m2] {
+                    var oid = next_orig + j2
+                    while remap_n <= oid {
+                        table_push(remap, 0 - 1)
+                        remap_n = remap_n + 1
+                    }
+                    remap[oid] = cum_params[m2] + j2
+                    j2 = j2 + 1
+                }
+                next_orig = next_orig + fpcs[m2]
+                m2 = m2 + 1
+            }
+            alloc_fns = k + 1
+            cur_fn = k
+            fops_accum = 0
+        }
+        fops_accum = fops_accum + icn
+        // 结果值：文件 ivl 必须 == next_orig（原空间结果按序领号）
+        var expect_rebuilt: i64 = 0 - 1
+        if ivl >= 0 {
+            if ivl != next_orig {
+                tieir_set_err("tieir 指令结果值非连续（指令 " + to_string(ii2) + " 文件 " + to_string(ivl) + " 期望 " + to_string(next_orig) + "）")
+                return -1
+            }
+            expect_rebuilt = p_total + result_ord
+            result_ord = result_ord + 1
+            next_orig = next_orig + 1
+            while remap_n <= ivl {
+                table_push(remap, 0 - 1)
+                remap_n = remap_n + 1
+            }
+            remap[ivl] = expect_rebuilt
+        }
+        var iid = ir.new_inst(owner, iop, ity)
+        if ivl >= 0 && ir.ins_val(iid) != expect_rebuilt {
+            tieir_set_err("tieir 指令结果值重建不一致（指令 " + to_string(ii2) + "）")
+            return -1
+        }
+        var ok2: i64 = 0
+        while ok2 < icn {
+            var ov = tieir_rd_i64(t)
+            var okd = tieir_rd_i64(t)
+            if tieir_err != "" {
+                return -1
+            }
+            // 池载荷判定：唯一实现见 tieir_shared::pool_slot（Q1）。这里曾手抄
+            // 一份 5 项清单（漏 63 const_global / 65 inline_asm），导致这两个
+            // opcode 的池 id 被当值 id 重映射、符号名静默错位。
+            var pool_load: i64 = 0
+            if tieir_shared::pool_slot(iop, okd, ok2) {
+                pool_load = 1
+            }
+            if pool_load == 1 {
+                ov = pool_remap_id(tieir_pool_remap, ov)
+            } else {
+                // kind 0 = SSA 值（重映射）；kind 1 = 块（重建索引与文件一致，透传）
+                if okd == 0 {
+                    if ov < 0 || ov >= remap_n {
+                        tieir_set_err("tieir 值操作数越界（指令 " + to_string(ii2) + " 值 " + to_string(ov) + "）")
+                        return -1
+                    }
+                    if remap[ov] < 0 {
+                        tieir_set_err("tieir 值操作数引用未定义（指令 " + to_string(ii2) + " 值 " + to_string(ov) + "）")
+                        return -1
+                    }
+                    ov = remap[ov]
+                }
+            }
+            ir.add_operand(iid, ov, okd)
+            ok2 = ok2 + 1
+        }
+        if ir.ins_ops_cnt(iid) != icn {
+            tieir_set_err("tieir 指令操作数个数不一致（指令 " + to_string(ii2) + "）")
+            return -1
+        }
+        ii2 = ii2 + 1
+    }
+    // 尾部无指令函数的参数（原空间收尾分配；重建侧已在函数表建好）
+    while alloc_fns < fn_n {
+        var j3: i64 = 0
+        while j3 < fpcs[alloc_fns] {
+            var oid2 = next_orig + j3
+            while remap_n <= oid2 {
+                table_push(remap, 0 - 1)
+                remap_n = remap_n + 1
+            }
+            remap[oid2] = cum_params[alloc_fns] + j3
+            j3 = j3 + 1
+        }
+        next_orig = next_orig + fpcs[alloc_fns]
+        alloc_fns = alloc_fns + 1
+    }
+    // 指令重建完成后：校验块区间与序列化值一致（roundtrip 一致性关键项）
+    var bj2: i64 = 0
+    while bj2 < ir.block_count() {
+        if ir.block_start(bj2) != blk_starts[bj2] || ir.block_end(bj2) != blk_ends[bj2] {
+            tieir_set_err("tieir 块指令段不一致（块 " + to_string(bj2) + "）")
+            return -1
+        }
+        bj2 = bj2 + 1
+    }
+    tieir_pos = tieir_sec_end
+    return 0
+}

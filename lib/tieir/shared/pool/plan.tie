@@ -1,0 +1,97 @@
+type tie<class>
+// lib/tieir/shared/pool/plan.tie —— 池保序压缩映射（片段池过滤的规划与执行）
+// ============================================================
+// 职责：把「进程内 interner 全池」压缩为「片段实际引用的子集」，且**保持原
+// 相对顺序**（保序压缩：新 id 按旧 id 升序重新编号）。
+//
+// 为什么必须压缩：片段池是全池的引用过滤，不是全量快照。两函数最小程序的全量
+// .tir 是 864957 字节、段 5 IR 主体占 94.4%；单函数片段只有 1125 字节，其中
+// 字符串池占 51.2%。片段若带全池，切片缓存就失去意义（体积与全量同量级）。
+//
+// 为什么必须保序：装配侧（slice.read → asm）按片段池下标读回，新 id 必须
+// 与写出顺序严格一致；乱序会让「下标 → 名字」错位成**静默错误数据**。
+//
+// # 三段式（对应三个 pub 函数）
+//   plan_new(n)           新建标记表（全 0，长度 = 池大小）+ 空映射
+//   plan_mark(...)        收集期：标记被引用的池 id（越界/负 = 响亮失败）
+//   plan_build(...)       收尾期：按升序压出新 id 表（未引用 = -1）
+//   plan_write(...)       写出期：id 经映射写入，越界/未标记 = 响亮失败
+//
+// plan_write 的「未标记即报错」是本次缺陷防线的一半：判据（refs.pool_slot）
+// 漏项时槽位不进标记流程 → 收尾得到 -1 → 写出期响亮中止，而不是静默错名。
+
+import "../codec.tie"
+import "../../slice/codec.tie"
+
+namespace tieir_shared;
+
+// 新建池标记表：长度 = n（池大小），全 0（0 = 未引用，1 = 已引用）。
+pub func plan_new(n: i64) -> table<i64> {
+    var used: table<i64> = table_new_i64()
+    var i: i64 = 0
+    while i < n {
+        table_push(used, 0)
+        i = i + 1
+    }
+    return used
+}
+
+// 标记一个被引用的池 id。合法 id 置 used[id] = 1；越界/负 id 记错误返回 0
+//（防御：kind 3 / 池载荷操作数①必须携带合法池 id，否则响亮失败）。
+// used 须 ref 传参（tie 表按值传参——值语义下标记写进副本即丢失）。
+pub func plan_mark(used: ref table<i64>, id: i64) -> i64 {
+    if id < 0 || id >= len(used) {
+        tieir_set_err("片段池引用越界（池 id " + to_string(id) + "）")
+        return 0
+    }
+    used[id] = 1
+    return 1
+}
+
+// 按标记表压出保序映射：pmap[旧 id] = 新 id（未引用 = -1）。
+// 新 id 严格按旧 id 升序分配，故「新 id → 旧 id」也是单调表。
+pub func plan_build(used: table<i64>) -> table<i64> {
+    var pmap: table<i64> = table_new_i64()
+    var next_new: i64 = 0
+    var i: i64 = 0
+    var n = len(used)
+    while i < n {
+        if used[i] == 1 {
+            table_push(pmap, next_new)
+            next_new = next_new + 1
+        } else {
+            table_push(pmap, 0 - 1)
+        }
+        i = i + 1
+    }
+    return pmap
+}
+
+// pmap 中有效项数（= 片段池大小）。
+pub func plan_count(pmap: table<i64>) -> i64 {
+    var c: i64 = 0
+    var i: i64 = 0
+    var n = len(pmap)
+    while i < n {
+        if pmap[i] >= 0 {
+            c = c + 1
+        }
+        i = i + 1
+    }
+    return c
+}
+
+// 池 id 重映射写入（写出期）：id 经 pmap 映射后写 u32 v3；越界/未标记
+// 记错误返回 0（调用方立即中止写入——不允许静默错位）。
+pub func plan_write(t: ref table<i64>, pmap: table<i64>, id: i64) -> i64 {
+    if id < 0 || id >= len(pmap) {
+        tieir_set_err("片段池引用越界（池 id " + to_string(id) + "）")
+        return 0
+    }
+    if pmap[id] < 0 {
+        tieir_set_err("片段池引用未标记（池 id " + to_string(id) + "）")
+        return 0
+    }
+    wr3_u32(t, pmap[id])
+    return 1
+}

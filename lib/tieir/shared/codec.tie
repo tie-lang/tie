@@ -1,0 +1,197 @@
+type tie<class>
+// lib/tieir/shared/codec.tie —— 编码/解码原语与池辅助（文件级，全库可见）
+// ============================================================
+// 本文件全部符号声明在 namespace 之前，是文件级全局：同包各命名空间都能
+// 裸名调用（wr_i64 / rd_i64 / wr_str / rd_str / in_sec / rd_sec_head /
+// pool_str / str_pool / pool_remap_id / set_err / err_msg）。
+//
+// 为什么是文件级而不是某个命名空间：这些原语被写入侧（unit.write、
+// slice.emit）与读出侧（unit.read_*、slice.read）共同使用，两侧分属不同
+// 扁平命名空间。放命名空间里会让四五个文件各自加前缀。文件级共享是 tie
+// 的既定机制（同包内文件级符号跨命名空间可见），用它最贴近原单文件形态。
+//
+// # 编码约定（全量 .tir，段 1-8）
+//   - i64 一律定宽 8 字节大端（(v >> (56-8k)) & 0xFF，回绕式位移重建位模式）；
+//   - 字符串 = 长度(i64) + 逐码点(i64)（char_code 编码 / str_from_code 还原，
+//     支持任意 Unicode；字符串池 id 为进程内句柄，序列化必须还原文本——见
+//     lib/support/interner.tie 误用清单）；
+//   - 每段 = 段号(i64) + 段体字节数(i64) + 段体；反序列化按段号顺序严格校验；
+//   - 值 id/偏移列（params_off/ops_off）**序列化写入、反序列化校验**——重建时
+//     按「参数先于指令」的创建顺序自然复现（new_func 领参数值、new_inst 领
+//     结果值，单调递增），偏移一致性是 roundtrip 校验项而非重建依赖。
+//
+// # 校验
+//   - 魔数/版本不匹配、段号乱序、段体越界、列长不匹配（如符号表六列行数
+//     不一致）、字符串长度越界 → 报错返回 -1（安装/加载失败安全底线）。
+//
+// 注意：本文件**不声明** namespace——声明了就会把上面的函数圈进命名空间。
+// 片段格式（v3 紧凑形态）的 u32 小端族在 slice/codec.tie，前缀 wr3_/rd3_
+// 以区分宽度语义。
+
+import "../shared/layout.tie"
+import "../../ir/ir_meta.tie"
+import "../../ir/ir_blkattr.tie"
+import "../../support/interner.tie"
+import "/std/bytes.tie"
+
+// ---------- 错误 ----------
+// 名字带 tieir_ 前缀：set_err 太通用，同编译单元里 putil/lexscan/toml 各有
+// 一个不同签名的 set_err，文件级 pub 会撞名（实测编译到 driver 时报
+// "期望 1 个参数；实际 3 个"）。
+
+// 设置错误消息（内部用）。
+pub func tieir_set_err(msg: string) {
+    tieir_err = msg
+}
+
+// 读取最近错误消息（空 = 上次操作成功）。
+pub func err_msg() -> string {
+    return tieir_err
+}
+
+// ---------- 编码原语 ----------
+
+// 写一个 i64（8 字节大端）到输出字节表（高字节在前，与 rd_i64 对称）。
+pub func tieir_wr_i64(t: ref table<i64>, v: i64) {
+    var k: i64 = 0
+    while k < 8 {
+        var shift: i64 = 56 - k * 8
+        var b = (v >> shift) & 255
+        table_push(t, b)
+        k = k + 1
+    }
+}
+
+// 写字符串：长度 + 逐码点。
+pub func tieir_wr_str(t: ref table<i64>, s: string) {
+    var n = str_len(s)
+    tieir_wr_i64(t, n)
+    var i: i64 = 0
+    while i < n {
+        tieir_wr_i64(t, char_code(str_char(s, i)))
+        i = i + 1
+    }
+}
+
+// 写段头（段号 + 段体字节数），返回段体起始下标（调用方写完后回填长度）。
+// 返回 -1 表示内部错误（不应发生，防御）。
+pub func tieir_wr_sec_head(t: ref table<i64>, sec: i64) -> i64 {
+    tieir_wr_i64(t, sec)
+    var len_pos = len(t)
+    tieir_wr_i64(t, 0)   // 占位长度（8 字节）
+    return len_pos
+}
+
+// 回填段体长度：段头长度槽（len_pos）← 从段体起点到当前末尾的字节数。
+pub func tieir_wr_sec_end(t: ref table<i64>, len_pos: i64, body_start: i64) {
+    var n = len(t)
+    var body_len = n - body_start
+    // 回写 8 字节大端长度到 len_pos 起的 8 个槽（高字节在前，同 wr_i64）
+    var k: i64 = 0
+    while k < 8 {
+        var shift: i64 = 56 - k * 8
+        var b = (body_len >> shift) & 255
+        t[len_pos + k] = b
+        k = k + 1
+    }
+}
+
+// ---------- 解码原语（tieir_pos 游标推进） ----------
+
+// 读一个 i64（8 字节大端）；越界返回 0 并记错误。
+pub func tieir_rd_i64(t: table<i64>) -> i64 {
+    var n = len(t)
+    if tieir_pos + 8 > n {
+        tieir_set_err("tieir 数据截断（读取 i64 越界）")
+        return 0
+    }
+    var v: i64 = 0
+    var k: i64 = 0
+    while k < 8 {
+        var b = t[tieir_pos + k]
+        // 字节须在 0..255（防御伪造数据）
+        if b < 0 || b > 255 {
+            tieir_set_err("tieir 字节越界（" + to_string(b) + "）")
+            return 0
+        }
+        v = (v << 8) | b
+        k = k + 1
+    }
+    tieir_pos = tieir_pos + 8
+    return v
+}
+
+// 读字符串（长度 + 逐码点）；越界返回空串并记错误。
+pub func tieir_rd_str(t: table<i64>) -> string {
+    var n = tieir_rd_i64(t)
+    if tieir_err != "" {
+        return ""
+    }
+    if n < 0 || n > 1000000 {
+        tieir_set_err("tieir 字符串长度非法（" + to_string(n) + "）")
+        return ""
+    }
+    var out: string = ""
+    var i: i64 = 0
+    while i < n {
+        var cp = tieir_rd_i64(t)
+        if tieir_err != "" {
+            return ""
+        }
+        // 码点合法性：0..0x10FFFF 且非代理区（str_from_code 校验，此处预判）
+        if cp < 0 || cp > 1114111 {
+            tieir_set_err("tieir 码点非法（" + to_string(cp) + "）")
+            return ""
+        }
+        out = out + str_from_code(cp)
+        i = i + 1
+    }
+    return out
+}
+
+// 检查当前游标是否仍在段体内（越界则报错返回 false）。
+pub func tieir_in_sec() -> bool {
+    if tieir_pos > tieir_sec_end {
+        tieir_set_err("tieir 段体越界")
+        return false
+    }
+    return true
+}
+
+// 读段头：校验段号 = 期望值，记录段体边界；返回 true。
+// 段体边界 = 当前游标 + 段体字节数（只允许读到该位置）。
+pub func tieir_rd_sec_head(t: table<i64>, expect_sec: i64) -> bool {
+    var sec = tieir_rd_i64(t)
+    if tieir_err != "" {
+        return false
+    }
+    if sec != expect_sec {
+        tieir_set_err("tieir 段号错误（期望 " + to_string(expect_sec) + " 实际 " + to_string(sec) + "）")
+        return false
+    }
+    var body_len = tieir_rd_i64(t)
+    if tieir_err != "" {
+        return false
+    }
+    if body_len < 0 {
+        tieir_set_err("tieir 段体长度非法（" + to_string(body_len) + "）")
+        return false
+    }
+    tieir_sec_end = tieir_pos + body_len
+    return true
+}
+
+// ---------- 字符串池辅助（池 id 与串的双向映射，重建用） ----------
+
+// 池 id → 串（池外哨兵 -1 返回空串）。
+pub func tieir_pool_str(id: i64) -> string {
+    if id < 0 {
+        return ""
+    }
+    return interner.name_str(id)
+}
+
+// 串 → 池 id（登记并返回；内部约定不登记空串——池中已有则返回原 id）。
+pub func tieir_str_pool(s: string) -> i64 {
+    return interner.intern(s)
+}

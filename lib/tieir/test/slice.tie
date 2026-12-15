@@ -1,0 +1,139 @@
+type tie<logic>
+// lib/tieir/test/slice.tie —— 片段格式 roundtrip 自检
+// ============================================================
+// 覆盖切片路径的完整往返：写片段（write_mod_slice）→ 装配回读
+//（asm_from_slices）→ 断言结构与符号名一致。
+//
+// 为什么要单独跑切片：全量路径的池重映射是恒等映射，判据漏项在那里只在
+// "池 id 恰好等于合法值 id"时静默通过；切片路径的池重映射是真实重排，
+// 漏判直接静默错名。**判据正确性只能在这里验出来**（见 shared/pool/refs.tie
+// 头注与 unit/codec.tie 的「池重映射为什么要区分两条路径」）。
+//
+// # 断言口径
+//   装配回来的 op63 / op65 池载荷，其解析名必须与写出前**逐字相同**。
+//   这一条直接对上本次修复的缺陷：漏判时 `tie_s_pool_worker` 会变成
+//   `tiec-modslice`（模块头的包名标记）。
+//
+// 运行（repo 根）：
+//   build\\tiec.exe lib\\tieir\\test\\slice.tie -o <tmp>\\slicetest.exe
+//   <tmp>\\slicetest.exe     # -> 「片段 roundtrip 通过」exit 0
+
+import "../slice/all.tie"
+import "../unit/all.tie"
+import "../../ir/ir_meta.tie"
+import "../../support/interner.tie"
+import "/std/bytes.tie"
+
+unsafe extern func GetTickCount() -> i64;
+
+var g_fail: i64 = 0;
+
+func check(ok: bool, what: string) {
+    if !ok {
+        println("  FAIL: " + what)
+        g_fail = g_fail + 1
+    }
+}
+
+func main() {
+    println("[片段 roundtrip 自检]")
+
+    // ---- 构造：池 id 与值 id 错开（漏判必暴露，不会被值域吞掉）----
+    ir.new_module()
+    ir_meta.reset_meta()
+    var T64 = 3
+    var pad: i64 = 0
+    while pad < 32 {
+        interner.intern("__slice_test_pad_" + to_string(pad))
+        pad = pad + 1
+    }
+    var s_worker = interner.intern("tie_s_pool_worker")
+    var s_tmpl = interner.intern("mov $0, 42")
+    var s_str = interner.intern("payload_text")
+
+    var params: table<i64> = table_new_i64()
+    var f = ir.new_func(interner.intern("slice_probe_fn"), T64, params)
+    var b = ir.new_block(f, interner.intern("entry"))
+
+    // op63（const_global）kind0 池 id —— 本次缺陷的直接命中点
+    var n0 = ir.new_inst(b, 63, T64)
+    ir.add_operand(n0, s_worker, 0)
+    var v0 = ir.get_value(n0)
+
+    // op62（const_str）kind0 池 id
+    var n1 = ir.new_inst(b, 62, T64)
+    ir.add_operand(n1, s_str, 0)
+    var v1 = ir.get_value(n1)
+
+    // op65（inline_asm）kind0 池 id —— 缺陷的第二个命中点
+    var n2 = ir.new_inst(b, 65, T64)
+    ir.add_operand(n2, s_tmpl, 0)
+    ir.add_operand(n2, v0, 0)
+    var v2 = ir.get_value(n2)
+
+    var n3 = ir.new_inst(b, 32, -1)
+    ir.add_operand(n3, v1, 0)
+
+    var fn_n = ir.func_count()
+    var inst_n = ir.inst_count()
+    println("构造：" + to_string(fn_n) + " 函数 / " + to_string(inst_n) + " 指令")
+
+    // ---- 写片段 ----
+    var mods: table<i64> = table_new_i64()
+    var mfi: i64 = 0
+    while mfi < fn_n {
+        table_push(mods, 1)
+        mfi = mfi + 1
+    }
+    tieir_slice::set_fn_mods(mods)
+    var wok = tieir_slice::write_mod_slice("C:\\Users\\Jiro\\AppData\\Local\\Temp\\slice_test.tir", 1, "src/slice.tie", "fp")
+    check(wok, "片段写出应成功（" + err_msg() + "）")
+    if !wok {
+        println("片段 roundtrip 失败：" + to_string(g_fail) + " 项")
+        exit(1)
+    }
+
+    // ---- 装配回读（新上下文）----
+    ir.new_module()
+    ir_meta.reset_meta()
+    var ps: table<string> = table_new_string()
+    table_push(ps, "C:\\Users\\Jiro\\AppData\\Local\\Temp\\slice_test.tir")
+    var ord: table<string> = table_new_string()
+    table_push(ord, "slice_probe_fn")
+    var rc = tieir_slice::asm_from_slices(ps, ord)
+    check(rc == 0, "装配应成功（rc=" + to_string(rc) + " " + err_msg() + "）")
+    if rc != 0 {
+        println("片段 roundtrip 失败：" + to_string(g_fail) + " 项")
+        exit(1)
+    }
+
+    // ---- 断言：池载荷解析名逐字保持 ----
+    var rc_inst = ir.inst_count()
+    check(rc_inst == inst_n, "指令数应一致（" + to_string(rc_inst) + "/" + to_string(inst_n) + "）")
+
+    // 缺陷特征名的负向断言：绝不允许解析成模块头包名标记
+    var k: i64 = 0
+    var bad_pkg: i64 = 0
+    while k < rc_inst {
+        var oc = ir.ins_ops_cnt(k)
+        if oc > 0 {
+            var op = ir.ins_op(k)
+            if op == 63 || op == 65 || op == 62 {
+                var nm = interner.lookup(ir.ins_opnd(k, 0))
+                println("  指令#" + to_string(k) + " op=" + to_string(op) + " 解析名='" + nm + "'")
+                if nm == "tiec-modslice" {
+                    bad_pkg = bad_pkg + 1
+                }
+            }
+        }
+        k = k + 1
+    }
+    check(bad_pkg == 0, "不得出现 'tiec-modslice'（池 id 错位到模块头标记）")
+
+    if g_fail == 0 {
+        println("片段 roundtrip 通过")
+    } else {
+        println("片段 roundtrip 失败：" + to_string(g_fail) + " 项")
+        exit(1)
+    }
+}

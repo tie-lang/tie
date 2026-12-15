@@ -1,98 +1,116 @@
 type tie<class>
-// lib/ir/tieir_asm_parse.tie —— §5.0 拆解：片段解析侧
+// lib/tieir/slice/read.tie —— 片段装配解析（v3 字节 → 进程内状态表）
 // ============================================================
-// 自 tieir_asm.tie 拆出：
-// asm_parse_slice（v3 片段格式 → 进程内状态表）。全局状态表声明在
-// tieir_asm.tie（同 namespace 共享）。
-import "./ir.tie"
-import "./tieir_fmt_v3.tie"
+// 职责：把单个片段的 v3 字节流解析成装配用的扁平表（函数记录/块记录/指令
+// 记录/操作数段/池重映射）。**不建 IR**——IR 由 slice/replay.tie 统一重放，
+// 因为跨片段的函数调用需要全局可见的完整记录集。
+//
+// # 池载荷判定
+//   走 shared/pool/refs.tie 的唯一判据（Q1）。这里曾手抄一份 5 项清单
+//   （漏 63/65），导致 const_global / inline_asm 的池 id 被当值 id 处理。
+//
+// # 全局名副作用旗标（易踩）
+//   片段池里既有「全局引用」也有「字符串常量」。只按名字比对时，任何内容
+//   恰好等于某个全局名的**字符串**都会被当成"引用了该全局"——实例：编译器
+//   自身源码里有一处字符串文本正是 `g_wsock_init`，装配路径据此置位 wsock
+//   旗标，输出无引用的死全局 `@g_wsock_init`，而全量 irgen 路径不置位
+//   ⇒ 同一输入的 .ll **字节级不可复现**。
+//   故只认 kind == 3（全局引用）操作数，不靠名字猜。
 
-namespace tieir;
+import "../shared/codec.tie"
+import "../shared/layout.tie"
+import "../shared/pool/refs.tie"
+import "./codec.tie"
+import "./state.tie"
+import "../../ir/ir.tie"
+import "../../support/interner.tie"
+
+namespace tieir_slice;
 
 pub func asm_parse_slice(t: table<i64>, m: i64) -> i64 {
     tieir_pos = 5
-    var ver = rd_u32(t)
+    var ver = rd3_u32(t)
     if tieir_err != "" { return -1 }
     if ver != SLICE_VERSION {
-        set_err("asm: 片段版本不兼容（" + to_string(ver) + "，须 " + to_string(SLICE_VERSION) + "；盐 bump 前的旧片段应已整体失效）")
+        tieir_set_err("asm: 片段版本不兼容（" + to_string(ver) + "，须 " + to_string(SLICE_VERSION) + "；盐 bump 前的旧片段应已整体失效）")
         return -1
     }
     // 段 2：模块头（片段自述；转存供重放回 ir_meta）
-    if !rd_sec3_head(t, SEC_HEAD) { return -1 }
-    var h_pkg = rd_str3(t)
+    if !rd3_sec_head(t, SEC_HEAD) { return -1 }
+    var h_pkg = rd3_str(t)
     if tieir_err != "" { return -1 }
-    var h_ver = rd_str3(t)
+    var h_ver = rd3_str(t)
     if tieir_err != "" { return -1 }
-    var h_irver = rd_u32(t)
+    var h_irver = rd3_u32(t)
     if tieir_err != "" { return -1 }
-    var h_cver = rd_str3(t)
+    var h_cver = rd3_str(t)
     if tieir_err != "" { return -1 }
-    var h_topt = rd_u32(t)
+    var h_topt = rd3_u32(t)
     if tieir_err != "" { return -1 }
-    var h_pver = rd_u32(t)
+    var h_pver = rd3_u32(t)
     if tieir_err != "" { return -1 }
-    var h_depc = rd_u32(t)
+    var h_depc = rd3_u32(t)
     if tieir_err != "" { return -1 }
     if h_depc > 100000 {
-        set_err("asm: 片段依赖数非法（" + to_string(h_depc) + "）")
+        tieir_set_err("asm: 片段依赖数非法（" + to_string(h_depc) + "）")
         return -1
     }
-    asm_m_pkg[m] = str_pool(h_pkg)
-    asm_m_ver[m] = str_pool(h_ver)
+    asm_m_pkg[m] = tieir_str_pool(h_pkg)
+    asm_m_ver[m] = tieir_str_pool(h_ver)
     asm_m_irver[m] = h_irver
     asm_m_topt[m] = h_topt
     asm_m_pver[m] = h_pver
-    asm_m_cver[m] = str_pool(h_cver)
+    asm_m_cver[m] = tieir_str_pool(h_cver)
     asm_m_dep_base[m] = len(asm_m_dep)
     var hd: i64 = 0
     while hd < h_depc {
-        var dn = rd_str3(t)
+        var dn = rd3_str(t)
         if tieir_err != "" { return -1 }
-        var dv = rd_str3(t)
+        var dv = rd3_str(t)
         if tieir_err != "" { return -1 }
-        table_push(asm_m_dep, str_pool(dn))
-        table_push(asm_m_dep, str_pool(dv))
+        table_push(asm_m_dep, tieir_str_pool(dn))
+        table_push(asm_m_dep, tieir_str_pool(dv))
         hd = hd + 1
     }
     tieir_pos = tieir_sec_end
     // 段 3：池 → str_pool 全局 intern，记 remap
-    if !rd_sec3_head(t, SEC_STRPOOL) { return -1 }
-    var pn = rd_u32(t)
+    if !rd3_sec_head(t, SEC_STRPOOL) { return -1 }
+    var pn = rd3_u32(t)
     if tieir_err != "" { return -1 }
     if pn > 1000000 {
-        set_err("asm: 片段池大小非法（" + to_string(pn) + "）")
+        tieir_set_err("asm: 片段池大小非法（" + to_string(pn) + "）")
         return -1
     }
     asm_pr_base[m] = len(asm_pr)
     var q: i64 = 0
     while q < pn {
-        var s = rd_str3(t)
+        var s = rd3_str(t)
         if tieir_err != "" { return -1 }
-        table_push(asm_pr, str_pool(s))
+        table_push(asm_pr, tieir_str_pool(s))
         q = q + 1
     }
     asm_pr_base[m + 1] = len(asm_pr)
     tieir_pos = tieir_sec_end
     // 段 4：符号表（转存重放；池 id 就地映射为全局 id）
-    if !rd_sec3_head(t, SEC_SYMTAB) { return -1 }
-    var sn = rd_u32(t)
+    if !rd3_sec_head(t, SEC_SYMTAB) { return -1 }
+    var sn = rd3_u32(t)
     if tieir_err != "" { return -1 }
     if sn > 100000 {
-        set_err("asm: 片段符号表非法（" + to_string(sn) + "）")
+        tieir_set_err("asm: 片段符号表非法（" + to_string(sn) + "）")
         return -1
     }
     asm_sym_base[m] = len(asm_sym)
     var sy: i64 = 0
     while sy < sn {
-        var snm = rd_u32(t)
-        var ssg = rd_u32(t)
-        var skd = rd_u32(t)
-        var svs = rd_u32(t)
-        var sln = rd_u32p1(t)
-        var scl = rd_u32p1(t)
+        var snm = rd3_u32(t)
+        var ssg = rd3_u32(t)
+        var skd = rd3_u32(t)
+        var svs = rd3_u32(t)
+        var sln = rd3_u32p1(t)
+        var scl = rd3_u32p1(t)
         if tieir_err != "" { return -1 }
         if snm >= pn || ssg >= pn {
-            set_err("asm: 片段符号池 id 越界（" + to_string(snm) + "/" + to_string(ssg) + "）")
+            tieir_set_err("asm: 片段符号池 id 越界（" + to_string(snm) + "/" + to_string(ssg) + "）")
             return -1
         }
         table_push(asm_sym, asm_pr[asm_pr_base[m] + snm])
@@ -105,28 +123,28 @@ pub func asm_parse_slice(t: table<i64>, m: i64) -> i64 {
     }
     tieir_pos = tieir_sec_end
     // 段 5：IR 主体转存
-    if !rd_sec3_head(t, SEC_IRBODY) { return -1 }
+    if !rd3_sec_head(t, SEC_IRBODY) { return -1 }
     var f_base = len(asm_f_gname)
     asm_f_base[m] = f_base
-    var fn_n = rd_u32(t)
+    var fn_n = rd3_u32(t)
     if tieir_err != "" { return -1 }
     if fn_n > 100000 {
-        set_err("asm: 片段函数数非法（" + to_string(fn_n) + "）")
+        tieir_set_err("asm: 片段函数数非法（" + to_string(fn_n) + "）")
         return -1
     }
     asm_frag_fn[m] = fn_n
     var fi: i64 = 0
     while fi < fn_n {
-        var fnm = rd_u32(t)
-        var frt = rd_u32p1(t)
-        var fpo = rd_u32(t)   // 片段布局值——重放自然复现，忽略
-        var fpc = rd_u32(t)
-        var fen = rd_u32p1(t) // 入口块——重放自然复现，忽略
-        var fit = rd_u32(t)   // inst_total——重放决定，忽略
-        var fex = rd_u32(t)
+        var fnm = rd3_u32(t)
+        var frt = rd3_u32p1(t)
+        var fpo = rd3_u32(t)   // 片段布局值——重放自然复现，忽略
+        var fpc = rd3_u32(t)
+        var fen = rd3_u32p1(t) // 入口块——重放自然复现，忽略
+        var fit = rd3_u32(t)   // inst_total——重放决定，忽略
+        var fex = rd3_u32(t)
         if tieir_err != "" { return -1 }
         if fnm >= pn {
-            set_err("asm: 片段函数名池 id 越界（" + to_string(fnm) + "）")
+            tieir_set_err("asm: 片段函数名池 id 越界（" + to_string(fnm) + "）")
             return -1
         }
         table_push(asm_f_gname, asm_pr[asm_pr_base[m] + fnm])
@@ -140,7 +158,7 @@ pub func asm_parse_slice(t: table<i64>, m: i64) -> i64 {
         table_push(asm_f_blk_cnt, 0)
         var pk: i64 = 0
         while pk < fpc {
-            var pt = rd_u32p1(t)
+            var pt = rd3_u32p1(t)
             if tieir_err != "" { return -1 }
             table_push(asm_f_pty, pt)
             pk = pk + 1
@@ -150,21 +168,21 @@ pub func asm_parse_slice(t: table<i64>, m: i64) -> i64 {
     // 块表（块表序 = 函数分组连续 → per-fn base 首现即起点，cnt 累计）
     var b_base = len(asm_b_fid)
     asm_b_base[m] = b_base
-    var blk_n = rd_u32(t)
+    var blk_n = rd3_u32(t)
     if tieir_err != "" { return -1 }
     if blk_n > 1000000 {
-        set_err("asm: 片段块数非法（" + to_string(blk_n) + "）")
+        tieir_set_err("asm: 片段块数非法（" + to_string(blk_n) + "）")
         return -1
     }
     var bi: i64 = 0
     while bi < blk_n {
-        var bfn = rd_u32(t)   // 片段内函数 lid
-        var bnm = rd_u32(t)
-        var bst = rd_u32p1(t) // start——重放自然复现，忽略
-        var ben = rd_u32p1(t) // end——重放自然复现，忽略
+        var bfn = rd3_u32(t)   // 片段内函数 lid
+        var bnm = rd3_u32(t)
+        var bst = rd3_u32p1(t) // start——重放自然复现，忽略
+        var ben = rd3_u32p1(t) // end——重放自然复现，忽略
         if tieir_err != "" { return -1 }
         if bfn >= fn_n || bnm >= pn {
-            set_err("asm: 片段块记录越界（fn=" + to_string(bfn) + " nm=" + to_string(bnm) + "）")
+            tieir_set_err("asm: 片段块记录越界（fn=" + to_string(bfn) + " nm=" + to_string(bnm) + "）")
             return -1
         }
         var frec = f_base + bfn
@@ -209,23 +227,23 @@ pub func asm_parse_slice(t: table<i64>, m: i64) -> i64 {
     // 指令表（指令序 = 块序 → 函数分组连续；per-fn base 首现 + cnt 累计）
     var i_base = len(asm_i_op)
     asm_i_base[m] = i_base
-    var ins_n = rd_u32(t)
+    var ins_n = rd3_u32(t)
     if tieir_err != "" { return -1 }
     if ins_n > 10000000 {
-        set_err("asm: 片段指令数非法（" + to_string(ins_n) + "）")
+        tieir_set_err("asm: 片段指令数非法（" + to_string(ins_n) + "）")
         return -1
     }
     var ii: i64 = 0
     while ii < ins_n {
-        var own = rd_u32(t)   // 片段内块 lid
-        var iop = rd_u32(t)
-        var ity = rd_u32p1(t)
-        var ivl = rd_u32p1(t)
-        var iof = rd_u32(t)   // ops_off——重放自然复现，忽略
-        var icn = rd_u32(t)
+        var own = rd3_u32(t)   // 片段内块 lid
+        var iop = rd3_u32(t)
+        var ity = rd3_u32p1(t)
+        var ivl = rd3_u32p1(t)
+        var iof = rd3_u32(t)   // ops_off——重放自然复现，忽略
+        var icn = rd3_u32(t)
         if tieir_err != "" { return -1 }
         if own >= blk_n || icn > 100000 {
-            set_err("asm: 片段指令记录越界（blk=" + to_string(own) + "）")
+            tieir_set_err("asm: 片段指令记录越界（blk=" + to_string(own) + "）")
             return -1
         }
         var brec = b_base + own
@@ -242,28 +260,23 @@ pub func asm_parse_slice(t: table<i64>, m: i64) -> i64 {
         var okk: i64 = 0
         while okk < icn {
             // v3 操作数序 = [kind, payload]；kind 2（立即数）载荷全值域 i64 LE
-            var okd = rd_u32(t)
+            var okd = rd3_u32(t)
             if tieir_err != "" { return -1 }
             var ov: i64 = 0
             if okd == 2 || okd > 3 {
-                ov = rd_i64_le(t)
+                ov = rd3_i64_le(t)
             } else {
-                ov = rd_u32(t)
+                ov = rd3_u32(t)
             }
             if tieir_err != "" { return -1 }
-            // 池载荷判定（与 write_mod_slice/deserialize 对齐）
+            // 池载荷判定（唯一实现见 tieir_shared::pool_slot）
             var is_pool = 0
-            if okd == 3 {
+            if tieir_shared::pool_slot(iop, okd, okk) {
                 is_pool = 1
-            }
-            if okd == 0 && okk == 0 {
-                if iop == 62 || iop == 51 || iop == 35 || iop == 36 || iop == 41 {
-                    is_pool = 1
-                }
             }
             if is_pool == 1 {
                 if ov < 0 || ov >= pn {
-                    set_err("asm: 片段池载荷越界（" + to_string(ov) + "）")
+                    tieir_set_err("asm: 片段池载荷越界（" + to_string(ov) + "）")
                     return -1
                 }
                 var gpid = asm_pr[asm_pr_base[m] + ov]
@@ -285,22 +298,22 @@ pub func asm_parse_slice(t: table<i64>, m: i64) -> i64 {
                 // 字符串常量是 op62，不会混淆。
                 if okd == 3 {
                     if gnm == "s21_sso_pool" || gnm == "s21_sso_off" || gnm == "s21_sso_malloc_cnt" {
-                        asm_flag_sso = true
+                        asm_flag_sso_v = true
                     }
                     if gnm == "g_wsock_init" {
-                        asm_flag_wsock = true
+                        asm_flag_wsock_v = true
                     }
                     if gnm == "tie_panic_jb" || gnm == "tie_panic_active" {
-                        asm_flag_catch = true
+                        asm_flag_catch_v = true
                     }
                 }
                 // str_char 缓存 helper 调用（op 35 载荷）→ sc 段恢复
                 //（sc_enable 同时隐含 sso 段——llvmgen emit 侧强制置位）
                 if iop == 35 && gnm == "tie_sc_off" {
-                    asm_flag_sc = true
+                    asm_flag_sc_v = true
                 }
                 if iop == 35 && gnm == "tie_sl_len" {
-                    asm_flag_sl = true
+                    asm_flag_sl_v = true
                 }
                 // 收口：登记族恢复素材收集（去重）
                 if okd == 3 {
@@ -364,23 +377,23 @@ pub func asm_parse_slice(t: table<i64>, m: i64) -> i64 {
     asm_frag_vtotal = asm_frag_vtotal + cum
     tieir_pos = tieir_sec_end
     // 段 6：导出表（转存重放；池 id 就地映射为全局 id）
-    if !rd_sec3_head(t, SEC_EXPORT) { return -1 }
-    var en = rd_u32(t)
+    if !rd3_sec_head(t, SEC_EXPORT) { return -1 }
+    var en = rd3_u32(t)
     if tieir_err != "" { return -1 }
     if en > 100000 {
-        set_err("asm: 片段导出表非法（" + to_string(en) + "）")
+        tieir_set_err("asm: 片段导出表非法（" + to_string(en) + "）")
         return -1
     }
     asm_exp_base[m] = len(asm_exp)
     var ex: i64 = 0
     while ex < en {
-        var enm = rd_u32(t)
-        var esg = rd_u32(t)
-        var eln = rd_u32p1(t)
-        var ecl = rd_u32p1(t)
+        var enm = rd3_u32(t)
+        var esg = rd3_u32(t)
+        var eln = rd3_u32p1(t)
+        var ecl = rd3_u32p1(t)
         if tieir_err != "" { return -1 }
         if enm >= pn || esg >= pn {
-            set_err("asm: 片段导出池 id 越界（" + to_string(enm) + "/" + to_string(esg) + "）")
+            tieir_set_err("asm: 片段导出池 id 越界（" + to_string(enm) + "/" + to_string(esg) + "）")
             return -1
         }
         table_push(asm_exp, asm_pr[asm_pr_base[m] + enm])
@@ -398,4 +411,5 @@ pub func asm_parse_slice(t: table<i64>, m: i64) -> i64 {
 // order = driver 注入的 g_extra_tops 序函数全名。合成函数（主片段中不匹配
 // order 者）按首/尾分段。填充 asm_seq = [head] + [order 命中] + [tail]。
 // 返回 0 成功；失败 set_err 返回 -1。
+
 

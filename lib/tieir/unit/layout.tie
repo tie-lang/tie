@@ -1,0 +1,37 @@
+type tie<class>
+// lib/tieir/unit/layout.tie —— 全量 .tir 单元格式（v2/v3）布局说明
+// ============================================================
+// 职责：库/包模型。把当前编译单元的 IR 本体（ir.tie 列式表）+ 元信息侧表
+// （ir_meta.tie）序列化为**二进制 .tir 分发格式**（段 1-8），并可反序列化回
+// 内存结构（roundtrip）、输出可读摘要（dump）、计算内容哈希（签名载体）。
+//
+// 本文件只放格式说明与常量别名，不放函数——函数在 unit/codec.tie（原语）、
+// unit/write.tie（序列化）、unit/read_head|read_body|read_tail.tie（反序列化）、
+// unit/semsys.tie（段 8）、unit/dump.tie、unit/hash.tie。
+//
+// # 段布局
+//   段 1 魔数 + 格式版本    "TIEIR" + i64 版本（=3；v2 亦兼容读入）
+//   段 2 模块头             包名/版本/IR 版本/编译器版本/t 档/pass 版本/依赖图
+//   段 3 字符串池           interner 池 0..len 全量（id 即下标，重建后 id 一致）
+//   段 4 符号表             sym_table 各列（name/sig/kind/vis/line/col）
+//   段 5 IR 主体            函数表/块表/指令表/操作数段（列式直写）
+//   段 6 导出表             export_table 各列（name/sig/line/col）
+//   段 7 span 段            inst_span 各列（file/line/col）
+//   段 8 语义符号表         可选段（set_sec8 注入；无注入 = 与 v2 同构）
+//
+// # 与片段格式的关系
+// 段号共用同一编号体系，但**编码形态不同**：全量是 8 字节大端 + 逐码点字符串
+// （shared/codec.tie 的 wr_/rd_ 族），片段是 u32 小端 + UTF-8
+// （slice/codec.tie 的 wr3_/rd3_ 族）。两者靠段 1 的版本字节形态天然区分：
+// 全量读 i64 大端得 2/3，片段读 u32 小端得 3。全量 v3 与片段 v3 只是"版本号
+// 恰好同为 3"，不是同一格式。
+//
+// # 语言边界（同 ir.tie 文件头）
+//   - 本库 import ir_meta（其已 import ir + columnar，树式展开唯一路径）；
+//   - 表参数元素类型静态未知：跨模块只传字符串/标量；模块内局部表可下标；
+//   - && 非短路：边界判断与下标分开（嵌套 if）；
+//   - 无 continue/break/递归；ref table<i64> 写回用变量实参。
+
+import "../shared/layout.tie"
+
+namespace tieir_unit;

@@ -1,13 +1,27 @@
 type tie<class>
-// lib/ir/tieir_asm_replay.tie —— §5.0 拆解：装配重放侧
+// lib/tieir/slice/replay.tie —— 装配序计算与全局单趟重放
 // ============================================================
-// 自 tieir_asm.tie 拆出（同 namespace 跨文件文本内联；铁律 11 单文件 ≤500
-// 行纪律）：asm_build_seq（装配序匹配 + head/extra/tail 四段）与 asm_replay
-// （全局单趟重放，bulk 表 + ops_append/ops_meta_bulk）。全局状态表声明在
-// tieir_asm.tie（同 namespace 共享）。
-import "./ir.tie"
+// 职责：①按调用方给的 order（模块名序）把片段记录排成装配序；
+// ②单趟重放：按装配序 new_func / new_block / new_inst，把记录表真正变成 IR。
+//
+// # 为什么要"先算序再重放"
+// 每个片段只存类型 id 与池 id，不存全局结构；重放时必须保证**被调函数先于
+// 调用者建立**（否则前向引用）。order 由调用方按依赖拓扑给出（driver 的
+// 模块序），重放据此单趟推进。
+//
+// # 性能
+// 名字匹配从 O(order × records) 字符串扫描（driver 实测 ~1100 万次比较）
+// 改为 interner id 直接索引（O(1) 查）。这是装配耗时的主要来源。
 
-namespace tieir;
+import "../shared/codec.tie"
+import "../shared/layout.tie"
+import "./layout.tie"
+import "./state.tie"
+import "../../ir/ir.tie"
+import "../../ir/ir_meta.tie"
+import "../../support/interner.tie"
+
+namespace tieir_slice;
 
 pub func asm_build_seq(order: table<string>) -> i64 {
     var head: table<i64> = table_new_i64()
@@ -274,7 +288,7 @@ pub func asm_replay() -> i64 {
                     // 值操作数：片段值 id + 片段基址 → 全局 vmap 键
                     var key = asm_frag_vbase[fm_i] + ov
                     if ov < 0 || key >= len(asm_vmap) || asm_vmap[key] < 0 {
-                        set_err("asm: 值操作数未登记（v=" + to_string(ov) + "）")
+                        tieir_set_err("asm: 值操作数未登记（v=" + to_string(ov) + "）")
                         return -1
                     }
                     ov = asm_vmap[key]
@@ -282,7 +296,7 @@ pub func asm_replay() -> i64 {
                     if okd == 1 {
                         // 块操作数载荷 = 片段内块 lid，按片段块表基址定位
                         if ov < 0 || asm_b_base[fm_i] + ov >= asm_b_base[fm_i + 1] {
-                            set_err("asm: 块操作数越界（lid=" + to_string(ov) + "）")
+                            tieir_set_err("asm: 块操作数越界（lid=" + to_string(ov) + "）")
                             return -1
                         }
                         ov = asm_b_gid[asm_b_base[fm_i] + ov]
@@ -302,5 +316,6 @@ pub func asm_replay() -> i64 {
 // 返回 0 成功（ir/ir_meta 已就绪）；失败 set_err -1（driver 降级全量）。
 // llvmgen 置位恢复查询（driver 装配成功后据此刻调 sso/wsock/catch_enable——
 // 与 irgen 生成引用时的置位等价；白名单对齐 llvmgen_inst_p1）。
+
 
 
