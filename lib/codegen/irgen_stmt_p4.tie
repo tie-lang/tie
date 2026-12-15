@@ -18,6 +18,11 @@ func cbs_is_self_concat(val: i64, nid: i64) -> bool {
         return false
     }
     var off = sstate.slot_off(val)
+    // 只认**严格二实参**形态：提升只就地追加第二实参，多实参调用一旦被放行，
+    // 其余实参既不求值也不拼接（结果静默少数据）。宁可不提升，也不改写语义。
+    if sstate.nchild(val) != off + 2 {
+        return false
+    }
     var a0 = sstate.child(val, off)
     if a0 < 0 {
         return false
@@ -57,28 +62,36 @@ func cbs_remove(nid: i64) {
     g_cbs_acc = outa
 }
 
-// 私有累积表新建 + 拷贝 t 现有内容（模板：走运行时建表 + 采纳拷贝缓冲）。
+// 私有累积表新建 + 拷贝 t 现有内容（走运行时建表 + 采纳拷贝缓冲）。
+// 字段偏移一律取 rt_abi 常量（运行库 24B 句柄 {len@0,cap@8,fix@16} + 表头
+// {refcount@24,esz@32,lock@40,data@48}）；此前按已废弃的 32B 旧布局手排
+// （len@8/esz@24，实际落在 cap/refcount 上），提升后 len 恒为 0。
+// esz 必须掩掉高位标记（bit62 深表 / bit63 map 哈希 / bit60 池化）才能进尺寸
+// 运算，否则 `lv * eszv` 是天文数字。
 func cbs_copy(t: i64) -> i64 {
     var T64 = types.named(TK_I64)
-    var lv = s21_load(s21_gep(t, 8, true), T64)
-    var eszv = s21_load(s21_gep(t, 24, true), T64)
+    var lv = s21_load(s21_gep(t, RT_TBL_OFF_LEN, true), T64)
+    var eszv = s21_bin(6, t21_esz(t), tig_int_lit(4611686018427387903))
     var buf = s21_raw_alloc_str(s21_bin(2, lv, eszv))
     s21_memcpy_if(buf, t21_data(t), s21_bin(2, lv, eszv))
     return s21_tbl_adopt(eszv, lv, lv, buf)
 }
 
-// 就地追加段 x 到累积表 acc：ensure 扩容（免费旧块）→ memcpy → set_len。
+// 就地追加段 x 到累积表 acc：扩容 → memcpy 到尾部 → 提交新长度。
+// 注：tl_tbl$tbl_ensure 已在锁内把新 data/新 cap 写回句柄，此处只需补 len
+// （把 need 写回 cap 会让下一次 ensure 误判「容量够」，随后的 memcpy 越过真实
+// 缓冲区 → 堆损坏）。
 func cbs_append(acc: i64, x: i64) {
     var T64 = types.named(TK_I64)
-    var la = s21_load(s21_gep(acc, 8, true), T64)
-    var lx = s21_load(s21_gep(x, 8, true), T64)
-    var eszv = s21_load(s21_gep(acc, 24, true), T64)
+    var la = s21_load(s21_gep(acc, RT_TBL_OFF_LEN, true), T64)
+    var lx = s21_load(s21_gep(x, RT_TBL_OFF_LEN, true), T64)
+    var eszv = s21_bin(6, t21_esz(acc), tig_int_lit(4611686018427387903))
     var need = s21_bin(0, la, lx)
     var data_i = tl_i64_2("tl_tbl$tbl_ensure", t21_ptri(acc), need)
     var data_p = t21_intp(data_i)
     var dst = s21_gep(data_p, s21_bin(2, la, eszv), false)
     s21_memcpy_if(dst, t21_data(x), s21_bin(2, lx, eszv))
-    s21_store(s21_gep(acc, 8, true), need, T64)
+    s21_store(s21_gep(acc, RT_TBL_OFF_LEN, true), need, T64)
 }
 
 // 递归收集循环内 `t = byte_concat(t, x)` 自加候选（合法叶 = RHS 第一实参 Var）。
@@ -134,7 +147,10 @@ func cbs_scan(body: i64, cond: i64) -> table<i64> {
         if ok && g_lookup_is_global != 0 {
             ok = false
         }
-        if ok && g_lookup_ty != types.named(TK_STR) && !types.is_table(g_lookup_ty) {
+        // 只提升表：本优化按**表句柄**布局读写累积量，而 string 头不是表句柄。
+        // `concat` 在 std/ext 里有多份表拼接实现（同属表），故表与 string 的
+        // 区分必须按类型做，不能按被调名猜。
+        if ok && !types.is_table(g_lookup_ty) {
             ok = false
         }
         if ok && cbs_find(nid) >= 0 {

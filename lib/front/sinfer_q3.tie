@@ -50,6 +50,15 @@ pub func infer_generic_fn_call(full_name: string, gti: i64, id: i64, args: table
                         rargs[k] = lam_pre
                     }
                 }
+                // 形参是 code ⇒ 实参自动补捕获组（与短闭包同构的上下文消歧）。
+                // 无歧义来源：code 不是值域类型，「把实参求值后传进来」这个
+                // 解释不成立，故此处必是语法树。
+                if pwant == types.named(TK_CODE) {
+                    var cw = try_code_arg(id, sstate.slot_off(id) + k, rargs[k], pwant)
+                    if cw >= 0 {
+                        rargs[k] = cw
+                    }
+                }
             }
         }
         var at = infer_expr(rargs[k])
@@ -494,6 +503,14 @@ pub func infer_method_call(id: i64) -> i64 {
             var lam_m = try_lambda_arg(id, sstate.slot_off(id) + 1 + j, args[j], want_m)
             if lam_m >= 0 {
                 args[j] = lam_m
+            }
+        }
+        // 形参是 code ⇒ 实参自动补捕获组（与上面短闭包同一处、同一理由：
+        // 都是「形参类型唯一确定了实参的构造方式」，故都是无歧义的上下文消歧）。
+        if want_m == types.named(TK_CODE) {
+            var cw_m = try_code_arg(id, sstate.slot_off(id) + 1 + j, args[j], want_m)
+            if cw_m >= 0 {
+                args[j] = cw_m
             }
         }
         var at = infer_expr(args[j])

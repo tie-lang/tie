@@ -4,6 +4,10 @@ import "./sbuiltin_call_gen.tie"
 // ============================================================
 // 只搬函数与紧邻注释；顶层全局 var 与 import 树仍留在 sbuiltin.tie。
 // 顶层函数保持顶层身份（跨 ns 裸调依赖），ns 内函数按上下文包 namespace。
+// 宏体检查上下文（元素 0 = 深度计数；空 = 非宏体）。
+// 声明位置与访问方式的理由见文件末尾 mb_enter/mb_leave 的说明。
+pub var g_macro_ctx: table<i64> = [];
+
 namespace sbuiltin;
 // 内置函数签名检查（参数个数 + 返回类型）
 pub func builtin_call(fn_name: string, args: table<i64>, call_node: i64) -> i64 {
@@ -201,5 +205,25 @@ if fn_name == "table_rscan_lt" { return builtin_call_b_rscan_lt(fn_name, args, c
     if fn_name == "ch_select" { return builtin_call_b_ch_select(fn_name, args, call_node) }
     // 未识别：按用户自定义函数处理（返回 -3 表示不是内置）
     return -3
+}
+
+// ==================== 宏体检查上下文（跨命名空间访问器） ====================
+// 宏体检查期间由 smacro_body 置位/复位；infer_call 据以放行编译期内建。
+//
+// 为什么用「函数 + table」而不是一个 i64 全局：
+//   · 变量：跨命名空间访问**变量**在本文件不可靠——本文件被 sbuiltin.tie 的
+//     **块式** namespace 从内部 import，同名的顶层 i64 全局在此处读到的与定义
+//     处不是同一槽位（实测 smacro_body 写入 1，本文件读到 0，而同文件不同位置
+//     的读数还会漂移）。函数名查找带命名空间补全，没有这个问题。
+//   · table：引用语义，table_push/table_pop 直接作用于同一块底层数据，
+//     不依赖全局槽位绑定（同 g_im_keys/g_gt_keys 的既有用法）。
+pub func mb_enter() -> i64 {
+    table_push(g_macro_ctx, 1)
+    return len(g_macro_ctx)
+}
+
+pub func mb_leave() -> i64 {
+    table_pop(g_macro_ctx)
+    return len(g_macro_ctx)
 }
 

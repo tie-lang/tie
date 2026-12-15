@@ -21,10 +21,10 @@ pub func parse_stmt() -> i64 {
         return -1
     }
     if tag == lex_var {
-        return pstmt.parse_var_decl(0)
+        return pstmt.parse_var_decl_ex(0, parse_code_capture_block)
     }
     if tag == lex_const {
-        return pstmt.parse_var_decl(1)
+        return pstmt.parse_var_decl_ex(1, parse_code_capture_block)
     }
     if tag == lex_if {
         return parse_if()
@@ -226,7 +226,13 @@ pub func parse_deferred_code_blocks() -> i64 {
     while i < putil.defer_code_count() {
         var node = putil.defer_code_node_at(i)
         putil.defer_code_restore(i)
+        // 块体内部是普通语句领域：清期望槽再解析（与 parse_code_capture_block
+        // 同一条规则——期望是位置局部的，不跨层继承）。快照里已无槽位状态，
+        // 故此处清 0、恢复原值即可。
+        var saved_exp = g_expect_code
+        g_expect_code = 0
         var body = parse_block()
+        g_expect_code = saved_exp
         if body < 0 {
             return -1
         }
@@ -420,6 +426,48 @@ pub func parse_if_expr(line: i64, col: i64) -> i64 {
 
 
 // `var name[: Ty] [= expr]` / `const ...`（解构返回 StmtList）
+
+// ==================== code 捕获块 ====================
+// `var c: code = { stmt; ... }` 的块形态。放在本模块是因为它需要
+// parse_stmt，而 parse_stmt 在这里；pstmt（表达式形态所在模块）在
+// 依赖树的下游，看不到本模块。
+//
+// ★ 与表达式形态同一条规则：块内部回到普通语句领域，故解析语句前清掉
+//   期望槽、结束后恢复。否则块内的 `var x: code = (…)` 尚可工作，但块内的
+//   普通 `(a + b)` 会被误当捕获组（期望是位置局部的，不跨层继承）。
+pub func parse_code_capture_block(line: i64, col: i64) -> i64 {
+    if !putil.expect(lex_lbrace, "'{'") {
+        return -1
+    }
+    var saved = g_expect_code
+    g_expect_code = 0
+    var stmts: table<i64> = table_new_i64()
+    while true {
+        if putil.peek_tag() == lex_rbrace {
+            putil.advance()
+            break
+        }
+        if putil.peek_tag() == lex_eof {
+            g_expect_code = saved
+            putil.set_err(line, col, "code 捕获块未闭合：缺少 '}'")
+            return -1
+        }
+        var s = parse_stmt()
+        if s < 0 {
+            g_expect_code = saved
+            return -1
+        }
+        ast.collect_stmt(stmts, s)
+    }
+    g_expect_code = saved
+    var body = ast.new_node(N_STMTLIST, -1, -1, -1, line, col)
+    ast.set_children(body, stmts)
+    var n = ast.new_node(N_CODE_LIT, -1, 1, -1, line, col)
+    var kids: table<i64> = table_new_i64()
+    table_push(kids, body)
+    ast.set_children(n, kids)
+    return n
+}
 
 }
 

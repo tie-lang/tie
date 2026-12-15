@@ -33,10 +33,48 @@ func parse_primary() -> i64 {
         // `asm!("template", in(reg) expr, out(reg) expr)` 内联汇编
         return parse_asm_expr(line, col)
     }
-    // 准引用字面量：`` `(expr) ``（表达式形式，立即解析）或
-    // `` `{ stmts } ``（块形式，块体延迟解析——与 闭包体同机制）。
+    // `code (表达式)` / `code { 语句块 }`：**显式 code 构造**。
+    //
+    // 为何需要显式形式：裸 `{ ... }` 在实参位与记录字面量 `{ 键: 值 }` 在语法层
+    // 完全同形，解析期无法区分——`take({ var x = 1 })` 会被当作记录字面量而报
+    // 「元素必须是 '键；值'」。类型信息在解析期不可得（tie 支持前向引用，被调
+    // 函数可能在后文），故这一处歧义只能靠**书写者显式标记**消除。
+    //
+    // `code` 作前缀是安全判据：它是保留字（关键字表成员），绝不可能是变量名，
+    // 因此 `code` 后跟 `(` 或 `{` 唯一地表示「构造一个 code 值」，与既有语法
+    // 无任何冲突。这与 `var c: code = …` 的类型标注驱动捕获是**同一个语义的
+    // 两种书写**：标注驱动省字（位置已隐含类型），显式构造则随处可用。
+    if tag == lex_typekw {
+        if putil.peek_lexeme() == "code" {
+            var n1c = putil.peek_n(1)
+            if n1c == lex_lparen || n1c == lex_lbrace {
+                putil.advance()   // code
+                if n1c == lex_lparen {
+                    return parse_code_capture_group()
+                }
+                // 块形态：块体是语句序列，表达式层看不到 parse_stmt，故走
+                // 延迟快照 —— 与 var/return 位置的块捕获同一机制。
+                var bn = ast.new_node(N_CODE_LIT, -1, 1, -1, line, col)
+                var bk: table<i64> = table_new_i64()
+                table_push(bk, -1)   // 待回填
+                ast.set_children(bn, bk)
+                putil.defer_code_push(bn)
+                if !skip_quasi_body() {
+                    return -1
+                }
+                return bn
+            }
+            putil.set_err(line, col, "'code' 构造需要 'code (表达式)' 或 'code { 语句块 }'；仅写 'code' 不是值")
+            return -1
+        }
+    }
+    // 准引用字面量：反引号形式已移除——code 值的构造统一由**类型驱动捕获组**
+    // 承担（`var c: code = (expr)` / `= { stmts }`，见 parse_expr 入口与
+    // pstmt 的 parse_var_decl_ex）。反引号留在词法层仅为给出精确诊断，
+    // 不让旧写法静默通过。
     if tag == lex_backtick {
-        return parse_quasi(line, col)
+        putil.set_err(line, col, "反引号准引用已移除；构造 code 值请用类型标注驱动的捕获组：'var c: code = (表达式)' 或 'var c: code = { 语句; ... }'")
+        return -1
     }
     // 插值表达式：`$x`（宏参数/变量嵌入）或 `$(expr)`（复杂表达式嵌入）。
     // 仅准引用内合法；普通代码出现由语义层对非宏上下文报错。

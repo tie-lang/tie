@@ -305,48 +305,17 @@ func skip_closure_body() -> bool {
     return true
 }
 
-// 准引用字面量：`` ` `` 已消费。两形态：
-//   `` `(expr) ``  表达式形式：立即用 parse_expr 解析（内部可含 $ 插值与
-//                  嵌套准引用），产出 N_CODE_LIT(val=0, children=[expr])。
-//   `` `{ stmts } `` 块形式：登记 N_CODE_LIT(val=1) + 块体 token 流快照
-//                  （putil.defer_code_push），配平跳过块体；块体由
-//                  pstmt_flow.parse_deferred_code_blocks 在 parse_program
-//                  末尾恢复快照、parse_block 解析、回填 children[0]（StmtList）。
-// 准引用内容必须是语法合法的表达式/语句块（宏 model §3.4：构造期检查）。
-func parse_quasi(line: i64, col: i64) -> i64 {
-    putil.advance()   // 反引号
-    var tag = putil.peek_tag()
-    if tag == lex_lparen {
-        putil.advance()
-        var expr = parse_expr()
-        if expr < 0 {
-            return -1
-        }
-        if !putil.expect(lex_rparen, "')'") {
-            return -1
-        }
-        var n = ast.new_node(N_CODE_LIT, -1, 0, -1, line, col)
-        var kids: table<i64> = table_new_i64()
-        table_push(kids, expr)
-        ast.set_children(n, kids)
-        return n
-    }
-    if tag == lex_lbrace {
-        var n = ast.new_node(N_CODE_LIT, -1, 1, -1, line, col)
-        var kids: table<i64> = table_new_i64()
-        table_push(kids, -1)   // 块体待回填（parse_deferred_code_blocks 填入）
-        ast.set_children(n, kids)
-        putil.defer_code_push(n)
-        if !skip_quasi_body() {
-            return -1
-        }
-        return n
-    }
-    putil.set_err(line, col, "准引用必须是 `(表达式)` 或 `{语句块}`，实际是 " + putil.describe(tag))
-    return -1
-}
+// 准引用（反引号）解析已移除：code 值的构造改由**类型驱动捕获组**承担。
+// 反引号仍留在词法 token 表里，只用于在语法层给出精确诊断（见 pexpr_p2
+// parse_primary 的 lex_backtick 分支），不参与任何解析。
+//
+// 块形态捕获的**延迟回填机制**保留下来并被捕获组复用：
+// putil.defer_code_push 登记 N_CODE_LIT(val=1) 占位 + 块体起始快照，
+// pstmt_flow.parse_deferred_code_blocks 在 parse_program 末尾恢复快照、
+// parse_block 解析、回填 children[0]（StmtList）。表达式层看不到 parse_stmt，
+// 故块体只能延迟解析——这条约束与准引用时代完全相同。
 
-// 配平跳过准引用块体 `{ ... }`（与 skip_closure_body 同款；块体由
+// 配平跳过 code 捕获块体 `{ ... }`（与 skip_closure_body 同款；块体由
 // pstmt_flow.parse_deferred_code_blocks 恢复快照后重新解析）。
 func skip_quasi_body() -> bool {
     if !putil.expect(lex_lbrace, "'{'") {

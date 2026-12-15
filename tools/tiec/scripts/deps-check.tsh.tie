@@ -218,7 +218,9 @@ func pad_left(s: string, w: i64) -> string {
 // ---------------------------------------------------------------------------
 // 1. 库编号与共享状态
 // ---------------------------------------------------------------------------
-// 16 个方法库 + core（lib/dispatch.tie 等公共基建，全库可依赖）+ trm / legacy / external 登记位。
+// 库集合与 lib/ 下的一级目录一一对应：目录即库边界，库内可自由依赖，
+// 跨库依赖必须命中白名单。tools/ 下的可执行工具各自成库（拥有 main，
+// 依赖方向只许指向 lib/），故与 lib/* 分开编号。
 
 var L_INTERNER: i64 = 0
 var L_BYTES: i64 = 1
@@ -241,9 +243,32 @@ var L_CORE: i64 = 17
 var L_TRM: i64 = 18
 var L_LEGACY: i64 = 19
 var L_EXTERNAL: i64 = 20
+// 当前树新增：lib/ 下的一级目录（与上面历史编号并存，互不冲突）。
+var L_SUPPORT: i64 = 21
+var L_FRONT: i64 = 22
+var L_CODEGEN: i64 = 23
+var L_COMPILE: i64 = 24
+var L_MACRO: i64 = 25
+var L_INTERP: i64 = 26
+var L_JIT: i64 = 27
+var L_RT: i64 = 28
+// tools/ 下的可执行工具（各自拥有 main，只许依赖 lib/ 与自身）。
+var L_TOOLS_TIEC: i64 = 29
+var L_TOOLS_OTHER: i64 = 30
 
-var LIB_N: i64 = 21
-var GATED_N: i64 = 20
+var LIB_N: i64 = 31
+var GATED_N: i64 = 30
+
+// ==================== 内置库分层守卫 ====================
+// std/ext/rdu/sys 是**语言内置库**（给用户代码，是语言能力的一部分），
+// 与 lib/（编译器内部库）、tools/（tiec 自身源码）是不同性质的三层。
+// 门禁职责：内置库**不得反向依赖**编译器内部（lib/ 与 tools/），
+// 否则内置库就不再能被"只有语言底座"的环境使用，语言能力被编译器绑死。
+// 编译器可以合法 import 内置库（那是外部依赖，只管统计不设限）。
+var g_tielib_dirs = table_new_string()
+var g_tielib_viol = table_new_string()
+var g_tielib_files: i64 = 0
+var g_tielib_lines: i64 = 0
 
 var g_name = table_new_string()
 var g_allow = table_new_i64()
@@ -420,6 +445,16 @@ func init_libs() {
     push_name("trm")
     push_name("legacy")
     push_name("external")
+    push_name("support")
+    push_name("front")
+    push_name("codegen")
+    push_name("compile")
+    push_name("macro")
+    push_name("interp")
+    push_name("jit")
+    push_name("rt")
+    push_name("tools/tiec")
+    push_name("tools/other")
 }
 
 func init_matrix() {
@@ -466,9 +501,166 @@ func init_matrix() {
     }
     allow(L_TRM, L_CORE)
     allow(L_LEGACY, L_CORE)
+
+    // ==================== 当前树（lib/ 一级目录即库）====================
+    // 分层：support → ast/types/diag → ir/lex → parse(front) → sema →
+    //       codegen → backend → compile → tools。
+    // 基础库对所有 lib 库开放（support 是叶子，谁都可用）。
+    var k: i64 = L_SUPPORT
+    while k <= L_RT {
+        allow(k, L_SUPPORT)
+        allow(k, L_INTERNER)
+        allow(k, L_BYTES)
+        allow(k, L_TYPES)
+        // 内置库（/std /ext /sys /rdu）是语言底座，全库可用，不算越界。
+        allow(k, L_EXTERNAL)
+        k = k + 1
+    }
+    // support 自身也允许内置库（它自己就 import /std）。
+    allow(L_SUPPORT, L_EXTERNAL)
+    allow(L_AST, L_EXTERNAL)
+    allow(L_IR, L_EXTERNAL)
+    // ir 读列式存储与名字池：这是 IR 表示的地基，不是"依赖上层"。
+    allow(L_IR, L_COLUMNAR)
+    allow(L_IR, L_INTERNER)
+    // 历史编号的库（types/irgen/llvmgen/passes/tieir/trm…）同样需要内置库。
+    var h: i64 = 0
+    while h <= L_DRIVER {
+        allow(h, L_EXTERNAL)
+        h = h + 1
+    }
+    allow(L_TRM, L_EXTERNAL)
+
+    // support：公共基建（text/import_path/cli/diag 等）。叶子，只许内部依赖。
+    //   已由上面的基础库循环覆盖 interner/bytes/types。
+
+    // ast：AST 池与节点原语，只依赖 interner（节点名池）。
+    allow(L_AST, L_INTERNER)
+
+    // ir：类型系统、IR 表示、passes。依赖 ast（types 读 AST 类型节点）。
+    allow(L_IR, L_AST)
+
+    // diag：诊断码与渲染（被前端、后端、驱动共用）。只依赖 support。
+    allow(L_DIAG, L_SUPPORT)
+    allow(L_DIAG, L_EXTERNAL)
+
+    // front：词法/语法/语义前端（parser + scheck/sinfer/sgen）。
+    allow(L_FRONT, L_AST)
+    allow(L_FRONT, L_IR)
+    allow(L_FRONT, L_DIAG)
+    // 语义检查在宏展开**之后**进行，故前端自然要调宏展开；这是正确方向。
+    allow(L_FRONT, L_MACRO)
+
+    // sema：语义分析状态与注解判员。
+    allow(L_SEMA, L_AST)
+    allow(L_SEMA, L_IR)
+    allow(L_SEMA, L_FRONT)
+    allow(L_SEMA, L_DIAG)
+
+    // codegen：IR 生成（AST → IR）。
+    allow(L_CODEGEN, L_AST)
+    allow(L_CODEGEN, L_IR)
+    allow(L_CODEGEN, L_FRONT)
+    allow(L_CODEGEN, L_SEMA)
+
+    // backend：LLVM 文本发射与工具链。
+    allow(L_LLVMGEN, L_IR)
+    allow(L_LLVMGEN, L_CODEGEN)
+    // 发射器要报诊断（类型/ABI 错配），读诊断码表属正常依赖。
+    allow(L_LLVMGEN, L_DIAG)
+    allow(L_LLVMGEN, L_SUPPORT)
+
+    // compile：进程内编译单元（源码 → LLVM IR），编排前端与后端。
+    allow(L_COMPILE, L_FRONT)
+    allow(L_COMPILE, L_SEMA)
+    allow(L_COMPILE, L_CODEGEN)
+    allow(L_COMPILE, L_IR)
+    allow(L_COMPILE, L_LLVMGEN)
+    allow(L_COMPILE, L_DIAG)
+
+    // macro：宏展开（只依赖 front 的注入接口，不依赖任何执行器）。
+    allow(L_MACRO, L_FRONT)
+    allow(L_MACRO, L_AST)
+    allow(L_MACRO, L_IR)
+    allow(L_MACRO, L_DIAG)
+
+    // interp：树解释器。属于宏执行/REPL 的可选执行器。
+    allow(L_INTERP, L_FRONT)
+    allow(L_INTERP, L_SEMA)
+    allow(L_INTERP, L_IR)
+    allow(L_INTERP, L_AST)
+    allow(L_INTERP, L_DIAG)
+
+    // jit：LLVM-C 会话（只认 IR 文本，不认识源码）。
+    allow(L_JIT, L_IR)
+    allow(L_JIT, L_SUPPORT)
+
+    // rt：运行时静态库源（trm_lite）。不依赖编译器。
+    //   已由基础库循环覆盖。
+
+    // passes：IR 优化 pass（只认 IR）。
+    allow(L_PASSES, L_IR)
+    allow(L_PASSES, L_SUPPORT)
+
+    // ==================== tools（拥有 main，只许向 lib 单向依赖）====================
+    var t: i64 = L_TOOLS_TIEC
+    while t <= L_TOOLS_OTHER {
+        var m: i64 = 0
+        while m <= L_RT {
+            allow(t, m)
+            m = m + 1
+        }
+        allow(t, L_EXTERNAL)
+        allow(t, L_DIAG)
+        t = t + 1
+    }
+    // 工具之间互不依赖（各自独立产物）；tools/tiec 内部自由。
 }
 
 func init_rules() {
+    // ==================== 当前树（权威）====================
+    // lib/<一级目录>/ 即库；目录内自由，跨目录查白名单。
+    // 前缀规则由具体到泛化，顺序即优先级。
+    // 基础原语下沉在 lib/support/ 下的几个文件，按**内容归属**而非物理位置编号：
+    // interner / columnar 是所有库的公共地基，不归 support（否则 ir→基础库
+    // 会被误判成越界）。
+    rule(0, "lib\\support\\interner.tie", L_INTERNER)
+    rule(0, "lib\\support\\interner_test.tie", L_INTERNER)
+    rule(0, "lib\\support\\columnar.tie", L_COLUMNAR)
+    rule(0, "lib\\support\\columnar_test.tie", L_COLUMNAR)
+    rule(1, "lib\\ast\\", L_AST)
+    rule(1, "lib\\backend\\", L_LLVMGEN)
+    rule(1, "lib\\codegen\\", L_CODEGEN)
+    rule(1, "lib\\compile\\", L_COMPILE)
+    rule(1, "lib\\diag\\", L_DIAG)
+    rule(1, "lib\\front\\", L_FRONT)
+    rule(1, "lib\\interp\\", L_INTERP)
+    rule(1, "lib\\ir\\pass\\", L_PASSES)
+    // passes_test 是 IR 的**测试入口**，它 import tieir 仅为做 roundtrip
+    // 断言（把 pass 的结果写出去再读回来核对），与 trm 消费 tieir 同性质：
+    // 测试/消费方依赖，不是 IR 库本体依赖。故单独归类为 L_TIEIR，
+    // 避免造出 ir → tieir 这条会把两个库绑成环的边。
+    rule(0, "lib\\ir\\passes_test.tie", L_TIEIR)
+    rule(1, "lib\\ir\\", L_IR)
+    rule(1, "lib\\jit\\", L_JIT)
+    rule(1, "lib\\macro\\", L_MACRO)
+    rule(1, "lib\\rt\\", L_RT)
+    rule(1, "lib\\sema\\", L_SEMA)
+    rule(1, "lib\\support\\diag\\", L_DIAG)
+    rule(1, "lib\\support\\", L_SUPPORT)
+    // tieir：IR 分发单元与模块片段格式（独立库，只许依赖 L_IR）。
+    // 从 lib/ir/tieir_* 重组而来——原先按 lib\ir\ 归入 L_IR，掩盖了它对
+    // types.tie 的依赖（L_IR → L_TYPES 是合法边，L_TIEIR → L_TYPES 不是）。
+    // 重组后 lib/tieir/slice/asm.tie 仍 import lib/ir/types.tie，而
+    // lib/ir/types.tie 在矩阵里归 L_IR（没有 L_TYPES 的 lib\ir\ 规则），
+    // 故该依赖落在 L_TIEIR → L_IR 白名单内，不越界。
+    rule(1, "lib\\tieir\\", L_TIEIR)
+    // tools：可执行工具。tiec 与其子目录同库；其余工具各自成库。
+    rule(1, "tools\\tiec\\", L_TOOLS_TIEC)
+    rule(1, "tools\\", L_TOOLS_OTHER)
+}
+
+func init_rules_legacy() {
     // 精确规则（先匹配）
     rule(0, "compiler\\lib\\interner.tie", L_INTERNER)
     rule(0, "compiler\\lib\\interner_test.tie", L_INTERNER)
@@ -621,10 +813,12 @@ func handle_import(rel: string, src_lib: i64, rest: string) {
 }
 
 // 扫描根（受 TIE_DEPS_ROOT 控制；分隔符统一为反斜杠，"/" 输入亦接受）
+// 默认扫描 lib/ 与 tools/ 两个子树：前者是库，后者是拥有 main 的可执行工具。
+// 仓库其余目录（tie-spec / tie-bench / tofflib / _local_only …）不属于本门禁。
 func scan_dir() -> string {
     var sub = get_env("TIE_DEPS_ROOT")
     if is_empty(sub) {
-        return g_root + "\\compiler"
+        return g_root
     }
     var norm = to_back(sub)
     while has_suf(norm, "\\") {
@@ -636,44 +830,79 @@ func scan_dir() -> string {
     return g_root + "\\" + norm
 }
 
+// 扫描根列表（默认 lib + tools；TIE_DEPS_ROOT 指定时只有它）
+func scan_roots() -> table<string> {
+    var out: table<string> = table_new_string()
+    var sub = get_env("TIE_DEPS_ROOT")
+    if !is_empty(sub) {
+        table_push(out, scan_dir())
+        return out
+    }
+    table_push(out, g_root + "\\lib")
+    table_push(out, g_root + "\\tools")
+    return out
+}
+
 // 文件清单：规模统计 + 跳过项统计（无逐字符扫描）
 func walk_tree() {
-    var files = walk_dir(scan_dir())
-    var i: i64 = 0
-    while i < len(files) {
-        var full = files[i]
-        var rel = full
-        if has_pre(full, g_root + "\\") {
-            rel = substr(full, str_len(g_root) + 1, str_len(full))
-        }
-        var base = base_of(rel)
-        var sk = skipped(rel, base)
-        if sk >= 0 {
-            bump_skip(sk)
-        } else {
-            var lib = lib_of(rel)
-            if lib < 0 {
-                bump_skip(6)
-                note_unres("未纳入矩阵: " + rel)
+    var roots = scan_roots()
+    var r: i64 = 0
+    while r < len(roots) {
+        var files = walk_dir(roots[r])
+        var i: i64 = 0
+        while i < len(files) {
+            var full = files[i]
+            var rel = full
+            if has_pre(full, g_root + "\\") {
+                rel = substr(full, str_len(g_root) + 1, str_len(full))
+            }
+            var base = base_of(rel)
+            var sk = skipped(rel, base)
+            if sk >= 0 {
+                bump_skip(sk)
             } else {
-                if lib == L_LEGACY {
-                    bump_skip(7)
-                }
-                if g_no_size == 0 {
-                    note_size(lib, rel, count_lines(full))
+                var lib = lib_of(rel)
+                if lib < 0 {
+                    bump_skip(6)
+                    note_unres("未纳入矩阵: " + rel)
                 } else {
-                    note_size(lib, rel, 0)
+                    if lib == L_LEGACY {
+                        bump_skip(7)
+                    }
+                    if g_no_size == 0 {
+                        note_size(lib, rel, count_lines(full))
+                    } else {
+                        note_size(lib, rel, 0)
+                    }
                 }
             }
+            g_scan_n = g_scan_n + 1
+            i = i + 1
         }
-        g_scan_n = g_scan_n + 1
-        i = i + 1
+        r = r + 1
     }
 }
 
-// import 边：一次 findstr /S 取全树 import 行 → 逐行解析（行数小，解释器可承受）
-func scan_imports() {
-    var pat = scan_dir() + "\\*.tie"
+// ---------------------------------------------------------------------------
+// 3.5 内置库分层守卫
+// ---------------------------------------------------------------------------
+// 语言内置库（std/ext/rdu/sys）是**语言能力**，必须能被"只有语言底座、
+// 没有编译器内部设施"的环境完整使用。因此它们不得反向 import
+// `lib/`（编译器内部库）或 `tools/`（tiec 自身源码）。
+//
+// 反例（历史误判高发）：把编译器配置/序列化等基础设施放进 ext/，
+// 或让内置库引用 lib/ 的解析器。一旦发生，内置库与编译器实现绑死，
+// 库就要跟着编译器内部重构而变，语言能力边界随之失真。
+//
+// 编译器**正向**引用内置库是合法的（handle_import 里按外部依赖只统计）。
+
+// 单个内置库文件的反向依赖检查。
+// 用 findstr 的 /S 递归形态（既有 scan_imports 已验证可用），但为了拿到
+// "属于本文件"的行，这里按目录粒度做：先收集该文件所在目录的全部 import 行，
+// 再按文件名前缀过滤。逐文件单点调用不可靠（实测 findstr 单文件模式
+// 带 /R + ^import 时输出为空），故统一走递归 + 过滤。
+func tielib_check_dir(dir: string, root: string) {
+    var pat = root + "\\*.tie"
     var out = exec_output("cmd /c " + g_findstr + " /S /R /C:\"^import \" \"" + pat + "\" 2>nul")
     if is_empty(out) {
         return
@@ -688,12 +917,84 @@ func scan_imports() {
             if has_pre(rel, g_root + "\\") {
                 rel = substr(rel, str_len(g_root) + 1, str_len(rel))
             }
-            var base = base_of(rel)
-            if skipped(rel, base) < 0 {
-                handle_import(rel, lib_of(rel), substr(ln, c + 1, str_len(ln)))
+            var rest = substr(ln, c + 1, str_len(ln))
+            var q1 = sfind(rest, "\"")
+            if q1 >= 0 {
+                var q2 = sfind_from(rest, "\"", q1 + 1)
+                if q2 > q1 {
+                    var tgt = substr(rest, q1 + 1, q2)
+                    // 库根别名（/std/…）是跨内置库引用，合法；只看相对路径。
+                    if !has_pre(tgt, "/") {
+                        var comb = norm_path(dir_of(rel) + "\\" + to_back(tgt))
+                        var bad = false
+                        if has_pre(comb, "lib\\") {
+                            bad = true
+                        }
+                        if has_pre(comb, "tools\\") {
+                            bad = true
+                        }
+                        if bad {
+                            table_push(g_tielib_viol, rel + "  ->  " + comb)
+                        }
+                    }
+                }
             }
         }
         i = i + 1
+    }
+}
+
+// 扫描全部内置库目录：规模统计 + 反向依赖检查。
+// 目录级递归（而非逐文件）——findstr 的 /S 形态是唯一实测可靠的调用方式。
+func scan_tielib() {
+    var i: i64 = 0
+    while i < len(g_tielib_dirs) {
+        var d = g_tielib_dirs[i]
+        var root = g_root + "\\" + d
+        if file_exists(root) {
+            var files = walk_dir(root)
+            var k: i64 = 0
+            while k < len(files) {
+                var full = files[k]
+                if has_suf(full, ".tie") {
+                    g_tielib_files = g_tielib_files + 1
+                    g_tielib_lines = g_tielib_lines + count_lines(full)
+                }
+                k = k + 1
+            }
+            tielib_check_dir(d, root)
+        }
+        i = i + 1
+    }
+}
+
+// import 边：一次 findstr /S 取全树 import 行 → 逐行解析（行数小，解释器可承受）
+func scan_imports() {
+    var roots = scan_roots()
+    var r: i64 = 0
+    while r < len(roots) {
+        var pat = roots[r] + "\\*.tie"
+        var out = exec_output("cmd /c " + g_findstr + " /S /R /C:\"^import \" \"" + pat + "\" 2>nul")
+        if !is_empty(out) {
+            var ls = split_lines(out)
+            var i: i64 = 0
+            while i < len(ls) {
+                var ln = ls[i]
+                var c = sfind(ln, ":import ")
+                if c > 0 {
+                    var rel = substr(ln, 0, c)
+                    if has_pre(rel, g_root + "\\") {
+                        rel = substr(rel, str_len(g_root) + 1, str_len(rel))
+                    }
+                    var base = base_of(rel)
+                    if skipped(rel, base) < 0 {
+                        handle_import(rel, lib_of(rel), substr(ln, c + 1, str_len(ln)))
+                    }
+                }
+                i = i + 1
+            }
+        }
+        r = r + 1
     }
 }
 
@@ -823,6 +1124,22 @@ func show_unres() -> i64 {
     return len(g_unres)
 }
 
+// 内置库分层守卫输出：规模 + 反向依赖违规
+func show_tielib() -> i64 {
+    println("")
+    println("内置库分层守卫（std/ext/rdu/sys 是语言能力，不得依赖编译器内部）:")
+    println("  规模: " + to_string(g_tielib_files) + " 文件 / " + to_string(g_tielib_lines) + " 行")
+    var i: i64 = 0
+    while i < len(g_tielib_viol) {
+        println("  违规反向依赖: " + g_tielib_viol[i])
+        i = i + 1
+    }
+    if len(g_tielib_viol) == 0 {
+        println("  反向依赖: 无（内置库自足）")
+    }
+    return len(g_tielib_viol)
+}
+
 // ---------------------------------------------------------------------------
 // 5. 入口
 // ---------------------------------------------------------------------------
@@ -855,8 +1172,15 @@ func entry() -> i64 {
     init_matrix()
     init_rules()
 
+    // 内置库分层守卫（std/ext/rdu/sys 不得反向依赖 lib/ 与 tools/）
+    table_push(g_tielib_dirs, "std")
+    table_push(g_tielib_dirs, "ext")
+    table_push(g_tielib_dirs, "rdu")
+    table_push(g_tielib_dirs, "sys")
+
     walk_tree()
     scan_imports()
+    scan_tielib()
 
     var sub = get_env("TIE_DEPS_ROOT")
     if !is_empty(sub) {
@@ -869,14 +1193,15 @@ func entry() -> i64 {
     var c = show_cycles()
     show_ext()
     var u = show_unres()
+    var tb = show_tielib()
 
     println("")
     println("===== 结论 =====")
-    var bad: i64 = v + c + u
+    var bad: i64 = v + c + u + tb
     if bad == 0 {
-        println("PASS：依赖矩阵全绿（无越界引用、无跨库环、无悬空 import）")
+        println("PASS：依赖矩阵全绿（无越界引用、无跨库环、无悬空 import、内置库自足）")
     } else {
-        println("FAIL：越界边 " + to_string(v) + " 条 / 环节点 " + to_string(c) + " 个 / 待修记录 " + to_string(u) + " 条")
+        println("FAIL：越界边 " + to_string(v) + " 条 / 环节点 " + to_string(c) + " 个 / 待修记录 " + to_string(u) + " 条 / 内置库反向依赖 " + to_string(tb) + " 条")
     }
     return bad
 }

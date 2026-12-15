@@ -16,6 +16,12 @@ pub func tig_stmt_b_100_VarDecl(id: i64) -> i64 {
             if ty < 0 {
                 return -1
             }
+            // code 类型：编译期是语法结构，运行期以不透明文本承载（ptr 槽，
+            // 与字符串同形）。槽型归一化到 TK_STR，让 load/store/传参/返回
+            // 全部走既有的字符串通道，无需为 code 另造一套槽语义。
+            if ty == types.named(TK_CODE) {
+                ty = types.named(TK_STR)
+            }
             // 宽类型归约：num/text/misc 是宽类型框（对齐 Rust 语义层展开），
             // llvm_ty 无映射（兜底 ptr）——按 init 的实际推断类型定槽型：
             //   num + 整数 → i64；num + 浮点 → f64；text + 字符串 → ptr；
@@ -35,7 +41,7 @@ pub func tig_stmt_b_100_VarDecl(id: i64) -> i64 {
             // 元组/struct → 聚合类型 id（alloca {..} 聚合槽）；
             // 其余默认 i64。
             var it = ast.node_type(init)
-            if it >= 0 && (types.is_table(it) || types.is_map(it) || it == types.named(TK_STR)) {
+            if it >= 0 && (types.is_table(it) || types.is_map(it) || it == types.named(TK_STR) || it == types.named(TK_CODE)) {
                 ty = types.named(TK_STR)
             } else if it == types.named(TK_TRIT) {
                 // trit：i8 槽（compare() 返回 trit 变量——曾落入 is_bool_like

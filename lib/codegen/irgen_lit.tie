@@ -267,3 +267,33 @@ func tig_bool_lit(v: i64) -> i64 {
     ir.add_operand(inst, v, 2)
     return ir.get_value(inst)
 }
+
+// code 捕获组字面量（N_CODE_LIT）→ const_str 指令。
+//
+// code 的运行期表示就是 **AST 协议文本**：这不是本处临时选定的形态，而是宏
+// 子系统既有的唯一表示——宏注册、实参序列化、宏体展开结果全部以协议文本搬运
+// （lib/macro/expand_p1.tie 的 register_macros / expand_one 与
+// lib/interp/code_val.tie 的 gen_code_lit 都归结到 sstate.subtree_protocol）。
+// 因此 `var c: code = (a + b)` 与宏体里写的准引用产生的是**同一种值**，二者可
+// 互相赋值、可互相拼接，无需任何转换层。
+//
+// 捕获组内的代码**不求值**：本函数只发一条 const_str，不进入 tig_expr 遍历
+// 子树。这正是类型驱动捕获的语义——标注写 code 就是要语法树，不要结果；
+// 求值发生在该 code 值被展开成真实代码之后。
+//
+// 块的子节点是一个 StmtList（val=1 形态），表达式形态的子节点是表达式节点
+// （val=0）；两者都直接序列化，无需分支——subtree_protocol 是形态无关的。
+func tig_code_lit(id: i64) -> i64 {
+    var node = sstate.child(id, 0)
+    if node < 0 {
+        sm_err_line = ast.s_line(id)
+        sm_err_col = ast.s_col(id)
+        sm_err_msg = "code 捕获组缺少内容（内部错误：N_CODE_LIT 无子节点）"
+        return -1
+    }
+    var proto = sstate.subtree_protocol(node)
+    var clean = interner.intern(proto)
+    var inst = ir.new_inst(g_cur_block, 62, types.named(TK_I64))  // const_str, i64 结果
+    ir.add_operand(inst, clean, 0)  // OK_VALUE 字符串池 id
+    return ir.get_value(inst)
+}

@@ -1,0 +1,149 @@
+type tie<class>
+// lib/front/smacro_body.tie —— 宏体的正式语义检查
+// ============================================================
+// # 要解决的问题
+// 宏展开 pass（mexpand）在 collect_top **之前**运行，宏定义被 collect_macros
+// 从 g_extra_tops 剔除之后，就再没有任何 pass 会走到它们。后果是宏体成了
+// 语义盲区：同一段代码写在普通函数里会报 E00377 类型不匹配，写在宏体里
+// 编译通过、运行时才现形（或者永远不现形，因为宏体由解释器执行，错误被
+// 捕获成「展开失败」的笼统措辞）。
+//
+// # 做法：当成函数来检查
+// N_MACRO_DEF 的布局照搬 N_FN_DEF（children = [返回类型, 参数..., 体]），
+// 故不另造检查器——登记签名后交给 scheck.check_fn，直接获得全部既有检查：
+// 变量标注与初值类型匹配、未定义变量/函数、表元素、match 穷尽、越界、
+// unsafe 双锁、以及全部告警 pass。
+//
+// # 与普通函数的两处差异
+// 「是否正在检查宏体」由 sbuiltin.g_macro_ctx 承载（非空 = 宏体）：
+//   1. `$x` 插值节点是合法表达式——它的值就是调用点实参的 code 值。
+//      类型推断已直接给 TK_CODE（sinfer_ie_ie1.infer_expr_tag137）。
+//   2. 编译期内建（tokenize/deparse/eval_expr/gensym/eval_code/
+//      compile_error/token_len/token_tag_at/token_lexeme_at）只在宏体可用，
+//      由 sinfer_ret_q2.infer_call 的门控放行；运行期代码调用仍报
+//      「未定义的函数」。
+//
+// # 时机与两趟
+// 入口 check_macro_bodies() 由 mexpand.expand_sstate 在 collect_macros 之后、
+// pool_save 之前调用——宏体此刻仍在 s_* 池里。两趟的原因：先登记全部宏签名
+// 再检查体，否则宏 A 的体调用宏 B（宏体内调用宏很常见）会因 B 未登记而误报
+// 「未定义」。
+//
+// # 副作用（有意为之）
+// 宏名经 reg_fn 进入 fn_keys，于是宏名与同名函数互撞 E00340（重复定义）。
+// 这是正确的：宏名与函数名同属「编译期可调用的名字」空间。但 reg_fn 的
+// def_node 必须传 -1（见 reg_macro_sig 内的说明），否则 check_fn_walk 会
+// 顺着 fn_def_nodes 把宏体再检查一遍，那一遍已离开本上下文。
+//
+// 库归属：本文件属 front 库（与 sstate/scheck 同族），import 宏表读取
+// 宏定义节点。方向 front → macro 由依赖门禁白名单显式放行（宏展开在语义
+// 检查之前，前端调用宏设施是正方向）。
+import "./sstate.tie"
+import "./sbuiltin.tie"
+namespace semantic;
+
+// ==================== 主入口 ====================
+// 检查全部宏体。前置：mexpand.collect_macros 已执行（宏表就绪、宏定义已
+// 从 g_extra_tops 剔除、宏体节点仍在 s_* 池）。返回 0 成功 / -1 失败
+//（错误已写入 sm_err_line/sm_err_col/sm_err_msg）。
+//
+// 声明式宏（N_DECL_MACRO_DEF）**不检查**：它们既无返回类型也无编译期执行
+// ——宏体是纯模板，展开时逐字代换（不表达式求值）。模板里的 `$a`/`$b`
+// 是代换槽而非值，用运行期类型规则套会得到大量假错（`$a = $b` 的槽
+// 没有类型）。声明式宏的正确性由「展开后代码接受正式检查」保证。
+pub func check_macro_bodies() -> i64 {
+    // 进入宏体检查：整个函数期间 g_macro_ctx 非空。
+    //
+    // 为什么覆盖「整个函数」而不是只包住第二趟 check_fn：reg_macro_sig 会调
+    // stype.parse_type_node 解析返回类型，宏体节点此刻已在 s_* 池里、与宏
+    // 定义共享子树，这条路径同样可能触到体内的编译期内建调用。按计数入栈，
+    // 嵌套安全；所有出口（含两处提前 return）都要 mb_leave()。
+    sbuiltin.mb_enter()
+    // 第一趟：登记签名（先登记全部，否则宏 A 的体调用宏 B 会误报未定义）
+    var i: i64 = 0
+    while i < mexpand.macro_count() {
+        if is_decl_macro(i) {
+            i = i + 1
+            continue
+        }
+        if reg_macro_sig(i) < 0 {
+            sbuiltin.mb_leave()
+            return -1
+        }
+        i = i + 1
+    }
+    // 第二趟：逐个检查体
+    i = 0
+    while i < mexpand.macro_count() {
+        if is_decl_macro(i) {
+            i = i + 1
+            continue
+        }
+        var node = mexpand.macro_node_at(i)
+        var name = interner.lookup(mexpand.macro_name_at(i))
+        // 宏体按普通代码检查：体内每条语句走常规规则，只有 `return` 位置
+        // 因返回类型是 code 而要求 code 值——那由 sg_ret 与 return 的类型
+        // 匹配自然完成，不需要额外上下文。
+        var r = scheck.check_fn(node, name)
+        if r < 0 {
+            if str_len(sm_err_msg) == 0 {
+                sm_err_line = s_lines[node]
+                sm_err_col = s_cols[node]
+                sm_err_msg = "宏 '" + name + "' 的体检查失败"
+            }
+            sbuiltin.mb_leave()
+            return -1
+        }
+        i = i + 1
+    }
+    sbuiltin.mb_leave()
+    return 0
+}
+
+// 第 i 个宏是否为声明式宏（模板代换，不做语义检查）。
+func is_decl_macro(i: i64) -> bool {
+    if mexpand.macro_is_decl(i) == 1 {
+        return true
+    }
+    return false
+}
+
+// 登记宏签名（与 scollect.collect_fn 对普通函数的登记同口径）。
+// 宏形参恒为 code（解析期 parse_macro_def 已强制校验），故 p_tys 全 TK_CODE，
+// 无 ref/默认值/变参。返回类型同样是 code（解析期强制）。
+func reg_macro_sig(i: i64) -> i64 {
+    var node = mexpand.macro_node_at(i)
+    var name = interner.lookup(mexpand.macro_name_at(i))
+    // 返回类型：children[0]（宏布局无泛型槽，恒为 0 偏移）
+    var rt_node = sstate.child(node, 0)
+    var ret_ty = stype.parse_type_node(rt_node)
+    if ret_ty < 0 {
+        return -1
+    }
+    var nparams = s_aux[node]
+    var p_tys: table<i64> = table_new_i64()
+    var p_refs: table<i64> = table_new_i64()
+    var p_defs: table<i64> = table_new_i64()
+    var p_vars: table<i64> = table_new_i64()
+    var k: i64 = 0
+    while k < nparams {
+        table_push(p_tys, types.named(TK_CODE))
+        table_push(p_refs, 0)
+        table_push(p_defs, 0)
+        table_push(p_vars, 0)
+        k = k + 1
+    }
+    // is_pub 传 0：宏不进导出面（符号表/动态库边界都看不到它）。
+    // def_node 传 -1 而非 node：reg_fn 会把 (名 → sig, 定义节点) 写进
+    // fn_def_nodes，而 check_fn_walk 的快路径正靠 fn_def_node(full) 定位节点
+    // 再走 check_fn。若登记真实节点，宏体会被**再检查一次**——那一次已离开
+    // 本函数据上下文（g_macro_ctx 为空），体内的 tokenize 等编译期内建会
+    // 被误判成「未定义的函数」。传 -1 则宏名有签名（供体内调用别家宏解析）
+    // 但没有可遍历的定义节点，宏体只在本函数里检查一次。
+    if sstate.reg_fn(name, 0, nparams, nparams, ret_ty, p_tys, p_refs, p_defs, p_vars, 0 - 1) < 0 {
+        sm_err_line = s_lines[node]
+        sm_err_col = s_cols[node]
+        return -1
+    }
+    return 0
+}

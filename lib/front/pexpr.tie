@@ -24,13 +24,98 @@ import "./pexpr_type.tie"
 //   * 嵌套时由保存/恢复自然隔离。
 pub var g_expect_fn_ty: i64 = -1;
 
+// code 期望槽：当前位置**期望一个 code 值**（而非一个要参与运算的表达式）。
+// 置位后，`var` 初始化位/return 位/实参位的 `(` 或 `{` 被解析为**捕获组**，
+// 而不是普通表达式或语句块。
+//
+// 为何要这个槽：`code` 的捕获是**类型驱动**的——同一段 `(1 + 2)`，在
+// `var x: i64 = (1 + 2)` 里是一个求值表达式，在 `var c: code = (1 + 2)` 里是
+// 一棵被捕获的语法树。判据只能是"当前位置期望什么类型"，而期望类型并非总在
+// 同一个语法位置给出：
+//   * `var c: code = …`      —— 标注就在左边，解析期直接可见（无需槽）；
+//   * `return …`（函数返回 code）—— 期望类型在函数签名里，需从上下文取；
+//   * `f(…)`（形参是 code）  —— 期望类型在函数声明里，需查符号表。
+// 后两种在纯语法层不可判定，故用**期望槽**由声明侧显式置位——与 fn 类型槽
+// 完全同构的保存-设置-恢复协议，只在能确定期望类型的那些位置生效，其余位置
+// 槽为 -1，行为一字不变。
+pub var g_expect_code: i64 = 0;
+
 namespace pexpr {
 
 
 // ---------- 表达式优先级链（从低到高）----------
 
+// 捕获组表达式形态：`( expr )` → N_CODE_LIT(val=0, children=[expr])。
+//
+// ★ 关键：进入组内容前必须**清掉期望槽**。捕获组内部回到普通表达式领域——
+//   `var c: code = ((a + b) * c)` 里，外层 `(` 是定界符、内层 `(a + b)` 是
+//   普通分组。若不清槽，内层 parse_expr 会再次命中捕获分支、把 `(a + b)`
+//   吞成第二个捕获组，外层随后遇到 `*` 报「期望 ')'」。
+//   这与 fn 类型槽的保存-设置-恢复是同一套协议：期望是**位置局部**的，
+//   一旦进入被期望值的内部，就不再继承该期望。
+//
+// 收尾括号由 expect(rparen) 处理，无需自己配平扫描：内容解析（parse_expr）
+// 本身就在括号配平上正确终止——它把内层括号当分组吃掉，停在真正的外层 `)`。
+pub func parse_code_capture_group() -> i64 {
+    var line = putil.peek_line()
+    var col = putil.peek_col()
+    putil.advance()   // '(' —— 定界符
+    var saved = g_expect_code
+    g_expect_code = 0
+    var e = parse_expr()
+    g_expect_code = saved
+    if e < 0 {
+        return -1
+    }
+    if !putil.expect(lex_rparen, "')'") {
+        return -1
+    }
+    var n = ast.new_node(N_CODE_LIT, -1, 0, -1, line, col)
+    var kids: table<i64> = table_new_i64()
+    table_push(kids, e)
+    ast.set_children(n, kids)
+    return n
+}
+
 // 表达式：三目 → 可选范围 `..`
 pub func parse_expr() -> i64 {
+    // ==================== code 捕获组（类型驱动的入口拦截）====================
+    // 当前位置期望一个 code 值时，`(` 与 `{` 不是「表达式分组」与「语句块」，
+    // 而是**捕获组的定界符**：内容不被求值，只把语法树收进 code 值。
+    //
+    // 只在期望槽置位时拦截，故 `var x: i64 = (1 + 2)` 的语义一字不变——那里的
+    // `(` 仍是普通分组。拦截点放在 parse_expr 入口而非各调用点，是因为所有
+    // 期望位置（return / 实参 / 赋值右值 / 表元素 …）最终都经由本函数，一处
+    // 拦截即全覆盖，且新增期望位置时不必再逐处改动。
+    if g_expect_code != 0 {
+        var ct = putil.peek_tag()
+        if ct == lex_lparen {
+            var cg = parse_code_capture_group()
+            if cg < 0 {
+                return -1
+            }
+            return cg
+        }
+        if ct == lex_lbrace {
+            // 块形态：块体是语句序列，需要语句层解析（本层看不到 parse_stmt）。
+            // 复用**已有的延迟快照机制**——与准引用块原先的做法完全一致：
+            // 登记 N_CODE_LIT(val=1) 占位 + 块体起始快照，配平跳过块体，由
+            // pstmt_flow.parse_deferred_code_blocks 在 parse_program 末尾恢复
+            // 快照、parse_block 解析、回填 children[0]。机制原本就存在且已被
+            // 旧准引用块验证过（嵌套/交错情形由 parse_deferred_all 交替处理）。
+            var bl = putil.peek_line()
+            var bc = putil.peek_col()
+            var bn = ast.new_node(N_CODE_LIT, -1, 1, -1, bl, bc)
+            var bk: table<i64> = table_new_i64()
+            table_push(bk, -1)   // 块体待回填
+            ast.set_children(bn, bk)
+            putil.defer_code_push(bn)
+            if !skip_quasi_body() {
+                return -1
+            }
+            return bn
+        }
+    }
     var lhs = parse_arrow()
     if lhs < 0 {
         return -1

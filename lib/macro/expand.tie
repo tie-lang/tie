@@ -75,6 +75,33 @@ namespace mexpand {
 // ---------- 宏表操作 ----------
 
 
+// ==================== 宏表只读访问器 ====================
+// 宏表是 mexpand 的私有状态，下游（front 的宏体检查）只读遍历。tie 的
+// 跨命名空间访问只到函数一级（`mexpand.g_macro_keys` 报未声明变量），故
+// 用访问器而非直接读全局表——顺带把「谁在什么时候读宏表」收在一处。
+pub func macro_count() -> i64 {
+    return len(g_macro_keys)
+}
+pub func macro_name_at(i: i64) -> i64 {
+    if i < 0 || i >= len(g_macro_keys) {
+        return -1
+    }
+    return g_macro_keys[i]
+}
+pub func macro_node_at(i: i64) -> i64 {
+    if i < 0 || i >= len(g_macro_nodes) {
+        return -1
+    }
+    return g_macro_nodes[i]
+}
+// 是否声明式宏（模板代换，无返回类型、无编译期执行）。
+pub func macro_is_decl(i: i64) -> i64 {
+    if i < 0 || i >= len(g_macro_isdecl) {
+        return 0
+    }
+    return g_macro_isdecl[i]
+}
+
 // ==================== 主入口 ====================
 
 // 宏展开主入口（semantic.check_ast 调用；前置：copy_ast_tables 已完成，
@@ -91,6 +118,20 @@ pub func expand_sstate(exec_proto: fn(string) -> string,
     g_dhyseq = 0
     // 1. 收集顶层宏定义并从顶层移除
     if collect_macros() < 0 {
+        return -1
+    }
+    // 1.2 宏体走正式语义检查（类型不匹配 / 未定义函数 / 未定义变量 / 越界……）
+    // 宏体不再是语义盲区：它是普通 tie 代码，写错一样要报。
+    // 时机三条约束：
+    //   · 必须在 collect_macros 之后——宏体节点的身份（哪些是宏定义）只有
+    //     宏表知道，且此刻它们已从 g_extra_tops 剔除（不进 IR/符号表）。
+    //   · 必须在 pool_save 之前——检查过程在池里登记签名、写 node_types，
+    //     快照若先取会被检查的副作用污染（register_macros 每轮 pool_restore
+    //     都会把池恢复到快照状态，脏快照 = 后续展开解析到错误的类型表）。
+    //   · 必须在 register_macros 之前——宏执行器重建 s_* 池，届时宏体已不在。
+    // 依赖方向 macro → front 由依赖门禁白名单显式放行（宏展开先于语义检查，
+    // 宏展开调用前端设施是正方向）。
+    if semantic.check_macro_bodies() < 0 {
         return -1
     }
     // 1.5 保存主文件 AST 池快照（宏执行会重建 s_* 池，见 pool_save/restore）

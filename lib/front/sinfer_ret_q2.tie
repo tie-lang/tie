@@ -90,6 +90,32 @@ pub func infer_call(id: i64) -> i64 {
         table_push(g_spawn_unsafe, g_unsafe_depth)
         table_push(g_spawn_force, 0)
     }
+    // ---------- 编译期内建（宏体专用）----------
+    // tokenize/deparse/token_len/token_tag_at/token_lexeme_at/gensym/
+    // eval_code/eval_expr/compile_error 不是运行期函数：它们由宏执行器
+    //（编译期求值环境）实现。语义层在此为它们补签名，使**宏体能走正式语义
+    // 检查**而不被「未定义的函数」误拒；非宏体位置照旧落空到 E00489。
+    //
+    // 门控放在本函数而非 sbuiltin.builtin_call：builtin_call 所在文件被
+    // sbuiltin.tie 的**块式** namespace 内部 import，跨命名空间读全局量在
+    // 那种嵌套下绑不到同一槽位（实测此处读到 1、那里读到 0）。infer_call
+    // 与置位方 smacro_body 同属 front 库的常规文件，读数稳定。
+    if len(g_macro_ctx) > 0 {
+        var mbi = sbuiltin.builtin_call_b_macro_only(fnm, args, id)
+        if mbi != -3 {
+            if mbi == -1 {
+                node_types[id] = types.named(TK_VOID)
+                g_typed = g_typed + 1
+                return types.named(TK_VOID)
+            }
+            if mbi == -2 {
+                return -1
+            }
+            node_types[id] = mbi
+            g_typed = g_typed + 1
+            return mbi
+        }
+    }
     // 内置函数：先校验个数（-2=参数错误已报），通过后逐个推断实参
     var br = sbuiltin.builtin_call(fnm, args, id)
     if br >= -1 && br != -3 {

@@ -371,6 +371,51 @@ pub func try_lambda_form(arrow: i64, target_ty: i64) -> i64 {
     return f
 }
 
+// 实参位 code 自动补齐（与 try_lambda_arg 同构）：
+// 形参类型是 code ⇒ 把实参子树包成 N_CODE_LIT（捕获组）并**原位替换**调用
+// 节点的实参 child。返回包装后的节点 id；未命中返回 -1（实参原样保留）。
+//
+// ★ 为什么这符合「强制括号但无歧义时可省」：
+//   规范形态是显式捕获组 `f((expr))`。当省略括号写成 `f(expr)` 时，只要形参
+//   类型是 code，语义层就能**唯一确定**这里要的是语法树而不是值 —— 此时自动
+//   补齐，把 `expr` 包成捕获组，与手写 `f((expr))` 完全等价。歧义不存在的
+//   理由与短闭包实参同源：形参是 code 时，「求值实参再传值」这个解释不可能
+//   成立（code 不是值域类型）。
+//
+// ★ 已经显式写捕获组时**不再重复包装**：`f((expr))` 解析期就产出了
+//   N_CODE_LIT，此处直接放行 —— 否则会得到双层捕获，文本变成嵌套协议。
+//
+// ★ 不做类型推断：包装后交给普通调用通道，由 infer_expr_tag136 断言类型为
+//   code 且**不递归推断子树**（捕获的代码不参与本次编译的求值）。
+pub func try_code_arg(call_id: i64, arg_idx: i64, arg_node: i64, want_ty: i64) -> i64 {
+    if arg_node < 0 || want_ty != types.named(TK_CODE) {
+        return -1
+    }
+    if s_tags[arg_node] == S_N_CODE_LIT {
+        return arg_node   // 已显式捕获，原样保留
+    }
+    var line = s_lines[arg_node]
+    var col = s_cols[arg_node]
+    var wrap = sstate.new_node_sem(S_N_CODE_LIT, -1, 0, -1, line, col)
+    var kids: table<i64> = table_new_i64()
+    table_push(kids, arg_node)
+    sstate.set_children(wrap, kids)
+    // 原位替换调用节点的实参 child（与 try_lambda_arg 同一套替换协议）
+    var rk: table<i64> = table_new_i64()
+    var nc = sstate.nchild(call_id)
+    var ri: i64 = 0
+    while ri < nc {
+        if ri == arg_idx {
+            table_push(rk, wrap)
+        } else {
+            table_push(rk, sstate.child(call_id, ri))
+        }
+        ri = ri + 1
+    }
+    sstate.set_children(call_id, rk)
+    return wrap
+}
+
 // 短闭包**实参位**（上下文消歧，用户裁决 2026-10-09）：
 // 实参 `ident -> expr` 形态 + 形参类型是 fn ⇒ 语义期展开为闭包并**原位替换**
 // 调用节点的实参 child（arg_idx = 绝对 child 索引）。返回展开后的闭包节点 id；

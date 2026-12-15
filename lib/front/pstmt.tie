@@ -19,6 +19,58 @@ pub var g_pending_var_mod: i64 = 0;
 
 namespace pstmt {
 
+// ==================== code 捕获组 ====================
+// `code` 是保留类型名（TyKw 索引 15）。语法层只判别拼写，不需要类型系统：
+// 标注位写的是 code 就是 code，这在解析期完全可见。
+// pub：pstmt_flow（块捕获、return 位置）与 pstmt_top（顶层 var）都要用。
+pub func is_code_type_node(ty: i64) -> bool {
+    if ty < 0 {
+        return false
+    }
+    if ast.tag(ty) == N_NAMED_TYPE {
+        if ast.val(ty) == 15 {
+            return true
+        }
+    }
+    return false
+}
+
+// 块形态捕获由 pstmt_flow 处理（那里能看到 parse_stmt）。本模块的
+// parse_code_capture 只负责 '(' 表达式形态；遇到 '{' 时返回专用哨兵，
+// 由调用方（pstmt_flow）转交自己的块解析器。哨兵而非函数指针：
+// 全局 fn 值与跨模块装配在本语言的全局槽约束下不可承载，且把控制流
+// 显式交给调用方，比隐藏的装配点更容易追踪。
+pub const CAPTURE_IS_BLOCK: i64 = -2;
+
+// 表达式形态的捕获组：委托给 pexpr 的同一实现（那里是唯一实现点，
+// 因为 parse_expr 入口的期望槽拦截也在那里）。本函数只额外负责块形态的
+// 哨兵转发——块体需要 parse_stmt，本模块在依赖树下游看不到。
+pub func parse_code_capture(line: i64, col: i64) -> i64 {
+    // 冗余但合法的显式前缀：`var c: code = code (expr)`。
+    // 标注已指明类型时前缀是多余的，但它并不矛盾——两种写法都表达「捕获代码」，
+    // 拒绝它只会让书写者困惑于「同一语义下为什么多写三个字母就报错」。
+    // 故此处吸收掉前缀，后续按标注驱动的常规路径处理。
+    if putil.peek_tag() == lex_typekw && putil.peek_lexeme() == "code" {
+        var nx = putil.peek_n(1)
+        if nx == lex_lparen || nx == lex_lbrace {
+            putil.advance()   // code
+        }
+    }
+    var t = putil.peek_tag()
+    if t == lex_lparen {
+        var saved = g_expect_code
+        g_expect_code = 1
+        var n = pexpr.parse_code_capture_group()
+        g_expect_code = saved
+        return n
+    }
+    if t == lex_lbrace {
+        return CAPTURE_IS_BLOCK
+    }
+    putil.set_err(putil.peek_line(), putil.peek_col(), "code 类型的目标位置必须以 '(' 捕获一个表达式，或以 '{' 捕获一个语句块；捕获组结束即语句结束")
+    return -1
+}
+
 // 短闭包 `t -> expr`（临时单参函数）：**在 fn 类型标注的声明位**把
 // `ident -> expr` 直接构造为闭包字面量。
 //
@@ -77,6 +129,20 @@ pub func build_short_lambda(fnty: i64, line: i64, col: i64) -> i64 {
 }
 
 pub func parse_var_decl(is_const: i64) -> i64 {
+    return parse_var_decl_ex(is_const, no_block_parser)
+}
+
+// 未提供块解析器时的占位：code 捕获块被拒绝（明确诊断，不静默）。
+func no_block_parser(l: i64, c: i64) -> i64 {
+    putil.set_err(l, c, "code 捕获块需要语句解析上下文；此处不可用")
+    return -1
+}
+
+// parse_var_decl 的完整形态：块形态捕获需要一个语句解析器，而语句解析在
+// pstmt_flow（本模块的上游，依赖方向不允许本模块直接调）。故把解析器作为
+// **形参**传入——函数值可作参数（同 tie.front::check 的执行器槽），
+// 但不作全局变量（全局 fn 槽本语言不承载）。
+pub func parse_var_decl_ex(is_const: i64, block_parser: fn(i64, i64) -> i64) -> i64 {
     var line = putil.peek_line()
     var col = putil.peek_col()
     putil.advance()   // var / const
@@ -98,29 +164,52 @@ pub func parse_var_decl(is_const: i64) -> i64 {
     }
     var init = -1
     if putil.eat(lex_eq) {
-        // 「临时单参函数」：声明位有 fn 类型标注时，把该类型放入
-        // pexpr 的期望槽，使初始化表达式中的闭包**可省略形参类型**
-        // （`var f: fn(i64) -> i64 = func(t) -> i64 { return t + 1 }`）。
-        // 保存-设置-恢复：只覆盖本次初始化表达式的解析，嵌套/后续不受影响。
-        var saved_fn_ty = g_expect_fn_ty
-        if ty >= 0 && ast.tag(ty) == N_FN_TYPE {
-            g_expect_fn_ty = ty
-        }
-        // 短闭包形态：fn 标注位 + 形如 `ident -> expr` ⇒ 短闭包
-        //（判据是**上下文**而非符号表，详见 build_short_lambda 头注）。
-        // 该分支外的所有情形都走原路径，管道语义一字不变。
-        if ty >= 0 && ast.tag(ty) == N_FN_TYPE &&
-            putil.peek_tag() == lex_ident && putil.peek_n(1) == lex_arrow {
-            init = build_short_lambda(ty, putil.peek_line(), putil.peek_col())
+        // ==================== code 捕获组（类型驱动）====================
+        // `var c: code = ( expr )` 捕获一个表达式，
+        // `var c: code = { stmt; ... }` 捕获一个语句块。
+        // 判据在**语法层**：标注类型是 code（保留类型名，编码 TK_CODE=15）
+        // 时，右侧必须是捕获组，且捕获组结束即语句结束——多一个 token 就是错。
+        // 捕获的子树只进 code 值，不进语义检查队列（它本来就还没到该检查的
+        // 时候；检查由展开后的代码承担）。
+        // 块形态需要语句解析器（在 pstmt_flow），本模块在依赖树下游看不到，
+        // 故返回哨兵由 pstmt_flow 的 parse_var_decl_entry 接手重解析。
+        if ty >= 0 && is_code_type_node(ty) {
+            if putil.peek_tag() == lex_lbrace {
+                init = block_parser(line, col)
+            } else {
+                init = parse_code_capture(line, col)
+            }
+            if init < 0 {
+                return -1
+            }
+            if !putil.expect_stmt_end() {
+                return -1
+            }
         } else {
-            init = pexpr.parse_expr()
-        }
-        g_expect_fn_ty = saved_fn_ty
-        if init < 0 {
-            return -1
-        }
-        if !putil.expect_stmt_end() {
-            return -1
+            // 「临时单参函数」：声明位有 fn 类型标注时，把该类型放入
+            // pexpr 的期望槽，使初始化表达式中的闭包**可省略形参类型**
+            // （`var f: fn(i64) -> i64 = func(t) -> i64 { return t + 1 }`）。
+            // 保存-设置-恢复：只覆盖本次初始化表达式的解析，嵌套/后续不受影响。
+            var saved_fn_ty = g_expect_fn_ty
+            if ty >= 0 && ast.tag(ty) == N_FN_TYPE {
+                g_expect_fn_ty = ty
+            }
+            // 短闭包形态：fn 标注位 + 形如 `ident -> expr` ⇒ 短闭包
+            //（判据是**上下文**而非符号表，详见 build_short_lambda 头注）。
+            // 该分支外的所有情形都走原路径，管道语义一字不变。
+            if ty >= 0 && ast.tag(ty) == N_FN_TYPE &&
+                putil.peek_tag() == lex_ident && putil.peek_n(1) == lex_arrow {
+                init = build_short_lambda(ty, putil.peek_line(), putil.peek_col())
+            } else {
+                init = pexpr.parse_expr()
+            }
+            g_expect_fn_ty = saved_fn_ty
+            if init < 0 {
+                return -1
+            }
+            if !putil.expect_stmt_end() {
+                return -1
+            }
         }
     } else if putil.is_table_type(ty) {
         // 顶层表全局变量：表类型可省略初始化，合成空表 []（元素类型由标注决定）

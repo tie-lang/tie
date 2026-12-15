@@ -118,7 +118,12 @@ func parse_macro_def() -> i64 {
             putil.set_err(putil.peek_line(), putil.peek_col(), "宏 '" + interner.lookup(name) + "' 的返回类型必须是 code（宏 = 编译期 AST→AST 函数）")
             return -1
         }
+        // 宏体是 code 返回上下文：体里的 `(expr)` / `{stmts}` 就是捕获组
+        //（宏 = 编译期 AST→AST 函数，体产出的是代码而非值）。压栈让 return
+        // 位置的判定与普通 code 返回函数完全一致——宏体不再需要独立语法。
+        g_ret_code_depth = g_ret_code_depth + 1
         var body = pstmt_flow.parse_block()
+        g_ret_code_depth = g_ret_code_depth - 1
         if body < 0 {
             return -1
         }

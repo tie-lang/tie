@@ -84,13 +84,27 @@ func parse_case_variant_ref(line: i64, col: i64) -> i64 {
 }
 
 // `return [expr]`
+// 当前函数返回 code 时（g_ret_code_depth > 0），返回位置是**捕获位置**：
+// `return (…)` 与 `return { … }` 捕获代码而不是求值。理由同 var 声明位——
+// code 值的产生方式是捕获，若这里按普通表达式解析，`return (1 + 2)` 会被
+// 求值成 i64 再报类型不匹配（E00204），而用户写的明明是一段代码。
 func parse_return() -> i64 {
     var line = putil.peek_line()
     var col = putil.peek_col()
     putil.advance()   // return
     var expr = -1
     if putil.peek_tag() != lex_semi {
-        expr = pexpr.parse_expr()
+        var is_cap = g_ret_code_depth > 0
+        if is_cap && putil.peek_tag() == lex_lbrace {
+            expr = parse_code_capture_block(line, col)
+        } else {
+            var saved = g_expect_code
+            if is_cap {
+                g_expect_code = 1
+            }
+            expr = pexpr.parse_expr()
+            g_expect_code = saved
+        }
         if expr < 0 {
             return -1
         }

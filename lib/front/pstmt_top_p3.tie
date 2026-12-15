@@ -246,22 +246,41 @@ func parse_fn_def() -> i64 {
     // 非 void → 隐式 return（void 体维持原样——「-> void 配非 void 表达式报
     // 不匹配」的既有语义不受影响，普通语句体零变化）。
     var body = -1
+    // 进入函数体前压栈「本函数返回 code」标记：return 位置据此决定是否把
+    // `(…)`/`{…}` 解析为捕获组。弹栈放在所有返回路径的出口（见函数末尾），
+    // 故此处只压一次；嵌套函数各自压/弹，计数器自然只反映最近一层。
+    var pushed_code_ret = is_code_type_node(ret_ty)
+    if pushed_code_ret {
+        g_ret_code_depth = g_ret_code_depth + 1
+    }
     if putil.peek_tag() == lex_eq {
         if !has_ret_ann {
+            if pushed_code_ret {
+                g_ret_code_depth = g_ret_code_depth - 1
+            }
             putil.set_err(putil.peek_line(), putil.peek_col(), "省略体（= 表达式）必须显式标注返回类型 '-> R'")
             return -1
         }
         putil.advance()   // '='
         var ev = pexpr.parse_expr()
         if ev < 0 {
+            if pushed_code_ret {
+                g_ret_code_depth = g_ret_code_depth - 1
+            }
             return -1
         }
         if putil.peek_tag() == lex_lbrace {
+            if pushed_code_ret {
+                g_ret_code_depth = g_ret_code_depth - 1
+            }
             putil.set_err(putil.peek_line(), putil.peek_col(), "函数体形式二选一：等号体（= 表达式）与块体不能混用")
             return -1
         }
         // 消费语句结束符（ASI 补的分号/换行断句；对齐 parse_return）
         if !putil.expect_stmt_end() {
+            if pushed_code_ret {
+                g_ret_code_depth = g_ret_code_depth - 1
+            }
             return -1
         }
         var ret_n = ast.new_node(N_RETURN, -1, -1, -1, ast.line(ev), ast.col(ev))
@@ -276,6 +295,9 @@ func parse_fn_def() -> i64 {
     } else {
         body = pstmt_flow.parse_block()
         if body < 0 {
+            if pushed_code_ret {
+                g_ret_code_depth = g_ret_code_depth - 1
+            }
             return -1
         }
         if has_ret_ann && ast.is_stmt_list(body) && ast.child_count(body) == 1 {
@@ -296,6 +318,10 @@ func parse_fn_def() -> i64 {
                 body = sl2
             }
         }
+    }
+    // 函数体解析完毕，退出本函数的返回类型作用域（与上面的压栈配对）。
+    if pushed_code_ret {
+        g_ret_code_depth = g_ret_code_depth - 1
     }
     var f = ast.new_node(N_FN_DEF, name, is_pub + is_unsafe * 2 + is_async * 4 + is_const * 16 + is_inline * 32 + is_reentrant * 64, len(params), line, col)
     var kids: table<i64> = table_new_i64()
