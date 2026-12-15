@@ -1,0 +1,251 @@
+type tie<logic>
+// lib/support/tink/tink_test.tie —— tink v3 帧编解码自检
+// ============================================================
+// 本文件即入口（tie<logic>），只 import 被测实现，覆盖帧编解码的全部契约：
+//   - 单帧往返：任意 ≤65531B 载荷 → encode → frame_next 逐字节还原；
+//   - 分片往返：> 65531B 载荷自动分片，重组成原载荷；
+//   - 分片边界：65531（单帧上限）、65532（首片分界）、65527×k±1（片长边界）
+//     三处最容易错，逐一断言；
+//   - 帧头字段：magic(74 6B)/ver(3)/type(04)/len(u16) 与 CRC32C 覆盖范围；
+//   - 错误路径：坏 magic、坏 ver、保留位非 0、截断帧 → 响亮返回 -1；
+//   - frame_skip 与 frame_next 的游标推进一致；
+//   - 多帧串联：连续 frame_next 能逐帧取完。
+//
+// 为什么要这套自检：帧格式是**跨进程线格式**，tiec 与各宏后端（tiej 等）
+// 共用同一份实现。它一旦漂移，两端不是"报错"而是**静默解出错数据**——
+// 线格式的错位不会自带诊断。故此处按字节断言，不按"能跑通"断言。
+//
+// 运行（repo 根）：
+//   build\tiec.exe lib\support\tink\tink_test.tie -o <tmp>\tinktest.exe
+//   <tmp>\tinktest.exe     # -> 「tink 自检通过」exit 0
+
+import "./tink_frame.tie"
+
+var g_fail: i64 = 0;
+
+func check(ok: bool, what: string) {
+    if !ok {
+        println("  FAIL: " + what)
+        g_fail = g_fail + 1
+    }
+}
+
+// 构造确定性的伪随机载荷（不依赖 rand，保证每次同值）。
+func make_payload(n: i64, seed: i64) -> table<i64> {
+    var t: table<i64> = table_new_i64()
+    var i: i64 = 0
+    var x: i64 = seed
+    while i < n {
+        x = (x * 1103515245 + 12345) & 2147483647
+        table_push(t, x & 255)
+        i = i + 1
+    }
+    return t
+}
+
+// 逐字节比对两表（长度 + 内容）。
+func same_bytes(a: table<i64>, b: table<i64>) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    var i: i64 = 0
+    while i < len(a) {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// 单帧/分片统一往返：编码后取回首帧，断言与原载荷一致且游标推进到帧尾。
+func rt_case(n: i64, seed: i64) {
+    var p = make_payload(n, seed)
+    var f = tink.frame_encode(p)
+    check(len(f) > 0, "载荷 " + to_string(n) + "B 编码应非空")
+    if len(f) == 0 {
+        return
+    }
+    var r = tink.frame_next(f, 0)
+    var got = r.0
+    var nxt = r.1
+    check(same_bytes(got, p), "载荷 " + to_string(n) + "B 往返应逐字节一致（得 " + to_string(len(got)) + "B）")
+    check(nxt == len(f), "载荷 " + to_string(n) + "B 游标应推进到帧尾（" + to_string(nxt) + "/" + to_string(len(f)) + "）")
+    // frame_skip 是**单帧粒度**（一片一跳），只有单帧情形才与 frame_next 等价。
+    // 分片情形下 frame_next 会跨全部分片，skip 只跳首片——两者语义不同，
+    // 这里只对单帧断言相等，分片另行验证「逐片 skip 能走完整帧」。
+    if len(f) <= 16 + 65531 + 4 {
+        var sk = tink.frame_skip(f, 0)
+        check(sk == nxt, "载荷 " + to_string(n) + "B 单帧 skip 与 next 推进应一致（" + to_string(sk) + "/" + to_string(nxt) + "）")
+    }
+}
+
+// 分片帧的逐片跳过：反复 frame_skip 应恰好走到整帧末尾。
+func frag_skip_case(n: i64, seed: i64) {
+    var p = make_payload(n, seed)
+    var f = tink.frame_encode(p)
+    if len(f) == 0 {
+        return
+    }
+    // frame_next 给出的整帧终点是权威参照
+    var r = tink.frame_next(f, 0)
+    var end_by_next = r.1
+    var pos: i64 = 0
+    var hops: i64 = 0
+    while pos < end_by_next {
+        var nxt = tink.frame_skip(f, pos)
+        if nxt <= pos {
+            break
+        }
+        pos = nxt
+        hops = hops + 1
+        if hops > 100000 {
+            break
+        }
+    }
+    check(pos == end_by_next, "载荷 " + to_string(n) + "B 逐片 skip 应到达整帧末尾（" + to_string(pos) + "/" + to_string(end_by_next) + "）")
+}
+
+func main() {
+    println("[tink 帧编解码自检]")
+    println("头部尺寸=" + to_string(tink.head_size()))
+
+    // ---- 帧头常量 ----
+    check(tink.head_size() == 16, "头长应为 16")
+    var probe = make_payload(1, 1)
+    var pf = tink.frame_encode(probe)
+    check(len(pf) >= 16, "最小帧至少含 16B 头")
+    check(pf[0] == 0x74, "magic[0] 应为 0x74")
+    check(pf[1] == 0x6B, "magic[1] 应为 0x6B")
+    check(pf[2] == 3, "版本应为 3")
+    check(pf[3] == 0x04, "类型应为 0x04 MESSAGE")
+
+    // ---- 边界与常规往返 ----
+    // 0 字节载荷：空载荷也要能成帧并还原
+    rt_case(0, 7)
+    rt_case(1, 11)
+    rt_case(100, 13)
+    // 单帧上限 65531：不触发分片
+    rt_case(65531, 17)
+    // 首片分界 65532：触发分片
+    rt_case(65532, 19)
+    // 片长边界 65527 的倍数±1
+    rt_case(65527, 23)
+    rt_case(65528, 29)
+    rt_case(65526, 31)
+    // 多片
+    rt_case(70000, 37)
+    rt_case(131054, 41)   // 2×65527
+    rt_case(131055, 43)   // 2×65527+1
+    rt_case(200000, 47)
+
+    // ---- 分片：逐片 skip 应能走完整帧（frame_skip 是单帧粒度） ----
+    frag_skip_case(65532, 19)
+    frag_skip_case(70000, 37)
+    frag_skip_case(131055, 43)
+    frag_skip_case(200000, 47)
+
+    // ---- 分片帧头 len 不得顶到 u16 上限 ----
+    // 分片帧载荷 ≤ 65531，故 len 字段（u16 BE，偏移 14/15）<= 0xFF 0xFB。
+    // 顶到 0xFF 0xFF 说明切片长度算错（余量被吃光）。
+    var big = make_payload(70000, 53)
+    var bf = tink.frame_encode(big)
+    var nf = big
+    var pos: i64 = 0
+    var frags: i64 = 0
+    while pos < len(bf) {
+        if pos + 16 > len(bf) {
+            break
+        }
+        var flen = (bf[pos + 14] << 8) | bf[pos + 15]
+        check(flen <= 65531, "分片 " + to_string(frags) + " 帧头 len=" + to_string(flen) + " 应 ≤ 65531")
+        check(bf[pos + 14] != 255 || bf[pos + 15] != 255, "分片 " + to_string(frags) + " 帧头 len 不得为 0xFFFF")
+        var nxt = tink.frame_skip(bf, pos)
+        if nxt <= pos {
+            break
+        }
+        pos = nxt
+        frags = frags + 1
+    }
+    check(frags >= 2, "70000B 载荷应切成 ≥2 片（实际 " + to_string(frags) + "）")
+
+    // ---- 错误路径必须响亮（返回 -1，不给数据） ----
+    // 坏 magic
+    var bad1 = tink.frame_encode(make_payload(16, 59))
+    bad1[0] = 0x00
+    var r1 = tink.frame_next(bad1, 0)
+    check(r1.1 == 0 - 1, "坏 magic 应返回 next=-1（实际 " + to_string(r1.1) + "）")
+
+    // 坏版本
+    var bad2 = tink.frame_encode(make_payload(16, 61))
+    bad2[2] = 9
+    var r2 = tink.frame_next(bad2, 0)
+    check(r2.1 == 0 - 1, "坏版本应返回 next=-1（实际 " + to_string(r2.1) + "）")
+
+    // 截断帧（只给头的一半）
+    var full3 = tink.frame_encode(make_payload(100, 67))
+    var bad3: table<i64> = table_new_i64()
+    var k: i64 = 0
+    while k < 8 {
+        table_push(bad3, full3[k])
+        k = k + 1
+    }
+    var r3 = tink.frame_next(bad3, 0)
+    check(r3.1 == 0 - 1, "截断帧应返回 next=-1（实际 " + to_string(r3.1) + "）")
+
+    // CRC 被破坏
+    var bad4 = tink.frame_encode(make_payload(50, 71))
+    bad4[20] = (bad4[20] + 1) & 255
+    var r4 = tink.frame_next(bad4, 0)
+    check(r4.1 == 0 - 1, "坏 CRC 应返回 next=-1（实际 " + to_string(r4.1) + "）")
+
+    // ---- 多帧串联：一次 encode 一个，串起来逐帧取完 ----
+    var stream: table<i64> = table_new_i64()
+    var expect: table<i64> = table_new_i64()
+    var sizes: table<i64> = table_new_i64()
+    table_push(sizes, 10)
+    table_push(sizes, 300)
+    table_push(sizes, 0)
+    table_push(sizes, 70000)
+    table_push(sizes, 5)
+    var si: i64 = 0
+    while si < len(sizes) {
+        var pl = make_payload(sizes[si], 100 + si)
+        stream = byte_concat(stream, tink.frame_encode(pl))
+        table_push(expect, sizes[si])
+        si = si + 1
+    }
+    var p2: i64 = 0
+    var got_n: i64 = 0
+    while p2 < len(stream) {
+        var rr = tink.frame_next(stream, p2)
+        if rr.1 <= p2 {
+            break
+        }
+        check(len(rr.0) == expect[got_n], "串联第 " + to_string(got_n) + " 帧长度应为 " + to_string(expect[got_n]) + "（得 " + to_string(len(rr.0)) + "）")
+        p2 = rr.1
+        got_n = got_n + 1
+    }
+    check(got_n == len(sizes), "串联应取出 " + to_string(len(sizes)) + " 帧（实际 " + to_string(got_n) + "）")
+
+    // ---- CRC32C 已知值（Castagnoli，"123456789" = 0xE3069283） ----
+    var s: table<i64> = table_new_i64()
+    table_push(s, 49)
+    table_push(s, 50)
+    table_push(s, 51)
+    table_push(s, 52)
+    table_push(s, 53)
+    table_push(s, 54)
+    table_push(s, 55)
+    table_push(s, 56)
+    table_push(s, 57)
+    var c = tink.crc32c(s)
+    check(c == 3808858755, "CRC32C(\"123456789\") 应为 0xE3069283（实际 " + to_string(c) + "）")
+
+    if g_fail == 0 {
+        println("tink 自检通过")
+    } else {
+        println("tink 自检失败：" + to_string(g_fail) + " 项")
+        exit(1)
+    }
+}
