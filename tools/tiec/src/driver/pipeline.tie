@@ -88,7 +88,7 @@ pub func kpass_irgen() -> i64 {
         if len(ap) > 0 {
             var order = asm_build_order()
             if len(order) > 0 {
-            var arc = tieir.asm_from_slices(ap, order)
+            var arc = tieir_slice::asm_from_slices(ap, order)
             if arc == 0 {
                 // 收口：irgen 副作用恢复（登记族 + 链接判据）。
                 // 装配路径跳过 irgen → 全局/vtable 登记、链接置位须按片段 IR
@@ -102,20 +102,20 @@ pub func kpass_irgen() -> i64 {
                 if rcv == 0 {
                     // llvmgen 置位副作用恢复（irgen 生成引用时置位；装配按片段
                     // 引用等价恢复——白名单对齐 llvmgen_inst_p1）
-                    if tieir.asm_flag_sso() {
+                    if tieir_slice::asm_flag_sso() {
                         llvmgen.sso_enable()
                     }
-                    if tieir.asm_flag_wsock() {
+                    if tieir_slice::asm_flag_wsock() {
                         llvmgen.wsock_enable()
                     }
-                    if tieir.asm_flag_catch() {
+                    if tieir_slice::asm_flag_catch() {
                         llvmgen.catch_enable()
                     }
-                    if tieir.asm_flag_sc() {
+                    if tieir_slice::asm_flag_sc() {
                         // str_char 缓存段（emit 侧隐含 SSO 段）
                         llvmgen.sc_enable()
                     }
-                    if tieir.asm_flag_sl() {
+                    if tieir_slice::asm_flag_sl() {
                         // str_len 计数缓存段（不含 2MB 偏移表）
                         llvmgen.sl_enable()
                     }
@@ -142,7 +142,7 @@ pub func kpass_irgen() -> i64 {
                 g_used_wsock = false
                 dbg_txt("MODASM fallback（副作用恢复失败降级全量）: " + asm_recover_err)
             } else {
-                dbg_txt("MODASM fallback（装配失败降级全量）: " + tieir.err_msg())
+                dbg_txt("MODASM fallback（装配失败降级全量）: " + tieir_err_msg())
             }
             }
         }
@@ -219,8 +219,8 @@ func asm_side_recover() -> i64 {
     }
     file_append("phase.log", "recover regglobals ok\n")
     var i: i64 = 0
-    while i < tieir.asm_gref_count() {
-        var nm = asm_bare(interner.name_str(tieir.asm_gref_id(i)))
+    while i < tieir_slice::asm_gref_count() {
+        var nm = asm_bare(interner.name_str(tieir_slice::asm_gref_id(i)))
         if nm == "__tig_argc" || nm == "__tig_argv" {
             llvmgen.linux_args_enable()
         } else if nm == "__msg_lang" || nm == "__msg_keys" ||
@@ -239,8 +239,8 @@ func asm_side_recover() -> i64 {
     }
     // 登记完备校验：引用的全局必须已登记，或属 llvmgen 旗标段（无条件发射）
     i = 0
-    while i < tieir.asm_gref_count() {
-        var gb = asm_bare(interner.name_str(tieir.asm_gref_id(i)))
+    while i < tieir_slice::asm_gref_count() {
+        var gb = asm_bare(interner.name_str(tieir_slice::asm_gref_id(i)))
         if !llvmgen.has_global(gb) && !asm_flag_global(gb) {
             asm_recover_err = "装配副作用未覆盖的全局引用: " + gb
             return -1
@@ -250,8 +250,8 @@ func asm_side_recover() -> i64 {
     file_append("phase.log", "recover grefs ok\n")
     // 链接判据恢复（irgen 生成期置位；装配按片段引用等价恢复）
     var k: i64 = 0
-    while k < tieir.asm_ext_count() {
-        var sym = interner.name_str(tieir.asm_ext_id(k))
+    while k < tieir_slice::asm_ext_count() {
+        var sym = interner.name_str(tieir_slice::asm_ext_id(k))
         if str_len(sym) > 3 && asm_has_pre(sym, "tl_") {
             g_used_trmlite = true
         } else if irgen.asm_is_libc(sym) {
@@ -267,7 +267,7 @@ func asm_side_recover() -> i64 {
         k = k + 1
     }
     file_append("phase.log", "recover exts ok\n")
-    if tieir.asm_flag_wsock() {
+    if tieir_slice::asm_flag_wsock() {
         g_used_wsock = true
     }
     // 聚合类型表完备性校验（必须）：tuple 的字段表 tup_offs/tup_n/tup_tys 是
@@ -378,7 +378,7 @@ func asm_bare(s: string) -> string {
 
 // 装配序 = g_extra_tops 序的函数全名列表（driver 复刻 tig_fn_def/
 // tig_ns 取名规则：顶层/方法 bare 即全名；命名空间 prefix::bare；泛型模板
-// 声明不产 IR，跳过）。供 tieir.asm_from_slices 匹配片段函数。
+// 声明不产 IR，跳过）。供 tieir_slice::asm_from_slices 匹配片段函数。
 pub func asm_build_order() -> table<string> {
     var out: table<string> = table_new_string()
     if get_env("TIEC_ASMDBG") == "3" {
@@ -478,12 +478,12 @@ pub func kpass_tieir() -> i64 {
         // 未开启时显式清空（进程内多编译防残留）。
         if xref.enabled() == 1 {
             dbgem.build_sym()
-            tieir.set_sec8(dbgem.sym8_section())
+            tieir_unit::set_sec8(dbgem.sym8_section())
         } else {
-            tieir.set_sec8(table_new_i64())
+            tieir_unit::set_sec8(table_new_i64())
         }
-        if !tieir.write(g_tieir_out) {
-            dbg_txt("tieir 序列化失败: " + tieir.err_msg())
+        if !tieir_unit::write(g_tieir_out) {
+            dbg_txt("tieir 序列化失败: " + tieir_err_msg())
             return 1
         }
         dbg_txt("已生成 tieir: " + g_tieir_out)
@@ -508,12 +508,12 @@ pub func kpass_trmemit() -> i64 {
     // 段 8 语义符号表（同 kpass_tieir）
     if xref.enabled() == 1 {
         dbgem.build_sym()
-        tieir.set_sec8(dbgem.sym8_section())
+        tieir_unit::set_sec8(dbgem.sym8_section())
     } else {
-        tieir.set_sec8(table_new_i64())
+        tieir_unit::set_sec8(table_new_i64())
     }
-    if !tieir.write(out) {
-        dbg_txt(diagcode.render_error(-1, -1, "trm 目标后端失败: " + tieir.err_msg()))
+    if !tieir_unit::write(out) {
+        dbg_txt(diagcode.render_error(-1, -1, "trm 目标后端失败: " + tieir_err_msg()))
         return 1
     }
     dbg_txt("trm 目标产物: " + out + "（tieir 字节码，供 trm 引擎加载执行）")
