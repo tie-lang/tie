@@ -55,6 +55,7 @@ var DI_PREFIX_512: table<i64>;    // SHA-512（64 字节摘要）
 const SA_RSA_PSS_SHA256: i64 = 0x0804
 const SA_RSA_PKCS1_SHA256: i64 = 0x0401
 const SA_ECDSA_SHA256: i64 = 0x0403
+const SA_ECDSA_SHA384: i64 = 0x0503
 
 namespace chn;
 
@@ -745,16 +746,20 @@ pub func verify_cver(spki_der: table<i64>, sig_algo_id: i64, msg: table<i64>, si
         table_push(content, th[qi])
         qi = qi + 1
     }
-    var digest = thash.sha256(content)   // 各算法使用的 mHash/digest
     var (isf, ief, nb, eb, pt) = x509_parse_spki(spki_der)
     if isf && sig_algo_id == SA_RSA_PSS_SHA256 {
-        return verify_pss(nb, eb, sig, digest)
+        return verify_pss(nb, eb, sig, thash.sha256(content))
     }
     if isf && sig_algo_id == SA_RSA_PKCS1_SHA256 {
-        return verify_pkcs1(nb, eb, sig, digest)
+        return verify_pkcs1(nb, eb, sig, thash.sha256(content))
     }
     if ief && sig_algo_id == SA_ECDSA_SHA256 {
-        return verify_ecdsa(pt, sig, digest)
+        return verify_ecdsa(pt, sig, thash.sha256(content))
+    }
+    if ief && sig_algo_id == SA_ECDSA_SHA384 {
+        // ecdsa_secp384r1_sha384：签名摘要为 SHA-384；P-384 证书只能用本方案
+        // （0x0403 要求 P-256 密钥），所以服务端 P-384 证书必须支持这一档。
+        return verify_ecdsa(pt, sig, thash.sha384(content))
     }
     return false
 }

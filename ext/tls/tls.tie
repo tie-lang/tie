@@ -38,6 +38,7 @@ import "./tls1_3.tie"
 import "./tls1_2.tie"
 import "./chain.tie"
 import "./ca.tie"
+import "./x509.tie"
 import "../../std/x25519.tie"
 import "../../std/net.tie"
 
@@ -117,6 +118,7 @@ func finish13(s: Session, h: i64, ch_msg: table<i64>, sh_body: table<i64>, serve
 
     // 收加密的服务器 Flight，解密并校验 server Finished。
     var pbuf = table_new_i64()
+    var leaf_der = table_new_i64()
     var hoff: i64 = 0
     var ss: i64 = 0
     var flight_done = false
@@ -176,9 +178,42 @@ func finish13(s: Session, h: i64, ch_msg: table<i64>, sh_body: table<i64>, serve
                     s.handle = -1
                     return s
                 }
+                // 叶子证书留作 CertificateVerify 的公钥来源
+                leaf_der = as_table_i64(cert_chain[0])
+                transcript = tbt.concat(transcript, full)
+            } else if mtype == 15 {
+                // CertificateVerify：scheme(2) || sig_len(2) || sig。
+                // 必须验：CertificateVerify 证明服务器持有**证书私钥**，
+                // 否则只证明 ECDHE 私钥——攻击者可拿任意合法证书冒充站点。
+                // content = 0x20*64 || context || Transcript-Hash（见
+                // chn.verify_cver）；此处 transcript 尚不含本消息。
+                if len(mbody) < 4 || len(leaf_der) == 0 {
+                    net.close(h)
+                    s.handle = -1
+                    return s
+                }
+                var scheme: i64 = (mbody[0] << 8) | mbody[1]
+                var siglen: i64 = (mbody[2] << 8) | mbody[3]
+                if len(mbody) < 4 + siglen {
+                    net.close(h)
+                    s.handle = -1
+                    return s
+                }
+                var cvsig = tbt.sub(mbody, 4, siglen)
+                if x509.parse(leaf_der) == false {
+                    net.close(h)
+                    s.handle = -1
+                    return s
+                }
+                var leaf_spki = x509.spki()
+                if chn.verify_cver(leaf_spki, scheme, transcript, cvsig) == false {
+                    net.close(h)
+                    s.handle = -1
+                    return s
+                }
                 transcript = tbt.concat(transcript, full)
             } else {
-                // EncryptedExtensions(8)/CertificateVerify(15)
+                // EncryptedExtensions(8) 等：只进 transcript
                 transcript = tbt.concat(transcript, full)
             }
             hoff = hoff + 4 + mlen
