@@ -1,0 +1,339 @@
+type tie<class>
+// ============================================================================
+// p384.tie：ext/tls——纯 tie NIST P-384（secp384r1）ECDSA 验签（命名空间 p384）
+//
+// 用途：证书链验签。现代 CA 大量使用 P-384 密钥——Sectigo 的 E46/R46 系列、
+//   DigiCert 的 P-384 中间证书、USERTrust ECC 交叉签名根等；TLS 1.3 套件
+//   0x1302 的 transcript 为 SHA-384。链上任何一跳的签发者若是 P-384 密钥，
+//   验签就必须做 P-384 模运算，P-256 实现无法代替。
+//
+// 与 p256.tie 的分工：p256 负责 ECDH（TLS 1.2 的 secp256r1 临时密钥）与
+//   P-256 验签；本文件只做 P-384 **验签**（ECDSA 的公开侧运算），不做密钥
+//   生成/ECDH——TLS 不支持 P-384 密钥交换套件，无需临时密钥对。
+//
+// == 曲线（FIPS 186-4 / SEC2 secp384r1，参数取自 openssl ecparam -param_enc explicit）==
+//   p  = FFFFFFFF…FFFFFFFE FFFFFFFF 00000000 00000000 FFFFFFFF
+//   a  = -3 mod p
+//   b  = B3312FA7 E23EE7E4 988E056B E3F82D19 181D9C6E FE814112 0314088F
+//        5013875A C656398D 8A2ED19D 2A85C8ED D3EC2AEF
+//   G  = (AA87CA22 BE8B0537 8EB1C71E F320AD74 6E1D3B62 8BA79B98
+//         59F741E0 82542A38 5502F25D BF55296C 3A545E38 72760AB7,
+//         3617DE4A 96262C6F 5D9E98BF 9292DC29 F8F41DBD 289A147C
+//         E9DA3113 B5F0B8C0 0A60B1CE 1D7E819D 7A431D7C 90EA0E5F)
+//   n  = FFFFFFFF…FFFFFFFF C7634D81 F4372DDF 581A0DB2 48B0A77A ECEC196A CCC52973
+//
+// == 序列化约定（同 p256 / ecdsa_p256 的 hex IO 风格）==
+//   公钥 = 未压缩点 0x04‖X(48B)‖Y(48B) → 97 字节 / 194 hex
+//   签名 = r‖s 各 48 字节大端 → 96 字节 / 192 hex
+//   摘要 = FIPS 186-4 §6.4：z 取摘要最左 48 字节（P-384 位长 384 = 48 字节；
+//          SHA-512 摘要须先截断，由调用方完成）
+//
+// == 算法 ==
+//   仿射 Weierstrass 点运算（λ 斜线公式，a=-3 用 3x²+a 的简化倍点），
+//   LSB-first double-and-add；域求逆 bigint.invmod。
+//   验签：w=s⁻¹ mod n；u1=z·w；u2=r·w；X=u1·G+u2·Q；X≠∞ 且 X.x mod n == r。
+//   一次性低频操作（每跳一次，~576 次域求逆），不做常数时间处理（同 p256 定位）。
+//
+// == 命名 ==
+//   编译器把整棵导入树展平成**同一命名空间**，p256.tie 已占用 g_p/g_a/Point
+//   等顶层名；本文件的全局一律 384 前缀（g384_*、P384Point），避免撞名。
+// ============================================================================
+
+import "./tool.tie" as tbt
+import "../../std/bigint.tie" as bigint
+
+// 顶层懒构建常量（384 前缀避免与 p256 的 g_p/g_n 冲突）。
+var g384_p: table<i64>;
+var g384_a: table<i64>;     // -3 mod p
+var g384_b: table<i64>;
+var g384_gx: table<i64>;
+var g384_gy: table<i64>;
+var g384_n: table<i64>;
+var g384_one: table<i64>;
+var g384_two: table<i64>;
+var g384_three: table<i64>;
+
+// 仿射点（x, y ∈ F_p；inf=true 表示无穷远点）。
+struct P384Point {
+    var x: table<i64> = table_new_i64()
+    var y: table<i64> = table_new_i64()
+    var inf: bool = true
+}
+
+namespace p384;
+
+func ensure() {
+    if len(g384_p) > 0 {
+        return
+    }
+    g384_p = bigint.from_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff")
+    g384_a = bigint.from_hex("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000fffffffc")
+    g384_b = bigint.from_hex("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef")
+    g384_gx = bigint.from_hex("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7")
+    g384_gy = bigint.from_hex("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+    g384_n = bigint.from_hex("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973")
+    g384_one = bigint.from_hex("1")
+    g384_two = bigint.from_hex("2")
+    g384_three = bigint.from_hex("3")
+}
+
+// ---- 域算术（mod p）----
+
+func pmod(a: table<i64>) -> table<i64> {
+    return bigint.mod(a, g384_p)
+}
+
+func add_mod(a: table<i64>, b: table<i64>) -> table<i64> {
+    return pmod(bigint.add(a, b))
+}
+
+func sub_mod(a: table<i64>, b: table<i64>) -> table<i64> {
+    if bigint.cmp(a, b) >= 0 {
+        return bigint.sub(a, b)
+    }
+    return bigint.sub(bigint.add(a, g384_p), b)
+}
+
+func mul_mod(a: table<i64>, b: table<i64>) -> table<i64> {
+    return pmod(bigint.mul(a, b))
+}
+
+func sq_mod(a: table<i64>) -> table<i64> {
+    return mul_mod(a, a)
+}
+
+func inv(a: table<i64>) -> table<i64> {
+    return bigint.invmod(a, g384_p)
+}
+
+// ---- 点运算（仿射）----
+
+func pt_inf() -> P384Point {
+    var r = P384Point()
+    r.inf = true
+    return r
+}
+
+func pt(x: table<i64>, y: table<i64>) -> P384Point {
+    var r = P384Point()
+    r.x = x
+    r.y = y
+    r.inf = false
+    return r
+}
+
+// 点倍：λ = (3x² + a) / (2y)；x3 = λ² - 2x；y3 = λ(x - x3) - y。
+func point_double(P: P384Point) -> P384Point {
+    if P.inf || bigint.is_zero(P.y) {
+        return pt_inf()
+    }
+    var t = add_mod(mul_mod(g384_three, sq_mod(P.x)), g384_a)
+    var den = mul_mod(g384_two, P.y)
+    if bigint.is_zero(den) {
+        return pt_inf()
+    }
+    var lam = mul_mod(t, inv(den))
+    var x3 = sub_mod(sq_mod(lam), mul_mod(g384_two, P.x))
+    var y3 = sub_mod(mul_mod(lam, sub_mod(P.x, x3)), P.y)
+    return pt(x3, y3)
+}
+
+// 点加（P ≠ ±Q；x 相等时退化到 double 或无穷）。
+func point_add(P: P384Point, Q: P384Point) -> P384Point {
+    if P.inf {
+        return Q
+    }
+    if Q.inf {
+        return P
+    }
+    if bigint.cmp(P.x, Q.x) == 0 {
+        if bigint.cmp(P.y, Q.y) == 0 {
+            return point_double(P)
+        }
+        return pt_inf()
+    }
+    var dy = sub_mod(Q.y, P.y)
+    var den = sub_mod(Q.x, P.x)
+    if bigint.is_zero(den) {
+        return pt_inf()
+    }
+    var lam = mul_mod(dy, inv(den))
+    var x3 = sub_mod(sub_mod(sq_mod(lam), P.x), Q.x)
+    var y3 = sub_mod(mul_mod(lam, sub_mod(P.x, x3)), P.y)
+    return pt(x3, y3)
+}
+
+// LSB-first double-and-add 标量乘。
+func scalar_mul(k: table<i64>, P: P384Point) -> P384Point {
+    var R = pt_inf()
+    var T = P
+    var kk = table_new_i64()
+    var ki: i64 = 0
+    while ki < len(k) {
+        table_push(kk, k[ki])
+        ki = ki + 1
+    }
+    while bigint.is_zero(kk) == false {
+        var bit = bigint.and(kk, g384_one)
+        if bigint.is_zero(bit) == false {
+            R = point_add(R, T)
+        }
+        T = point_double(T)
+        kk = bigint.shr_bits(kk, 1)
+    }
+    return R
+}
+
+// ---- 序列化辅助 ----
+
+// 大整数 → 48 字节大端（P-384 坐标定长；高位补零）。
+func to_be48(b: table<i64>) -> table<i64> {
+    var h = bigint.to_hex(b)
+    while len(h) < 96 {
+        h = "0" + h
+    }
+    return tbt.hex_to_bytes(h)
+}
+
+// ---- 内部：公钥解析与曲线校验 ----
+
+// 未压缩点 hex（194 hex = 97B）→ (qx, qy, ok)。
+func decode_pub(pub_hex: string) -> (table<i64>, table<i64>, bool) {
+    ensure()
+    if str_len(pub_hex) != 194 {
+        return (table_new_i64(), table_new_i64(), false)
+    }
+    var pre = tbt.hex_to_bytes(substr_hex(pub_hex, 0, 2))
+    if len(pre) != 1 || pre[0] != 0x04 {
+        return (table_new_i64(), table_new_i64(), false)
+    }
+    var xh = substr_hex(pub_hex, 2, 98)
+    var yh = substr_hex(pub_hex, 98, 194)
+    return (bigint.from_hex(xh), bigint.from_hex(yh), true)
+}
+
+// hex 子串 [a, b)（按字符下标）。tbt 只提供字节表子串，这里按 hex 字符切。
+func substr_hex(s: string, a: i64, b: i64) -> string {
+    var out: string = ""
+    var i = a
+    while i < b {
+        out = out + str_char(s, i)
+        i = i + 1
+    }
+    return out
+}
+
+// 曲线方程校验：y² ≡ x³ + a·x + b (mod p)；同时拒绝 x/y ≥ p。
+func on_curve(x: table<i64>, y: table<i64>) -> bool {
+    ensure()
+    if bigint.cmp(x, g384_p) >= 0 || bigint.cmp(y, g384_p) >= 0 {
+        return false
+    }
+    var lhs = sq_mod(y)
+    var rhs = add_mod(add_mod(mul_mod(sq_mod(x), x), mul_mod(g384_a, x)), g384_b)
+    return bigint.cmp(lhs, rhs) == 0
+}
+
+// ---- ECDSA 复用入口（对齐 p256.mulf/mulp/addp：保持 Point 私有）----
+
+// k·G → (x, y, ok)；ok=false 表示 k 非法（0 或 ≥n）或结果为无穷点。
+pub func mulf(k: table<i64>) -> (table<i64>, table<i64>, bool) {
+    ensure()
+    if bigint.is_zero(k) || bigint.cmp(k, g384_n) >= 0 {
+        return (table_new_i64(), table_new_i64(), false)
+    }
+    var P = scalar_mul(k, pt(g384_gx, g384_gy))
+    if P.inf {
+        return (table_new_i64(), table_new_i64(), false)
+    }
+    return (P.x, P.y, true)
+}
+
+// k·Q → (x, y, ok)；Q 须已过 on_curve。
+pub func mulp(k: table<i64>, qx: table<i64>, qy: table<i64>) -> (table<i64>, table<i64>, bool) {
+    ensure()
+    if bigint.is_zero(k) || bigint.cmp(k, g384_n) >= 0 {
+        return (table_new_i64(), table_new_i64(), false)
+    }
+    var P = scalar_mul(k, pt(qx, qy))
+    if P.inf {
+        return (table_new_i64(), table_new_i64(), false)
+    }
+    return (P.x, P.y, true)
+}
+
+// 仿射点加 A+B → (x, y, ok)；ok=false 表示结果为无穷点。
+pub func addp(ax: table<i64>, ay: table<i64>, bx: table<i64>, by: table<i64>) -> (table<i64>, table<i64>, bool) {
+    ensure()
+    var R = point_add(pt(ax, ay), pt(bx, by))
+    if R.inf {
+        return (table_new_i64(), table_new_i64(), false)
+    }
+    return (R.x, R.y, true)
+}
+
+pub func curve_order() -> table<i64> {
+    ensure()
+    return g384_n
+}
+
+pub func curve_prime() -> table<i64> {
+    ensure()
+    return g384_p
+}
+
+// ---- 验签 ----
+
+// ECDSA-P384 验签。pub_hex = 0x04‖X‖Y（194 hex），
+// hash_hex = 摘要最左 48 字节（96 hex，调用方按 FIPS 186-4 §6.4 截断），
+// sig_hex = r‖s（192 hex）。r/s 越界、点在曲线外、结果无穷点一律拒绝。
+pub func verify(pub_hex: string, hash_hex: string, sig_hex: string) -> bool {
+    ensure()
+    if str_len(hash_hex) != 96 || str_len(sig_hex) != 192 {
+        return false
+    }
+    var (qx, qy, dok) = decode_pub(pub_hex)
+    if dok == false {
+        return false
+    }
+    if on_curve(qx, qy) == false {
+        return false
+    }
+    var r = bigint.from_hex(substr_hex(sig_hex, 0, 96))
+    var s = bigint.from_hex(substr_hex(sig_hex, 96, 192))
+    if bigint.is_zero(r) || bigint.cmp(r, g384_n) >= 0 {
+        return false
+    }
+    if bigint.is_zero(s) || bigint.cmp(s, g384_n) >= 0 {
+        return false
+    }
+    var z = bigint.mod(bigint.from_hex(hash_hex), g384_n)
+    var si = bigint.invmod(s, g384_n)
+    if bigint.is_zero(si) {
+        return false
+    }
+    var u1 = bigint.mod(bigint.mul(z, si), g384_n)
+    var u2 = bigint.mod(bigint.mul(r, si), g384_n)
+    var (x1, y1, o1) = mulf(u1)
+    var (x2, y2, o2) = mulp(u2, qx, qy)
+    var px: table<i64>
+    var pok: bool = false
+    if o1 && o2 {
+        var (ax, ay, oak) = addp(x1, y1, x2, y2)
+        if oak {
+            px = ax
+            pok = true
+        }
+    } else if o1 {
+        px = x1
+        pok = true
+    } else if o2 {
+        px = x2
+        pok = true
+    }
+    if pok == false {
+        return false
+    }
+    var v = bigint.mod(px, g384_n)
+    return bigint.cmp(v, r) == 0
+}

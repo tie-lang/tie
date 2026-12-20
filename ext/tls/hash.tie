@@ -29,6 +29,7 @@ type tie<class>
 // ============================================================================
 
 import "./tool.tie"
+import "../../std/sha512.tie" as s5
 
 // 顶层常量（懒构建）。
 var th_k: table<i64>;   // 64 个 SHA-256 轮常量（32 位）
@@ -315,3 +316,55 @@ pub func expand_label(secret: table<i64>, label: string, context: table<i64>, le
     return hkdf_expand(secret, hkdf_label, length)
 }
 
+
+// ----------------------------------------------------------------------------
+// SHA-384（FIPS 180-4 §6.5）：与 SHA-512 同构（128 字节块、80 轮、64 位字），
+// 仅初始 IV 不同（第 9..16 个质数平方根小数部分）且输出截断为 48 字节。
+// 用途：证书链 ECDSA-with-SHA384 验签（多数现代 CA 中间证书）、TLS 1.3
+// 套件 0x1302（AES-256-GCM-SHA384）的 transcript 哈希。
+// 实现委托 std/sha512 的 sha384_bytes（同一 FIPS 实现，已被标准向量验证），
+// 本处只做 hex → 字节表的转换，避免第二份独立实现产生分歧。
+pub func sha384(msg: table<i64>) -> table<i64> {
+    var h = s5.sha384_bytes(msg)
+    return tbt.hex_to_bytes(h)
+}
+
+// SHA-384 的 HMAC（RFC 2104）：key>128 先用 SHA-384 压缩，零填充到 128 字节。
+// 供 TLS 1.3 套件 0x1302 的 finished_key/HKDF 路径使用。
+pub func hmac384(key: table<i64>, msg: table<i64>) -> table<i64> {
+    var block: i64 = 128
+    var k = key
+    if len(k) > block {
+        k = sha384(k)
+    }
+    var ipad = table_new_i64()
+    var opad = table_new_i64()
+    var i: i64 = 0
+    while i < block {
+        var kb: i64 = 0
+        if i < len(k) {
+            kb = k[i]
+        }
+        table_push(ipad, kb ^ 0x36)
+        table_push(opad, kb ^ 0x5C)
+        i = i + 1
+    }
+    var inner = sha384(concat_bytes(ipad, msg))
+    return sha384(concat_bytes(opad, inner))
+}
+
+// 字节表拼接（hash.tie 内部用；tbt 无此入口）。
+pub func concat_bytes(a: table<i64>, b: table<i64>) -> table<i64> {
+    var out = table_new_i64()
+    var i: i64 = 0
+    while i < len(a) {
+        table_push(out, a[i])
+        i = i + 1
+    }
+    i = 0
+    while i < len(b) {
+        table_push(out, b[i])
+        i = i + 1
+    }
+    return out
+}

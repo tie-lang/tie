@@ -58,6 +58,10 @@ var C_RSA_PKCS1: table<i64>;  // 1.2.840.113549.1.1.11 sha256WithRSAEncryption
 var C_RSA_PSS: table<i64>;    // 1.2.840.113549.1.1.10 rsassaPss
 var C_ECPUB: table<i64>;      // 1.2.840.10045.2.1 id-ecPublicKey
 var C_ECDSA: table<i64>;      // 1.2.840.10045.4.3.2 ecdsa-with-SHA256
+var C_ECDSA_384: table<i64>;  // 1.2.840.10045.4.3.3 ecdsa-with-SHA384
+var C_ECDSA_512: table<i64>;  // 1.2.840.10045.4.3.4 ecdsa-with-SHA512
+var C_RSA_PKCS1_384: table<i64>;  // 1.2.840.113549.1.1.12 sha384WithRSAEncryption
+var C_RSA_PKCS1_512: table<i64>;  // 1.2.840.113549.1.1.13 sha512WithRSAEncryption
 var O_SECP256R1: table<i64>;  // 1.2.840.10045.3.1.7 prime256v1
 var O_CN: table<i64>;         // 2.5.4.3
 var O_SAN: table<i64>;        // 2.5.29.17
@@ -73,8 +77,13 @@ func ensure() {
     C_RSAPUB = tbt.hex_to_bytes("2a864886f70d010101")
     C_RSA_PKCS1 = tbt.hex_to_bytes("2a864886f70d01010b")
     C_RSA_PSS = tbt.hex_to_bytes("2a864886f70d01010a")
-    C_ECPUB = tbt.hex_to_bytes("2a864886ce3d0201")
-    C_ECDSA = tbt.hex_to_bytes("2a864886ce3d040302")
+    C_ECPUB = tbt.hex_to_bytes("2a8648ce3d0201")
+    C_ECDSA = tbt.hex_to_bytes("2a8648ce3d040302")
+    // SHA-384/512 变体（现代 CA 中间证书常用；OID 末字节 03/04 = SHA384/SHA512）
+    C_ECDSA_384 = tbt.hex_to_bytes("2a8648ce3d040303")
+    C_ECDSA_512 = tbt.hex_to_bytes("2a8648ce3d040304")
+    C_RSA_PKCS1_384 = tbt.hex_to_bytes("2a864886f70d01010c")
+    C_RSA_PKCS1_512 = tbt.hex_to_bytes("2a864886f70d01010d")
     O_SECP256R1 = tbt.hex_to_bytes("2a8648ce3d030107")
     O_CN = tbt.hex_to_bytes("550403")
     O_SAN = tbt.hex_to_bytes("551d11")
@@ -295,7 +304,44 @@ func classify_sig(oidb: table<i64>) -> i64 {
     if tbt.eq(oidb, C_ECDSA) {
         return 2
     }
+    // SHA-384/512 变体：编码为「密钥族 + 哈希族<<4」，哈希族 1=SHA384 / 2=SHA512。
+    // 这样既保留原 0/1/2 的向后兼容语义，又能让验签路径选对摘要长度。
+    if tbt.eq(oidb, C_ECDSA_384) {
+        return 2 + 16
+    }
+    if tbt.eq(oidb, C_ECDSA_512) {
+        return 2 + 32
+    }
+    if tbt.eq(oidb, C_RSA_PKCS1_384) {
+        return 0 + 16
+    }
+    if tbt.eq(oidb, C_RSA_PKCS1_512) {
+        return 0 + 32
+    }
     return -1
+}
+
+// 签名算法码 → 摘要字节数（32/48/64）。-1（未知）返回 0。
+pub func sig_digest_len(sigid: i64) -> i64 {
+    if sigid < 0 {
+        return 0
+    }
+    var hf: i64 = sigid >> 4
+    if hf == 1 {
+        return 48
+    }
+    if hf == 2 {
+        return 64
+    }
+    return 32
+}
+
+// 签名算法码 → 密钥族（0=RSA-PKCS1 / 1=RSA-PSS / 2=ECDSA）。-1（未知）返回 -1。
+pub func sig_family(sigid: i64) -> i64 {
+    if sigid < 0 {
+        return -1
+    }
+    return sigid & 0x0F
 }
 
 // ---- 主入口：parse ----

@@ -38,12 +38,18 @@ type tie<class>
 import "./tool.tie"
 import "./der.tie"
 import "./x509.tie"
+import "./p384.tie"
+import "./ca.tie"
 import "../../std/bigint.tie"
 import "../../std/time.tie"
+import "../../std/sha512.tie" as s512
 import "../../std/ecdsa_p256.tie" as ecdsa
 
-// DigestInfo(SHA-256) 前缀（19 字节，不含摘要）。
-var DI_PREFIX: table<i64>;
+// DigestInfo 前缀（19 字节，不含摘要）。三者前缀长度相同，仅 OID 末字节与
+// OCTET STRING 长度不同——故以「摘要长度」选择前缀即可覆盖 SHA-256/384/512。
+var DI_PREFIX: table<i64>;        // SHA-256（32 字节摘要）
+var DI_PREFIX_384: table<i64>;    // SHA-384（48 字节摘要）
+var DI_PREFIX_512: table<i64>;    // SHA-512（64 字节摘要）
 
 // TLS 签名算法常量（channel const，避免顶层 var 初始化时序问题）
 const SA_RSA_PSS_SHA256: i64 = 0x0804
@@ -57,6 +63,25 @@ func ensure() {
         return
     }
     DI_PREFIX = tbt.hex_to_bytes("3031300d060960864801650304020105000420")
+    // SHA-384：OID ...2.2，OCTET STRING 长度 0x30=48；外层 SEQUENCE 0x41=65
+    DI_PREFIX_384 = tbt.hex_to_bytes("3041300d060960864801650304020205000430")
+    // SHA-512：OID ...2.3，OCTET STRING 长度 0x40=64；外层 SEQUENCE 0x51=81
+    DI_PREFIX_512 = tbt.hex_to_bytes("3051300d060960864801650304020305000440")
+}
+
+// 按摘要长度取对应 DigestInfo 前缀；未知长度返回空表（调用方据此拒绝）。
+func di_prefix_for(dlen: i64) -> table<i64> {
+    ensure()
+    if dlen == 32 {
+        return DI_PREFIX
+    }
+    if dlen == 48 {
+        return DI_PREFIX_384
+    }
+    if dlen == 64 {
+        return DI_PREFIX_512
+    }
+    return table_new_i64()
 }
 
 // ---- 字节 <-> bigint ----
@@ -100,12 +125,20 @@ func bytes_from_bn(bi: table<i64>, k: i64) -> table<i64> {
     return out
 }
 
-// ---- RSA-PKCS1 v1.5（SHA-256）----
+// ---- RSA-PKCS1 v1.5（摘要长度 32/48/64 自适应：SHA-256/384/512）----
 func verify_pkcs1(n_bytes: table<i64>, e_bytes: table<i64>, sig_bytes: table<i64>, digest: table<i64>) -> bool {
     ensure()
+    var dlen: i64 = len(digest)
+    var prefix = di_prefix_for(dlen)
+    if len(prefix) == 0 {
+        return false
+    }
+    // EM = 0x00 || 0x01 || PS(0xFF…) || 0x00 || DigestInfo(prefix+dlen)
+    // 模长下界：2 + 至少 8 字节 PS + 1 + prefix + digest
+    var need: i64 = 2 + 8 + 1 + len(prefix) + dlen
     var nb = strip_lead0(n_bytes)
     var k: i64 = len(nb)
-    if k == 0 || len(sig_bytes) > k {
+    if k == 0 || len(sig_bytes) > k || k < need {
         return false
     }
     var nbi = bn_from_bytes(nb)
@@ -116,13 +149,11 @@ func verify_pkcs1(n_bytes: table<i64>, e_bytes: table<i64>, sig_bytes: table<i64
     }
     var m = bigint.powmod(sbi, ebi, nbi)
     var em = bytes_from_bn(m, k)
-    if k < 54 {
-        return false
-    }
     if em[0] != 0x00 || em[1] != 0x01 {
         return false
     }
-    var ps: i64 = k - 54
+    var di_total: i64 = len(prefix) + dlen
+    var ps: i64 = k - 3 - di_total
     var i: i64 = 2
     while i < 2 + ps {
         if em[i] != 0xFF {
@@ -133,18 +164,18 @@ func verify_pkcs1(n_bytes: table<i64>, e_bytes: table<i64>, sig_bytes: table<i64
     if em[2 + ps] != 0x00 {
         return false
     }
-    // DigestInfo = prefix(19) || digest(32)
+    // DigestInfo = prefix || digest
     var o: i64 = 2 + ps + 1
     var j: i64 = 0
-    while j < len(DI_PREFIX) {
-        if em[o + j] != DI_PREFIX[j] {
+    while j < len(prefix) {
+        if em[o + j] != prefix[j] {
             return false
         }
         j = j + 1
     }
     j = 0
-    while j < 32 {
-        if em[o + len(DI_PREFIX) + j] != digest[j] {
+    while j < dlen {
+        if em[o + len(prefix) + j] != digest[j] {
             return false
         }
         j = j + 1
@@ -260,7 +291,9 @@ func verify_pss(n_bytes: table<i64>, e_bytes: table<i64>, sig_bytes: table<i64>,
 
 // ECDSA 签名归一化：DER（0x30…，72B，OpenSSL 实况）→ 原始 r||s（64B）。
 // 失败（结构不符）返回空表——调用方按原始 64B 处理。
-func ecdsa_der_to_raw(cv: table<i64>) -> table<i64> {
+// DER 序列 SEQUENCE{INTEGER r, INTEGER s} → 定长 r‖s。
+// coord = 单边字节数（P-256=32，P-384=48）。长度不符返回空表。
+func ecdsa_der_to_raw_n(cv: table<i64>, coord: i64) -> table<i64> {
     var out = table_new_i64()
     if len(cv) < 8 || cv[0] != 0x30 {
         return out
@@ -272,7 +305,7 @@ func ecdsa_der_to_raw(cv: table<i64>) -> table<i64> {
             return table_new_i64()
         }
         var vlen: i64 = cv[p + 1]
-        if vlen < 1 || vlen > 33 || p + 2 + vlen > len(cv) {
+        if vlen < 1 || vlen > coord + 1 || p + 2 + vlen > len(cv) {
             return table_new_i64()
         }
         var j: i64 = p + 2
@@ -281,8 +314,8 @@ func ecdsa_der_to_raw(cv: table<i64>) -> table<i64> {
         if vlen > 1 && cv[j] == 0 {
             j = j + 1
         }
-        // 补零到 32 字节（r/s 值可能 < 2^248）
-        var pad: i64 = 32 - (vend - j)
+        // 补零到 coord 字节（r/s 值可能 < 位长）
+        var pad: i64 = coord - (vend - j)
         var z: i64 = 0
         while z < pad {
             table_push(out, 0)
@@ -295,27 +328,67 @@ func ecdsa_der_to_raw(cv: table<i64>) -> table<i64> {
         p = vend
         i = i + 1
     }
-    if len(out) != 64 {
+    if len(out) != coord * 2 {
         return table_new_i64()
     }
     return out
 }
 
+// P-256 便捷入口（既有调用点保持 64B 语义）。
+func ecdsa_der_to_raw(cv: table<i64>) -> table<i64> {
+    return ecdsa_der_to_raw_n(cv, 32)
+}
+
 func verify_ecdsa(immut point: table<i64>, immut sig: table<i64>, immut digest: table<i64>) -> bool {
-    if len(point) != 65 || point[0] != 0x04 || len(digest) != 32 {
+    if len(digest) == 0 {
         return false
     }
-    var raw = sig
-    // 宽容 DER：TLS 规范为 64B 原始 r||s，实况 OpenSSL s_server 曾发 72B DER
-    if len(sig) != 64 {
-        var rr = ecdsa_der_to_raw(sig)
-        if len(rr) != 64 {
-            return false
+    // 曲线按公钥点长判别：65B（0x04‖X32‖Y32）= P-256；97B（X48‖Y48）= P-384。
+    if len(point) == 65 && point[0] == 0x04 {
+        // P-256 的 ECDSA 以 32 字节摘要参与运算：SHA-384/512 须按 FIPS 186-4 §6.4
+        // 取最左 32 字节（等价于 z = 摘要高位截断到曲线位长）。
+        var z = digest
+        if len(z) > 32 {
+            z = tbt.sub(z, 0, 32)
         }
-        raw = rr
+        var raw = sig
+        // 宽容 DER：TLS 规范为 64B 原始 r||s，实况 OpenSSL s_server 曾发 72B DER
+        if len(sig) != 64 {
+            var rr = ecdsa_der_to_raw(sig)
+            if len(rr) != 64 {
+                return false
+            }
+            raw = rr
+        }
+        var pub_hex = tbt.bytes_to_hex(point)   // 0x04||X||Y（65B）→ 130 hex
+        return ecdsa.verify(pub_hex, tbt.bytes_to_hex(z), tbt.bytes_to_hex(raw))
     }
-    var pub_hex = tbt.bytes_to_hex(point)   // 0x04||X||Y（65B）→ 130 hex
-    return ecdsa.verify(pub_hex, tbt.bytes_to_hex(digest), tbt.bytes_to_hex(raw))
+    if len(point) == 97 && point[0] == 0x04 {
+        // P-384：z 取摘要最左 48 字节（SHA-256 摘要须右侧补零到 48 字节——
+        // FIPS 186-4 §6.4 规定 z 为「摘要最左 min(N, outlen) 位」，故 SHA-256
+        // 摘要直接左对齐使用，高位在前）。
+        var z384 = table_new_i64()
+        var i: i64 = 0
+        while i < 48 {
+            var b: i64 = 0
+            if i < len(digest) {
+                b = digest[i]
+            }
+            table_push(z384, b)
+            i = i + 1
+        }
+        var raw384 = sig
+        if len(sig) != 96 {
+            var rr384 = ecdsa_der_to_raw_n(sig, 48)
+            if len(rr384) != 96 {
+                return false
+            }
+            raw384 = rr384
+        }
+        var pub_hex384 = tbt.bytes_to_hex(point)   // 0x04||X||Y（97B）→ 194 hex
+        return p384.verify(pub_hex384, tbt.bytes_to_hex(z384), tbt.bytes_to_hex(raw384))
+    }
+    return false
 }
 
 // ---- SPKI 解析 ----
@@ -351,8 +424,12 @@ func x509_parse_spki(spki_der: table<i64>) -> (bool, bool, table<i64>, table<i64
     } else if tbt.eq(ob, tbt.hex_to_bytes("2a8648ce3d0201")) && ek >= 0 {
         ecF = true
         var bb = der.value_at(ek)
+        // BIT STRING 内容 = 1 字节 unused-bits(0) + 未压缩点。
+        // 点数长决定曲线：P-256 65B（bb=66）/ P-384 97B（bb=98）。
         if len(bb) == 66 && bb[1] == 0x04 {
             pt = tbt.sub(bb, 1, 65)
+        } else if len(bb) == 98 && bb[1] == 0x04 {
+            pt = tbt.sub(bb, 1, 97)
         }
     }
     return (rsaF, ecF, n, e, pt)
@@ -376,19 +453,65 @@ func lower(s: string) -> string {
     return out
 }
 
+// 单个 dNSName 是否与 host 匹配（RFC 6125 §6.4.3）：
+//   - 精确匹配（大小写不敏感）；或
+//   - 左侧单标签通配 "*.rest"：匹配 "<任意单标签>.rest"（且只匹配一层，
+//     "*.a.com" 不匹配 "a.com" 也不匹配 "x.y.a.com"）。
+func dnsname_match(pattern: string, host: string) -> bool {
+    var p = lower(pattern)
+    var h = lower(host)
+    if p == h {
+        return true
+    }
+    if str_len(p) < 3 {
+        return false
+    }
+    if str_byte(p, 0) != 42 {        // '*'
+        return false
+    }
+    if str_byte(p, 1) != 46 {        // '.'
+        return false
+    }
+    // rest = "*.rest" 去掉 '*' 后的部分（以 '.' 起），长度 np-1
+    var np = str_len(p)
+    var nh = str_len(h)
+    var rest_len = np - 1
+    if nh <= rest_len {
+        return false
+    }
+    // host 后缀必须与 rest 逐字节相等（大小写已统一）
+    var off = nh - rest_len
+    var k: i64 = 0
+    while k < rest_len {
+        if str_byte(h, off + k) != str_byte(p, 1 + k) {
+            return false
+        }
+        k = k + 1
+    }
+    // rest 之前只能有「一个标签」：prefix 内不得出现 '.'
+    var i2: i64 = 0
+    while i2 < off {
+        if str_byte(h, i2) == 46 {
+            return false
+        }
+        i2 = i2 + 1
+    }
+    return true
+}
+
 // host 命中当前已 parse 证书的 SAN dNSName 或 CN（无 SAN 时回退 CN）。
 func hostname_match(host: string) -> bool {
     var h = lower(host)
     var sans = x509.san_list()
     var i: i64 = 0
     while i < len(sans) {
-        if lower(sans[i]) == h {
+        if dnsname_match(sans[i], h) {
             return true
         }
         i = i + 1
     }
     if len(sans) == 0 {
-        return lower(x509.cn()) == h
+        return dnsname_match(x509.cn(), h)
     }
     return false
 }
@@ -435,13 +558,37 @@ func build_inner(leaf: table<i64>, store: table<any>) -> table<any> {
 
 // ---- 校验 ----
 
+// 按签名算法码计算 tbs 的摘要（长度由哈希族决定：32/48/64）。
+// 返回空表表示算法未知——调用方据此拒绝，不降级为「跳过校验」。
+func digest_for(sigid: i64, tbs: table<i64>) -> table<i64> {
+    if sigid < 0 {
+        return table_new_i64()
+    }
+    var dlen = x509.sig_digest_len(sigid)
+    if dlen == 32 {
+        return thash.sha256(tbs)
+    }
+    if dlen == 48 {
+        return thash.sha384(tbs)
+    }
+    if dlen == 64 {
+        // SHA-512：thash 只提供 sha256/sha384；用 std/sha512 的字节表入口
+        var h = s512.sha512_bytes(tbs)
+        return tbt.hex_to_bytes(h)
+    }
+    return table_new_i64()
+}
+
 func verify_level_spki(spki_der: table<i64>, tbs_bytes: table<i64>, sig_bytes: table<i64>, digest: table<i64>, algo: i64) -> bool {
     var (isf, ief, nb, eb, pt) = x509_parse_spki(spki_der)
+    // algo 编码：低 4 位 = 密钥族（0=RSA-PKCS1 / 1=RSA-PSS / 2=ECDSA），
+    // 高位 = 哈希族（0=SHA256 / 1=SHA384 / 2=SHA512）。只用低位判定密钥族。
+    var fam: i64 = algo & 0x0F
     if isf {
-        if algo == 0 {
+        if fam == 0 {
             return verify_pkcs1(nb, eb, sig_bytes, digest)
         }
-        if algo == 1 {
+        if fam == 1 {
             return verify_pss(nb, eb, sig_bytes, digest)
         }
         return false
@@ -493,7 +640,10 @@ pub func verify(ch: table<any>, roots: table<any>, host: string) -> bool {
         if now < x509.not_before() || now > x509.not_after() {
             return false
         }
-        var ldigest = thash.sha256(ltbs)
+        var ldigest = digest_for(lid, ltbs)
+        if len(ldigest) == 0 {
+            return false
+        }
         var cu = x509.parse(upper_der)
         if cu == false {
             return false
@@ -505,7 +655,11 @@ pub func verify(ch: table<any>, roots: table<any>, host: string) -> bool {
         i = i - 1
     }
 
-    // 信任锚：链顶 SPKI 命中 roots
+    // 信任锚判定（两条路径任一成立即通过）：
+    //   ① 链顶自身就是信任锚（自签根直接出现在链上）→ SPKI 命中 roots。
+    //   ② 链顶是「交叉签名证书」→ 其 issuer 指向真正的自签根，而该根不在链上。
+    //      此时按 issuer 名在信任库里找根证书补齐链尾，再校验「链顶由该根签发」。
+    //      RFC 5280 §6.1 的信任锚构建允许这样补齐；安全性不降级（仍验签+有效期）。
     var top_der = as_table_i64(ch[n - 1])
     var ct = x509.parse(top_der)
     if ct == false {
@@ -516,7 +670,35 @@ pub func verify(ch: table<any>, roots: table<any>, host: string) -> bool {
     }
     var top_spki = x509.spki()
     if anchor_hit(top_spki, roots) == false {
-        return false
+        // 路径 ②：按 issuer 名补齐缺失的根
+        var top_issuer = x509.issuer_der()
+        var top_tbs = x509.tbs()
+        var top_sig = x509.sig()
+        var top_lid = x509.sig_id()
+        var root_idx = ca.find_root_by_issuer(top_issuer)
+        if root_idx < 0 {
+            return false
+        }
+        var root_der = ca.root_der(root_idx)
+        if len(root_der) == 0 {
+            return false
+        }
+        // 根的 SPKI 必须确实在信任锚集内（防止信任库被替换后绕过）
+        if x509.parse(root_der) == false {
+            return false
+        }
+        var root_spki = x509.spki()
+        if anchor_hit(root_spki, roots) == false {
+            return false
+        }
+        // 校验「链顶由根签发」：用根 SPKI 验链顶签名
+        var top_digest = digest_for(top_lid, top_tbs)
+        if len(top_digest) == 0 {
+            return false
+        }
+        if verify_level_spki(root_spki, top_tbs, top_sig, top_digest, top_lid) == false {
+            return false
+        }
     }
 
     // 主机名：叶子

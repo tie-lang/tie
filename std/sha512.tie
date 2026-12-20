@@ -37,6 +37,7 @@ type tie<class>
 // 顶层常量（懒构建）：K 轮常量（80×64 位 = 160 个 32 位半分）与初始状态（8×2 半分）。
 var s5_k: table<i64>;    // K[0..79] 每个 64 位字拆 [hi,lo]，共 160 项
 var s5_h0: table<i64>;   // 初始状态 H[0..7]，每字 [hi,lo]，共 16 项
+var s5_h0_384: table<i64>;  // SHA-384 初始状态（第 9..16 个质数平方根小数），共 16 项
 
 namespace sha512;
 
@@ -90,6 +91,24 @@ func ensure_h0() {
         var lo: i64 = parse_hex32(substr(hs, i * 16 + 8, i * 16 + 16))
         table_push(s5_h0, hi)
         table_push(s5_h0, lo)
+        i = i + 1
+    }
+}
+
+// SHA-384 初始状态：第 9..16 个质数（23,29,31,37,41,43,47,53）平方根小数部分
+// 的前 64 位（FIPS 180-4 §5.3.4）。与 SHA-512 的差别仅在此 IV 与输出截断（48 字节）。
+func ensure_h0_384() {
+    if len(s5_h0_384) > 0 {
+        return
+    }
+    var hs = "cbbb9d5dc1059ed8629a292a367cd5079159015a3070dd17152fecd8f70e5939" +
+             "67332667ffc00b318eb44a8768581511db0c2e0d64f98fa747b5481dbefa4fa4"
+    var i: i64 = 0
+    while i < 8 {
+        var hi: i64 = parse_hex32(substr(hs, i * 16, i * 16 + 8))
+        var lo: i64 = parse_hex32(substr(hs, i * 16 + 8, i * 16 + 16))
+        table_push(s5_h0_384, hi)
+        table_push(s5_h0_384, lo)
         i = i + 1
     }
 }
@@ -352,10 +371,10 @@ func compress_block(st: ref table<i64>, wv: ref table<i64>, pt: table<i64>, n: i
     st[15] = nh0[1]
 }
 
-// SHA-512 主入口（字节表版，密码流程内部使用）：计算字节表 pt 的摘要，128 位 hex。
-func sha512_core(pt: table<i64>) -> string {
+// SHA-512/SHA-384 共用主入口：iv 为 8 个 64 位初始状态（高/低 32 位交替 16 项），
+// out_words 为输出字数（SHA-512=8，SHA-384=6）。摘要以 hex 串返回。
+func sha512_core_iv(pt: table<i64>, immut iv: table<i64>, out_words: i64) -> string {
     ensure_k()
-    ensure_h0()
     var n: i64 = len(pt)
     // 填充：n + 1(0x80) + 零填充使 ≡112 (mod 128) + 16 字节长度
     var rem = (n + 1) % 128
@@ -368,9 +387,8 @@ func sha512_core(pt: table<i64>) -> string {
 
     var st = table_new_i64()
     var i: i64 = 0
-    while i < 8 {
-        table_push(st, s5_h0[2 * i])
-        table_push(st, s5_h0[2 * i + 1])
+    while i < len(iv) {
+        table_push(st, iv[i])
         i = i + 1
     }
     var wv = table_new_i64()
@@ -386,11 +404,24 @@ func sha512_core(pt: table<i64>) -> string {
     }
     var out: string = ""
     i = 0
-    while i < 8 {
+    while i < out_words {
         out = out + hex8(st[2 * i]) + hex8(st[2 * i + 1])
         i = i + 1
     }
     return out
+}
+
+// SHA-512 主入口（字节表版，密码流程内部使用）：计算字节表 pt 的摘要，128 位 hex。
+func sha512_core(pt: table<i64>) -> string {
+    ensure_h0()
+    return sha512_core_iv(pt, s5_h0, 8)
+}
+
+// SHA-384 主入口（字节表版）：IV 取第 9..16 个质数平方根小数部分（FIPS 180-4 §5.3.4），
+// 输出截断为前 6 个 64 位字（48 字节 / 96 位 hex）。
+func sha384_core(pt: table<i64>) -> string {
+    ensure_h0_384()
+    return sha512_core_iv(pt, s5_h0_384, 6)
 }
 
 // 32 位值 → 8 位小写十六进制（大端 nibble 序）。
@@ -421,5 +452,23 @@ pub func sha512(s: string) -> string {
 // 公有：对字节表（0..255）求 SHA-512 —— 供密码流程对无法用字符串承载的原始字节哈希。
 pub func sha512_bytes(pt: table<i64>) -> string {
     return sha512_core(pt)
+}
+
+// 公有：对任意 UTF-8 字符串的原始字节求 SHA-384（纯字节语义，同 sha512）。
+// 摘要 48 字节 / 96 位 hex——证书链 ECDSA-SHA384 验签与 TLS 套件 0x1302 需要。
+pub func sha384(s: string) -> string {
+    var pt = table_new_i64()
+    var i: i64 = 0
+    var nb: i64 = len(s)
+    while i < nb {
+        table_push(pt, str_byte(s, i))
+        i = i + 1
+    }
+    return sha384_core(pt)
+}
+
+// 公有：对字节表（0..255）求 SHA-384。
+pub func sha384_bytes(pt: table<i64>) -> string {
+    return sha384_core(pt)
 }
 

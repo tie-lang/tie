@@ -1,0 +1,194 @@
+type tie<class, unsafe:ext, unsafe:mem>
+// ============================================================================
+// sys/certstore.tie —— 系统信任根证书存储（命名空间 sys_cert）
+//
+// 目标：把**操作系统信任库**中的根证书以完整 DER 交给 tie 程序，作为 TLS
+//   证书链校验的信任锚。相比把根证书硬编码进源码：随系统更新自动生效、
+//   不携带过期根、不必手工转录；用户的信任决策（企业根、根替换）直接生效。
+//
+// Windows 实现：crypt32 的 ROOT 系统存储
+//   CertOpenSystemStoreW(0, L"ROOT")
+//   → CertEnumCertificatesInStore 逐张取 PCCERT_CONTEXT
+//   → 读 CERT_CONTEXT.pbCertEncoded(@8) / .cbCertEncoded(@16) 拷出 DER
+//   （CertEnumCertificatesInStore 传上一张即释放上一张；末尾返回 NULL）
+//   → CertCloseStore
+//
+// 非 Windows：available() 返回 false、roots_der() 返回空表，调用方回退到
+//   内置根（ca.tie 的内嵌集合）。
+//
+// 动态加载纪律（对齐 std/csprng 的裁决）：crypt32 的导出**不写静态 extern**
+//   ——静态 extern 会让编译器置 tie-interp 桥链接位，缺 tie_interp.lib 即
+//   链接失败。这里走 load_library/get_proc/dyn_call 在运行期解析。
+//
+// 接口：
+//   sys_cert.available() -> bool          本平台能否枚举系统信任库
+//   sys_cert.roots_der() -> table<any>    每个元素是根证书 DER（table<i64>，0..255）
+//   sys_cert.roots_count() -> i64         已枚举到的根数量
+//
+// 缓存：首次调用枚举一次并缓存在模块全局，后续直接返回同一张表（内容只读）。
+// 安全域：unsafe:ext（动态符号）+ unsafe:mem（裸内存读写）；所有裸指针
+//   即用即释放，对外只交出 tie 表。
+// ============================================================================
+
+// ---- 模块级状态（命名空间外）：动态符号地址 + 枚举结果缓存 ----
+var g_cert_lib: i64 = 0        // crypt32.dll 模块句柄（0 = 未加载）
+var g_cert_open: i64 = 0       // CertOpenSystemStoreW
+var g_cert_enum: i64 = 0       // CertEnumCertificatesInStore
+var g_cert_close: i64 = 0      // CertCloseStore
+var g_cert_tried: i64 = 0      // 0 = 未尝试，1 = 已尝试（成功或失败）
+var g_cert_ok: i64 = 0         // 1 = 枚举成功
+var g_cert_rows: table<any> = []   // 缓存：每个元素 table<i64>（根证书 DER）
+
+namespace sys_cert;
+
+// ---------- 裸内存读取 ----------
+
+// 读 8 字节小端（地址来自本进程 alloc 或 crypt32 返回的结构体）。
+@[safety.provided("地址由本模块传入（Win32 结构体/自分配缓冲），只读 8 字节")]
+func rd64(addr: i64) -> i64 {
+    unsafe {
+        var p: ptr<u8> = int_to_ptr(addr)
+        var v: i64 = 0
+        var k: i64 = 0
+        while k < 8 {
+            var q: ptr<u8> = ptr_add(p, k)
+            var b = to_i64(deref(q)) & 0xFF
+            v = v | (b << (k * 8))
+            k = k + 1
+        }
+        return v
+    }
+}
+
+// 读 4 字节小端（CERT_CONTEXT.cbCertEncoded 等 u32 字段）。
+@[safety.provided("地址由本模块传入（Win32 结构体），只读 4 字节")]
+func rd32(addr: i64) -> i64 {
+    unsafe {
+        var p: ptr<u8> = int_to_ptr(addr)
+        var v: i64 = 0
+        var k: i64 = 0
+        while k < 4 {
+            var q: ptr<u8> = ptr_add(p, k)
+            var b = to_i64(deref(q)) & 0xFF
+            v = v | (b << (k * 8))
+            k = k + 1
+        }
+        return v
+    }
+}
+
+// 构造 UTF-16LE 宽串（含结尾 NUL），调用方负责 free。
+@[safety.provided("仅分配并写入自有缓冲，不触碰调用方内存")]
+func wide(s: string) -> ptr<u8> {
+    unsafe {
+        var n = len(s)
+        var buf: ptr<u8> = alloc((n + 1) * 2)
+        var i: i64 = 0
+        while i < n {
+            var cp: i64 = char_code(str_char(s, i))
+            deref_write(ptr_add(buf, i * 2), to_u8(cp & 0xFF))
+            deref_write(ptr_add(buf, i * 2 + 1), to_u8((cp >> 8) & 0xFF))
+            i = i + 1
+        }
+        deref_write(ptr_add(buf, n * 2), to_u8(0))
+        deref_write(ptr_add(buf, n * 2 + 1), to_u8(0))
+        return buf
+    }
+}
+
+// ---------- 动态解析 ----------
+
+// 解析 crypt32 导出。返回 1 = 全部就绪，0 = 不可用（非 Windows / 缺 DLL）。
+@[safety.provided("仅加载系统 crypt32.dll 并缓存导出地址，不改写调用方数据")]
+unsafe func resolve() -> i64 {
+    if g_cert_open != 0 {
+        return 1
+    }
+    if g_cert_lib == 0 {
+        g_cert_lib = load_library("crypt32.dll")
+        if g_cert_lib == 0 {
+            return 0
+        }
+    }
+    g_cert_open = get_proc(g_cert_lib, "CertOpenSystemStoreW")
+    g_cert_enum = get_proc(g_cert_lib, "CertEnumCertificatesInStore")
+    g_cert_close = get_proc(g_cert_lib, "CertCloseStore")
+    if g_cert_open == 0 || g_cert_enum == 0 || g_cert_close == 0 {
+        return 0
+    }
+    return 1
+}
+
+// ---------- 枚举 ----------
+
+// 枚举 ROOT 存储：每张证书拷出 DER 存入 g_cert_rows。返回 1 = 成功。
+func enumerate() -> i64 {
+    if resolve() == 0 {
+        return 0
+    }
+    unsafe {
+        var name = wide("ROOT")
+        var store = dyn_call(g_cert_open, 0, ptr_to_int(name), 0, 0, 0)
+        free(name)
+        if store == 0 {
+            return 0
+        }
+        var prev: i64 = 0
+        var guard: i64 = 0
+        while guard < 4096 {
+            guard = guard + 1
+            var ctx = dyn_call(g_cert_enum, store, prev, 0, 0, 0)
+            if ctx == 0 {
+                break
+            }
+            // CERT_CONTEXT（x64）：dwCertEncodingType@0(u32) / pbCertEncoded@8(ptr)
+            //                      / cbCertEncoded@16(u32) / pCertInfo@24 / hCertStore@32
+            var pb = rd64(ctx + 8)
+            var cb = rd32(ctx + 16)
+            if pb != 0 && cb > 0 && cb < 65536 {
+                var der: table<i64> = table_new_i64()
+                var bp: ptr<u8> = int_to_ptr(pb)
+                var i: i64 = 0
+                while i < cb {
+                    var q: ptr<u8> = ptr_add(bp, i)
+                    table_push(der, to_i64(deref(q)) & 0xFF)
+                    i = i + 1
+                }
+                table_push(g_cert_rows, der)
+            }
+            prev = ctx
+        }
+        dyn_call(g_cert_close, store, 0, 0, 0, 0)
+        return 1
+    }
+}
+
+// 惰性枚举（每进程一次）。
+func ensure() {
+    if g_cert_tried == 1 {
+        return
+    }
+    g_cert_tried = 1
+    g_cert_ok = enumerate()
+}
+
+// ---------- 公共接口 ----------
+
+// 本平台是否可枚举系统信任库（Windows = true）。
+pub func available() -> bool {
+    ensure()
+    return g_cert_ok == 1
+}
+
+// 系统信任根证书的完整 DER（每个元素 table<i64>）。不可用平台返回空表。
+// 表内容只读、跨调用共享（缓存）。
+pub func roots_der() -> table<any> {
+    ensure()
+    return g_cert_rows
+}
+
+// 已枚举到的根数量。
+pub func roots_count() -> i64 {
+    ensure()
+    return len(g_cert_rows)
+}

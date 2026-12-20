@@ -1,4 +1,4 @@
-type tie<class, unsafe:mem>
+type tie<class, unsafe:mem, unsafe:ext>
 // ============================================================================
 // csprng.tie：标准库——加密安全随机（命名空间 csrnd，Windows BCryptGenRandom）。
 // 用途：TLS 密钥材料（x25519/P-256 临时私钥）、ClientHello random、session id
@@ -13,15 +13,38 @@ type tie<class, unsafe:mem>
 // 实现：BCryptGenRandom(NULL, buf, n, BCRYPT_USE_SYSTEM_PREFERRED_RNG=0x2)。
 // 实测本平台 NULL 句柄 + dwFlags=0 返回 0xC0000008（STATUS_INVALID_HANDLE）；
 // dwFlags=0x2（系统首选 RNG，Win10 1607+）则成功（FIPS 认可的 CSPRNG）。
-// 只声明 BCryptGenRandom 一个 extern：ext/ecdsa.tie 已声明其余 BCrypt 原语，
-// tie 禁止跨模块重复声明 extern，故本文件不复用提供者打开原语。
-// bcrypt.lib 已由 toolchain 默认链入（同 ext/ecdsa）。
+//
+// 0-Rust 链接纪律（对齐 std/rng_adv.tie 的裁决）：本文件不写静态 unsafe extern
+// 的 BCryptGenRandom——那会让编译器置 tie-interp 桥链接位（缺 tie_interp.lib
+// 即失败）。改为语言内建的动态加载原语（load_library/get_proc/dyn_call，非
+// extern、不置 interp 位）在运行期解析 bcrypt.dll::BCryptGenRandom，与
+// rng_adv.crypto_bytes 同一系统 CSPRNG 原语、同一调用契约，行为不变。
 // ============================================================================
 
-// ---- BCrypt extern（bcrypt.dll）：句柄/指针 i64、ULONG u32 ----
-unsafe extern func BCryptGenRandom(hAlgorithm: i64, pbBuffer: ptr<u8>, cbBuffer: u32, dwFlags: u32) -> i32
+// ---- 模块级全局：bcrypt 动态句柄 + 函数地址（命名空间外） ----
+var g_csrnd_bcrypt: i64 = 0;   // LoadLibrary("bcrypt.dll") 模块句柄（0=未加载）
+var g_csrnd_gen: i64 = 0;      // BCryptGenRandom 函数地址（0=未解析）
 
 namespace csrnd;
+
+// 惰性解析 bcrypt.dll::BCryptGenRandom。返回 1=可用，0=不可用。
+@[safety.provided("仅加载系统 bcrypt.dll 并缓存导出函数地址，不改写调用方数据")]
+unsafe func bcrypt_ensure() -> i64 {
+    if g_csrnd_gen != 0 {
+        return 1
+    }
+    if g_csrnd_bcrypt == 0 {
+        g_csrnd_bcrypt = load_library("bcrypt.dll")
+        if g_csrnd_bcrypt == 0 {
+            return 0
+        }
+    }
+    g_csrnd_gen = get_proc(g_csrnd_bcrypt, "BCryptGenRandom")
+    if g_csrnd_gen == 0 {
+        return 0
+    }
+    return 1
+}
 
 // n 个加密安全随机字节（0..255）。n<=0 或系统 RNG 失败 → 返回空表。
 pub func strong_bytes(n: i64) -> table<i64> {
@@ -29,10 +52,14 @@ pub func strong_bytes(n: i64) -> table<i64> {
     if n <= 0 {
         return out
     }
+    if bcrypt_ensure() == 0 {
+        return out
+    }
     unsafe {
         var p: ptr<u8> = alloc(n)
         // hAlgorithm=NULL + BCRYPT_USE_SYSTEM_PREFERRED_RNG（系统首选 CSPRNG）
-        if BCryptGenRandom(0, p, to_u32(n), 2u32) != 0 {
+        var rc = dyn_call(g_csrnd_gen, 0, ptr_to_int(p), n, 2, 0)
+        if rc != 0 {
             return table_new_i64()
         }
         var i: i64 = 0
@@ -43,4 +70,3 @@ pub func strong_bytes(n: i64) -> table<i64> {
     }
     return out
 }
-
