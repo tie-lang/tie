@@ -314,6 +314,31 @@ func expand_key(keyb: table<i64>, Nk: i64) -> table<i64> {
     return rk
 }
 
+// ---- 预排密钥（多块/流式复用）----
+// 为什么需要：encrypt_ecb 每次调用都重做「hex 解析 + 密钥扩展」。GCM 每 16 字节
+// 就要加密一个计数块，同一密钥要排上百次——密钥扩展（10/14 轮 SubWord/RotWord）
+// 与 hex 往返一起成为主开销。预排一次、逐块复用即可把这块成本摊掉。
+
+// 密钥扩展，返回 4*(Nr+1) 个字（32 位装在 i64 低 32 位）。key_hex 为 32/64 hex。
+pub func prepare(key_hex: string) -> table<i64> {
+    build_sboxes()
+    var kb = hex_to_bytes(key_hex)
+    var Nk: i64 = len(kb) / 4
+    return expand_key(kb, Nk)
+}
+
+// 用预排密钥就地加密 16 字节块（st 为 16 元素字节表，列主序）。
+pub func encrypt_block_prep(prep: table<i64>, st: ref table<i64>) {
+    var Nr = len(prep) / 4 - 1
+    encrypt_block(st, prep, Nr)
+}
+
+// 用预排密钥就地解密 16 字节块（ECB 单块逆运算，对称接口）。
+pub func decrypt_block_prep(prep: table<i64>, st: ref table<i64>) {
+    var Nr = len(prep) / 4 - 1
+    decrypt_block(st, prep, Nr)
+}
+
 // ---- 块加/解密 ----
 
 func encrypt_block(st: ref table<i64>, rk: table<i64>, Nr: i64) {
