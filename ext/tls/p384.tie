@@ -60,6 +60,13 @@ struct P384Point {
     var inf: bool = true
 }
 
+struct P384Jac {
+    var x: table<i64> = table_new_i64()
+    var y: table<i64> = table_new_i64()
+    var z: table<i64> = table_new_i64()
+    var inf: bool = true
+}
+
 namespace p384;
 
 func ensure() {
@@ -234,6 +241,141 @@ func on_curve(x: table<i64>, y: table<i64>) -> bool {
     return bigint.cmp(lhs, rhs) == 0
 }
 
+// ---- 雅可比坐标（验签热路径）----
+// 仿射点运算每步都要一次域 inversion（bigint.invmod，扩展欧几里得）；一次标量乘
+// 约 384 次倍点 + 192 次点加 ⇒ 500+ 次 inversion，是 P-384 验签 ~0.5s 的根源。
+// 雅可比坐标把 inversion 推迟到最后一次：x = X/Z²、y = Y/Z³，过程只有乘加。
+//
+// 公式取 EFD（Explicit-Formulas Database）的标准式：
+//   倍点 dbl-2001-b（a = -3）／通用加 add-2007-bl。
+// 标量乘用 LSB-first double-and-add：R 与 T 都在雅可比域，结束时一次
+// jac_to_affine（唯一 inversion）。**不按字节取位**——位序依赖 bigint 内部
+// 表示，改用 bigint.shr_bits 逐位右移（与 affine 版同源）。
+
+func jac_inf() -> P384Jac {
+    var r = P384Jac()
+    r.inf = true
+    return r
+}
+
+// 仿射点 → 雅可比（Z=1）。
+func jac_from_aff(ax: table<i64>, ay: table<i64>) -> P384Jac {
+    var r = P384Jac()
+    r.x = ax
+    r.y = ay
+    r.z = g384_one
+    r.inf = false
+    return r
+}
+
+// 8 倍（2·2·2）——倍点公式里多次出现，单列一个避免内联歧义。
+func eight_mod(a: table<i64>) -> table<i64> {
+    var t2 = add_mod(a, a)
+    var t4 = add_mod(t2, t2)
+    return add_mod(t4, t4)
+}
+
+// 3 倍。
+func three_mod(a: table<i64>) -> table<i64> {
+    return add_mod(add_mod(a, a), a)
+}
+
+// 2P（雅可比，a=-3）：
+//   delta=Z², gamma=Y², beta=X·gamma, alpha=3(X-delta)(X+delta)
+//   X3=alpha²-8beta, Z3=(Y+Z)²-gamma-delta, Y3=alpha(4beta-X3)-8gamma²
+func jac_double(P: P384Jac) -> P384Jac {
+    var r = P384Jac()
+    if P.inf {
+        r.inf = true
+        return r
+    }
+    var delta = sq_mod(P.z)
+    var gamma = sq_mod(P.y)
+    var beta = mul_mod(P.x, gamma)
+    var alpha = mul_mod(mul_mod(g384_three, sub_mod(P.x, delta)), add_mod(P.x, delta))
+    var x3 = sub_mod(sq_mod(alpha), eight_mod(beta))
+    var beta2 = add_mod(beta, beta)
+    var beta4 = add_mod(beta2, beta2)
+    var y3 = sub_mod(mul_mod(alpha, sub_mod(beta4, x3)), eight_mod(sq_mod(gamma)))
+    var z3 = sub_mod(sub_mod(sq_mod(add_mod(P.y, P.z)), gamma), delta)
+    r.x = x3
+    r.y = y3
+    r.z = z3
+    r.inf = false
+    return r
+}
+
+// P + Q（雅可比 + 雅可比，add-2007-bl）。同点时退化为倍点，互为相反点时无穷远。
+func jac_add(P: P384Jac, Q: P384Jac) -> P384Jac {
+    var r = P384Jac()
+    if P.inf {
+        return Q
+    }
+    if Q.inf {
+        return P
+    }
+    var z1z1 = sq_mod(P.z)
+    var z2z2 = sq_mod(Q.z)
+    var u1 = mul_mod(P.x, z2z2)
+    var u2 = mul_mod(Q.x, z1z1)
+    var s1 = mul_mod(mul_mod(P.y, Q.z), z2z2)
+    var s2 = mul_mod(mul_mod(Q.y, P.z), z1z1)
+    if bigint.cmp(u1, u2) == 0 {
+        if bigint.cmp(s1, s2) == 0 {
+            return jac_double(P)
+        }
+        r.inf = true
+        return r
+    }
+    var hh = sub_mod(u2, u1)
+    var rr = add_mod(sub_mod(s2, s1), sub_mod(s2, s1))
+    var hh2 = sq_mod(hh)
+    var i4 = mul_mod(g384_two, hh)
+    i4 = sq_mod(i4)
+    var jj = mul_mod(hh, i4)
+    var vv = mul_mod(u1, i4)
+    var x3 = sub_mod(sub_mod(sq_mod(rr), jj), add_mod(vv, vv))
+    var y3 = sub_mod(mul_mod(rr, sub_mod(vv, x3)), mul_mod(g384_two, mul_mod(s1, jj)))
+    var z3 = mul_mod(sub_mod(sub_mod(sq_mod(add_mod(P.z, Q.z)), z1z1), z2z2), hh)
+    r.x = x3
+    r.y = y3
+    r.z = z3
+    r.inf = false
+    return r
+}
+
+// 雅可比 → 仿射（唯一一次 inversion）。Z=0 表示无穷远。
+func jac_to_affine(P: P384Jac) -> (table<i64>, table<i64>, bool) {
+    if P.inf || bigint.is_zero(P.z) {
+        return (table_new_i64(), table_new_i64(), false)
+    }
+    var zi = inv(P.z)
+    var zi2 = sq_mod(zi)
+    var zi3 = mul_mod(zi2, zi)
+    return (mul_mod(P.x, zi2), mul_mod(P.y, zi3), true)
+}
+
+// k·(qx,qy)：LSB-first double-and-add（全雅可比），返回仿射坐标。
+func scalar_mul_jac(k: table<i64>, qx: table<i64>, qy: table<i64>) -> (table<i64>, table<i64>, bool) {
+    var kk = table_new_i64()
+    var ki: i64 = 0
+    while ki < len(k) {
+        table_push(kk, k[ki])
+        ki = ki + 1
+    }
+    var R = jac_inf()
+    var T = jac_from_aff(qx, qy)
+    while bigint.is_zero(kk) == false {
+        var bit = bigint.and(kk, g384_one)
+        if bigint.is_zero(bit) == false {
+            R = jac_add(R, T)
+        }
+        T = jac_double(T)
+        kk = bigint.shr_bits(kk, 1)
+    }
+    return jac_to_affine(R)
+}
+
 // ---- ECDSA 复用入口（对齐 p256.mulf/mulp/addp：保持 Point 私有）----
 
 // k·G → (x, y, ok)；ok=false 表示 k 非法（0 或 ≥n）或结果为无穷点。
@@ -242,11 +384,7 @@ pub func mulf(k: table<i64>) -> (table<i64>, table<i64>, bool) {
     if bigint.is_zero(k) || bigint.cmp(k, g384_n) >= 0 {
         return (table_new_i64(), table_new_i64(), false)
     }
-    var P = scalar_mul(k, pt(g384_gx, g384_gy))
-    if P.inf {
-        return (table_new_i64(), table_new_i64(), false)
-    }
-    return (P.x, P.y, true)
+    return scalar_mul_jac(k, g384_gx, g384_gy)
 }
 
 // k·Q → (x, y, ok)；Q 须已过 on_curve。
@@ -255,11 +393,7 @@ pub func mulp(k: table<i64>, qx: table<i64>, qy: table<i64>) -> (table<i64>, tab
     if bigint.is_zero(k) || bigint.cmp(k, g384_n) >= 0 {
         return (table_new_i64(), table_new_i64(), false)
     }
-    var P = scalar_mul(k, pt(qx, qy))
-    if P.inf {
-        return (table_new_i64(), table_new_i64(), false)
-    }
-    return (P.x, P.y, true)
+    return scalar_mul_jac(k, qx, qy)
 }
 
 // 仿射点加 A+B → (x, y, ok)；ok=false 表示结果为无穷点。
