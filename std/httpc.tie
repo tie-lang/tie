@@ -77,7 +77,10 @@ struct StreamConn {
     var handle: i64 = -1            // 底层 socket 句柄（明文用；TLS 时冗余存底层句柄）
     var tlsx: Session = Session()   // TLS 会话（kind==1 有效；整体赋值/读取）
     var st: table<i64> = table_new_i64()     // [status, he, bpos, clen, chunked, eof]
-    var buf: table<i64> = table_new_i64()    // 原始接收缓冲（共享引用跨调用持久）
+    // 原始接收缓冲：按需增长。追加经 ref 形参把字段槽地址交给 buf_append，
+    // 表内容就地增长（len/cap/data 就地更新）⇒ 跨调用持久。
+    // **不做定长预分配**：那需要容量上限，超出即静默截断大响应。
+    var buf: table<i64> = table_new_i64()    // 原始接收缓冲（未消费字节 + 已读入正文）
     var head: table<string> = table_new_string()  // 响应头行表
     var err: string = ""            // 失败原因（语义同 Response.err）
     var final_url: string = ""      // 实际响应的 URL
@@ -338,19 +341,42 @@ func build_req(method: string, path: string, host: string, prt: string,
     append_str(req, " ")
     append_str(req, path)
     append_str(req, " HTTP/1.1\r\n")
-    append_str(req, "Host: ")
-    append_str(req, host)
-    if str_len(prt) > 0 {
-        append_str(req, ":")
-        append_str(req, prt)
+    // 调用方若已自带 Host 头则跳过（否则重复 Host 会被服务器判 400）。
+    var has_host: bool = false
+    var hh: i64 = 0
+    while hh < len(headers) {
+        if str.starts_with(str.to_lower(headers[hh]), "host:") {
+            has_host = true
+        }
+        hh = hh + 1
     }
-    append_str(req, "\r\n")
+    if has_host == false {
+        append_str(req, "Host: ")
+        append_str(req, host)
+        if str_len(prt) > 0 {
+            append_str(req, ":")
+            append_str(req, prt)
+        }
+        append_str(req, "\r\n")
+    }
     if len(body) > 0 {
         append_str(req, "Content-Length: ")
         append_str(req, to_string(len(body)))
         append_str(req, "\r\n")
     }
-    append_str(req, "Connection: close\r\n")
+    // 调用方若已自带 Connection 头（WebSocket Upgrade 等），不再追加默认 close，
+    // 否则会出现两条互相矛盾的 Connection 头 → 服务器回 400。
+    var has_conn: bool = false
+    var hi: i64 = 0
+    while hi < len(headers) {
+        if str.starts_with(str.to_lower(headers[hi]), "connection:") {
+            has_conn = true
+        }
+        hi = hi + 1
+    }
+    if has_conn == false {
+        append_str(req, "Connection: close\r\n")
+    }
     if len(g_jar) > 0 {
         append_str(req, "Cookie: ")
         append_str(req, jar_string())
@@ -879,20 +905,14 @@ func fill_head(c: StreamConn) -> string {
         }
         var chunk = table_new_i64()
         if c.kind == 1 {
-            var sess = c.tlsx
-            chunk = tls.recv(sess, 65536)
+            chunk = tls.recv(c.tlsx, 65536)
         } else {
             chunk = net.tcp_recv_bytes(c.handle, 65536)
         }
         if len(chunk) == 0 {
             return "connection closed before response headers"
         }
-        var bf = c.buf
-        var i: i64 = 0
-        while i < len(chunk) {
-            table_push(bf, chunk[i])
-            i = i + 1
-        }
+        buf_append(c, chunk)
         g = g + 1
     }
     return "header read limit"
@@ -952,7 +972,8 @@ pub func open_stream(url: string, headers: table<string>) -> StreamConn {
         c.err = rerr
         return c
     }
-    var st = c.st
+    // st 用「本地建表 + 整体赋字段」的写法：`var st = c.st` 后 push 只改副本
+    // （COW），字段仍为空表——实测导致 ws 握手报 malformed response headers。
     var he = head_end(c.buf)
     var stt = parse_status(c.buf, he)
     var hd = parse_headers(c.buf, he)
@@ -961,41 +982,47 @@ pub func open_stream(url: string, headers: table<string>) -> StreamConn {
     if chunked_of(c.buf, he) {
         chk = 1
     }
+    var st = table_new_i64()
     table_push(st, stt)
     table_push(st, he)
     table_push(st, he + 4)
     table_push(st, cl)
     table_push(st, chk)
     table_push(st, 0)
+    c.st = st
     c.head = hd
     return c
 }
 
 // 增量读一次原始字节（明文 net / TLS tls 按 kind 派发）并追加进 c.buf；
-// 返回追加字节数；0 = 对端关闭 / 无更多数据。TLS 会话的表字段（rbuf/rdone/seqs）
+// 返回追加字节数；0 = 对端关闭 / 无更多数据。TLS 会话的表字段（rbuf/seqs）
 // 为共享引用，tls.recv 内部的解密消费推进跨调用持久（无需写回 tlsx）。
 pub func stream_recv(c: StreamConn) -> i64 {
     if c.kind == 1 {
-        var sess = c.tlsx
-        var chunk = tls.recv(sess, 65536)
-        var n = len(chunk)
-        var bf = c.buf
-        var i: i64 = 0
-        while i < n {
-            table_push(bf, chunk[i])
-            i = i + 1
-        }
-        return n
+        var chunk = tls.recv(c.tlsx, 65536)
+        return buf_append(c, chunk)
     }
     var chunk2 = net.tcp_recv_bytes(c.handle, 65536)
-    var n2 = len(chunk2)
-    var bf2 = c.buf
-    var j: i64 = 0
-    while j < n2 {
-        table_push(bf2, chunk2[j])
-        j = j + 1
+    return buf_append(c, chunk2)
+}
+
+// 把 data 全部追加进 c.buf。返回追加字节数。
+// 缓冲是共享表：追加经 ref 形参拿到**字段槽地址**，函数内 table_push 就地
+// 增长（len/cap/data 就地更新）——调用方（含按值传递的 StreamConn）都看得见。
+pub func buf_append(c: StreamConn, data: table<i64>) -> i64 {
+    return tls_buf_push(c.buf, data)
+}
+
+// 追加内核（与 ext/tls 的 rbuf_push 同构）：ref 形参 = 表字段槽地址。
+// 单独成函数是因为 `table_push(c.buf, v)` 不接受字段表达式，而
+// `var b = c.buf` 是 COW 副本（对副本 push 不回写字段）。
+func tls_buf_push(ref t: table<i64>, data: table<i64>) -> i64 {
+    var n: i64 = len(data)
+    if n <= 0 {
+        return 0
     }
-    return n2
+    table_append(t, data, n)   // 批量追加：一次扩容 + 一次 memcpy
+    return n
 }
 
 // 关闭流式连接的底层传输（明文 socket / TLS 会话）。

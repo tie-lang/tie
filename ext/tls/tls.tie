@@ -47,14 +47,16 @@ struct Session {
     var version: i64 = 0                        // 协商版本：0x0304=1.3，0x0303=1.2
     var mode: i64 = 0                           // 13 / 12
     var seqs: table<i64> = table_new_i64()      // [c_seq(发送), s_seq(接收)]（可持久化）
-    var rbuf: table<i64> = table_new_i64()      // 读缓冲（解密明文，跨记录重组）
+    // 读缓冲：只存**未交付**字节，按需增长。追加经 ref 形参把字段槽地址交给
+    // 辅助函数（rbuf_push），表内容就地增长、句柄 len/cap/data 就地更新 ⇒
+    // 跨调用持久。**不做定长预分配**：那需要设容量上限，超出即静默截断。
+    var rbuf: table<i64> = table_new_i64()      // 读缓冲（未交付字节）
     var c_key: table<i64> = table_new_i64()     // 客户端写密钥
     var c_iv: table<i64> = table_new_i64()      // TLS1.3 客户端 iv（12B）/（1.2 不使用）
     var c_salt: table<i64> = table_new_i64()    // TLS1.2 客户端 salt（4B）
     var s_key: table<i64> = table_new_i64()     // 服务端写密钥
     var s_iv: table<i64> = table_new_i64()      // TLS1.3 服务端 iv（12B）/（1.2 不使用）
     var s_salt: table<i64> = table_new_i64()    // TLS1.2 服务端 salt（4B）
-    var rdone: table<i64> = table_new_i64()     // recv 已交付字节数 [consumed]（共享表，跨调用持久）
 }
 
 namespace tls;
@@ -205,10 +207,6 @@ func finish13(s: Session, h: i64, ch_msg: table<i64>, sh_body: table<i64>, serve
     s.s_key = sa_k
     s.s_iv = sa_iv
     s.seqs = new_seqs()
-    s.rbuf = table_new_i64()
-    var rd = s.rdone
-    table_push(rd, 0)
-    s.rdone = rd
     return s
 }
 
@@ -368,14 +366,8 @@ func finish12(s: Session, h: i64, host: string) -> Session {
     s.s_key = s_key
     s.s_salt = s_salt
     s.seqs = new_seqs()
-    var q = s.seqs
-    q[0] = 1        // 客户端应用数据序号（client Finished 已用 0）
-    q[1] = 1        // 服务端应用数据序号（server Finished 已用 0）
-    s.seqs = q
-    s.rbuf = table_new_i64()
-    var rd = s.rdone
-    table_push(rd, 0)
-    s.rdone = rd
+    s.seqs[0] = 1   // 客户端应用数据序号（client Finished 已用 0）
+    s.seqs[1] = 1   // 服务端应用数据序号（server Finished 已用 0）
     return s
 }
 
@@ -423,43 +415,80 @@ pub func send(s: Session, plain: table<i64>) -> bool {
     if h < 0 {
         return false
     }
-    var seqs = s.seqs
+    // seqs 为共享表，就地推进发送序号（重绑定字段不会传播到调用方）。
+    // 序号直接对字段做下标读写（表内容共享），不可经局部变量中转。
     if s.mode == 13 {
-        var rec = tls13.encrypt_record(s.c_key, s.c_iv, seqs[0], 23, plain)
-        seqs[0] = seqs[0] + 1
-        s.seqs = seqs
+        var rec = tls13.encrypt_record(s.c_key, s.c_iv, s.seqs[0], 23, plain)
+        s.seqs[0] = s.seqs[0] + 1
         var n = net.tcp_send_bytes(h, rec)
         return n == len(rec)
     } else if s.mode == 12 {
-        var rec = tls12.encrypt_record(s.c_salt, s.c_key, seqs[0], 0x17, plain)
-        seqs[0] = seqs[0] + 1
-        s.seqs = seqs
+        var rec = tls12.encrypt_record(s.c_salt, s.c_key, s.seqs[0], 0x17, plain)
+        s.seqs[0] = s.seqs[0] + 1
         var n = net.tcp_send_bytes(h, rec)
         return n == len(rec)
     }
     return false
 }
 
-// 阻塞读，跨记录重组解密，最多返回 max 字节（有数据即返回，不等待凑满）。
+// ==================== 读缓冲（就地增长） ====================
+// 为什么用 ref 形参：Session 按值传递，`var x = s.rbuf` 是 COW 副本，对副本
+// push 不会回到字段；而 `table_push(s.rbuf, v)` 不接受字段表达式。把**字段槽
+// 地址**经 ref 形参交给辅助函数后，函数内的 table_push 直接作用在共享的表
+// 句柄上（len/cap/data 就地更新），调用方跨调用可见。这是「结构体字段里的
+// 动态表要增长」的通用写法，不再需要定长预分配。
+
+// 把 data 全部追加到 *t。返回 data 长度。
+// 用 table_append 批量追加（一次扩容 + 一次 memcpy），不逐元素 push——
+// 大正文（MB 级）逐字节 push 是 O(n) 次扩容判定，会主导整体耗时。
+func rbuf_push(ref t: table<i64>, data: table<i64>) -> i64 {
+    var n: i64 = len(data)
+    if n <= 0 {
+        return 0
+    }
+    table_append(t, data, n)
+    return n
+}
+
+// 丢弃 *t 的前 from 字节（把剩余尾巴搬回头部），返回保留后的长度。
+// from<=0 不动；from>=len 直接清空。
+func rbuf_keep_from(ref t: table<i64>, from: i64) -> i64 {
+    var n: i64 = len(t)
+    if from <= 0 {
+        return n
+    }
+    if from >= n {
+        table_trunc(t, 0)
+        return 0
+    }
+    var keep = table_new_i64()
+    var i = from
+    while i < n {
+        table_push(keep, t[i])
+        i = i + 1
+    }
+    table_trunc(t, 0)
+    var kn = len(keep)
+    if kn > 0 {
+        table_append(t, keep, kn)
+    }
+    return kn
+}
+
+// 阻塞读：跨记录取应用数据，最多返回 max 字节（有数据即返回，不等待凑满）。
 // 返回空表表示对端关闭 / 无更多数据。
-// 消费语义（修复）：Session 为值类型，结构字段重新绑定不跨调用传播，
-// 旧实现把剩余读缓冲局部重建后写回「本地副本」字段，调用方 rbuf 仍指向完整旧表，
-// 导致连续多次 recv 返回重复字节的新记录永远读不到。现改为共享表 rdone 记录
-// 「已交付调用方字节数」，recv 以 rdone 为下标起点取新字节并原地更新（共享表内容
-// 变异跨调用持久），rbuf 只累加不压缩（单连接单响应规模，可接受）。
 pub func recv(s: Session, max: i64) -> table<i64> {
     var out = table_new_i64()
-    if max <= 0 {
+    if max <= 0 || s.handle < 0 {
         return out
     }
-    var rd = s.rdone
-    var start: i64 = 0
-    if len(rd) > 0 {
-        start = rd[0]
+    // 1) 缓冲里有未交付字节 → 直接交付
+    if len(s.rbuf) > 0 {
+        return take_out(s, max)
     }
-    // 读缓冲中还没有新字节则持续读记录，直到出现应用数据或对端关闭。
-    var guard2: i64 = 0
-    while len(s.rbuf) <= start && guard2 < 128 {
+    // 2) 否则持续读记录，直到拿到应用数据或对端关闭（每条记录一次，最多 256 条）
+    var guard: i64 = 0
+    while guard < 256 {
         var r: i64 = 0
         if s.mode == 13 {
             r = read_app13(s)
@@ -467,30 +496,33 @@ pub func recv(s: Session, max: i64) -> table<i64> {
             r = read_app12(s)
         }
         if r < 0 {
-            break
+            break           // 关闭 / alert / 错误
         }
-        guard2 = guard2 + 1
+        guard = guard + 1
+        if len(s.rbuf) > 0 {
+            break           // 已灌入应用数据
+        }
     }
-    if len(s.rbuf) <= start {
+    return take_out(s, max)
+}
+
+// 从读缓冲取最多 max 字节交付调用方，并把剩余尾巴搬回缓冲头部。
+// out 用 table_append 一次拷贝（缓冲头部即交付起点），不逐字节 push。
+func take_out(s: Session, max: i64) -> table<i64> {
+    var out = table_new_i64()
+    var avail = len(s.rbuf)
+    if avail <= 0 {
         return out
     }
-    var avail = len(s.rbuf) - start
     var take = avail
     if take > max {
         take = max
     }
-    var i: i64 = 0
-    while i < take {
-        table_push(out, s.rbuf[start + i])
-        i = i + 1
+    if take > 0 {
+        table_append(out, s.rbuf, take)
     }
-    start = start + take
-    // 共享表原地更新已交付位置，跨调用持久（表对象内容变异不受值传递影响）。
-    if len(rd) > 0 {
-        rd[0] = start
-    } else {
-        table_push(rd, start)
-    }
+    // 压缩：未交付尾巴搬回头部（长连接下缓冲不随累计流量增长）
+    rbuf_keep_from(s.rbuf, take)
     return out
 }
 
@@ -517,11 +549,10 @@ func read_app13(s: Session) -> i64 {
         return -1
     }
     var hdr = rec_hdr(len(body))
-    var seqs = s.seqs
-    var recseq = seqs[1]
+    // 序号直接对字段做下标读写（表内容共享）；不可先取局部变量再写回。
+    var recseq = s.seqs[1]
     var (ok, itype, content) = tls13.decrypt_record(s.s_key, s.s_iv, recseq, hdr, body)
-    seqs[1] = recseq + 1
-    s.seqs = seqs
+    s.seqs[1] = recseq + 1
     if ok == false {
         return -1
     }
@@ -531,13 +562,7 @@ func read_app13(s: Session) -> i64 {
     if itype != 23 {
         return 0        // NewSessionTicket 等握手消息，跳过继续
     }
-    var acc = s.rbuf
-    var i: i64 = 0
-    while i < len(content) {
-        table_push(acc, content[i])
-        i = i + 1
-    }
-    s.rbuf = acc
+    rbuf_push(s.rbuf, content)
     return 1
 }
 
@@ -551,23 +576,14 @@ func read_app12(s: Session) -> i64 {
         return 0
     }
     if otype == 23 {
-        var seqs = s.seqs
-        var recseq = seqs[1]
+        var recseq = s.seqs[1]
         var (ok, pt) = tls12.decrypt_record(s.s_salt, s.s_key, recseq, otype, body)
-        seqs[1] = recseq + 1
-        s.seqs = seqs
+        s.seqs[1] = recseq + 1
         if ok == false {
             return -1
         }
-        var acc = s.rbuf
-        var i: i64 = 0
-        while i < len(pt) {
-            table_push(acc, pt[i])
-            i = i + 1
-        }
-        s.rbuf = acc
+        rbuf_push(s.rbuf, pt)
         return 1
     }
-    return -1       // alert（21）等
+    return -1
 }
-
