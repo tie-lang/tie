@@ -57,24 +57,26 @@ func tig_user_call_from(full: string, id: i64, arg_start: i64) -> i64 {
             continue
         }
         if arg_idx < nparams {
-            // by_ref：实参是 Var 时传实参槽地址（局部 alloca %N / 全局 @g），
+            // by_ref：传实参**槽地址**（局部 alloca %N / 全局 @g / 结构体字段链），
             // 函数内 load/store 透过该槽 → 内容修改 + 重绑定都写回调用方。
             // struct 接收者自动 ref（表 ref 原本 table→ptr 一致，
             // struct 聚合类型必须显式 ptr——形参已声明 ptr，实参须同型）
             var ref_flag = sp_refs[sg_off[sig] + arg_idx]
-            if ref_flag == 1 && ast.s_tag(arg_node) == 6 {
-                var anm = interner.intern(sstate.name_str(arg_node))
-                if scope_get_global(anm) >= 0 {
-                    av = g_lookup_alloca
-                    is_ref_arg = 1
-                    // ref 全局实参（标量/表）操作数 kind 用 3（全局地址
-                    // @sym，llvmgen typed_ref/opnd_ref 直引）——kind 0 会把
-                    // "@name" 池 id 当 SSA 值输出 "%N"（N 是池 id 非本函数
-                    // 定义的值）→ opt 报 use of undefined value
-                    if g_lookup_is_global >= 1 {
-                        arg_kind = 3
-                    }
+            if ref_flag == 1 {
+                var (raddr, rkind) = tig_lvalue_addr(arg_node)
+                if raddr < 0 {
+                    // 语义层已验可寻址（sstate.is_addressable：变量/字段链）；
+                    // 走到这里是 irgen 侧漏支持的新形态——响亮拒绝，绝不把值
+                    // 当槽地址传给 callee（会把表句柄的 len 当指针 load）。
+                    sm_err_line = ast.s_line(arg_node)
+                    sm_err_col = ast.s_col(arg_node)
+                    sm_err_msg = "ref 形参需要可寻址实参（变量或字段链），第 " +
+                        to_string(arg_idx + 1) + " 个实参不是左值（函数 " + g_cur_fn_name + "）"
+                    return -1
                 }
+                av = raddr
+                is_ref_arg = 1
+                arg_kind = rkind
             }
         }
         if av < 0 {
