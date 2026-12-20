@@ -1,0 +1,474 @@
+type tie<class, unsafe:ext, unsafe:mem>
+// ============================================================================
+// sys/smtc.tie —— 系统媒体控制（SMTC）纯 tie 访问层（命名空间 sys_smtc）
+//
+// 目标：不依赖任何 C/C++ 桥、不启动子进程，直接由 tie 调用 WinRT
+//       GlobalSystemMediaTransportControlsSessionManager 读取本机各媒体会话
+//       （应用、标题、歌手、专辑、播放状态），供直播模板「正在听」音乐卡使用。
+//
+// 机制（全部经 combase.dll 导出 + COM 虚表直调，均已在 Win10/11 实测）：
+//   RoInitialize(COINIT_MULTITHREADED) → WindowsCreateString(类名) →
+//   RoGetActivationFactory(IID_IGlobalSystemMediaTransportControlsSessionManagerStatics)
+//   → RequestAsync() → 取 IAsyncInfo（QueryInterface IID 00000036-…）轮询
+//   get_Status 至 Completed → IAsyncOperation::GetResults() → SessionManager
+//   → GetSessions() → IVectorView<IGlobalSystemMediaTransportControlsSession>
+//   → 逐会话 get_SourceAppUserModelId / GetPlaybackInfo().get_PlaybackStatus /
+//     TryGetMediaPropertiesAsync()（同样经 IAsyncInfo 轮询）→
+//     MediaProperties.get_Title/get_Artist/get_AlbumTitle。
+//
+// 接口契约：
+//   smtc_available() -> bool                 本平台是否提供（Windows 为 true）
+//   smtc_query() -> table<string>            全部会话，每行 "app\tstatus\ttitle\tartist\talbum"
+//                                             status: 0=Closed 1=Opened 2=Changing
+//                                                     3=Stopped 4=Playing 5=Paused
+//                                            失败返回空表（不抛错）
+//   smtc_pick(rows) -> string                按「网易云优先 + 播放中优先」挑一行
+//   smtc_playing(row) -> bool                status == 4
+//   smtc_field(row, idx) -> string           取行内第 idx 个字段（0 app/1 status/2 title/3 artist/4 album）
+//
+// 安全域：文件级 unsafe:ext（动态符号）与 unsafe:mem（alloc/deref 读写）。
+//   所有裸指针都在本文件内即用即释放，返回给调用方的只有 tie 字符串与表。
+// ============================================================================
+
+var g_smtc_init: i64 = 0
+var g_smtc_ws: i64 = 0
+var g_smtc_wgs: i64 = 0
+var g_smtc_wds: i64 = 0
+var g_smtc_act: i64 = 0
+
+import "../std/string.tie" as smtc_str
+
+// ---------- 底层：内存与虚表 ----------
+
+@[safety.provided("地址来自本进程 alloc/WinRT 返回；只读 8 字节")]
+func _smtc_rd64(addr: i64) -> i64 {
+    unsafe {
+        var p: ptr<u8> = int_to_ptr(addr)
+        var outv: i64 = 0
+        var k: i64 = 0
+        while k < 8 {
+            var q: ptr<u8> = ptr_add(p, k)
+            var b = to_i64(deref(q)) & 0xFF
+            outv = outv | (b << (k * 8))
+            k = k + 1
+        }
+        return outv
+    }
+}
+
+@[safety.provided("obj 为有效 COM 对象；slot 为协议虚表序号（QueryInterface=0）")]
+func _smtc_vabs(obj: i64, slot: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    unsafe {
+        var vt = _smtc_rd64(obj)
+        var fn = _smtc_rd64(vt + slot * 8)
+        return dyn_call_p(fn, obj, a1, a2, a3, 0)
+    }
+}
+
+@[safety.provided("obj 为有效 COM 对象；iid 缓冲 16 字节；返回新接口指针（引用计数已加）或 0")]
+func _smtc_qi(obj: i64, iid: ptr<u8>) -> i64 {
+    unsafe {
+        var o = alloc(8)
+        deref_write(o, 0)
+        var vt = _smtc_rd64(obj)
+        var fn = _smtc_rd64(vt)
+        dyn_call_p(fn, obj, ptr_to_int(iid), ptr_to_int(o), 0, 0)
+        var r = _smtc_rd64(ptr_to_int(o))
+        free(o)
+        return r
+    }
+}
+
+@[safety.provided("新分配 16 字节 GUID 缓冲，调用方 free")]
+func _smtc_guid(a: i64, b: i64, c: i64, d0: i64, d1: i64, d2: i64, d3: i64, d4: i64, d5: i64, d6: i64, d7: i64) -> ptr<u8> {
+    unsafe {
+        var g: ptr<u8> = alloc(16)
+        deref_write(ptr_add(g, 0), to_u8(a & 255))
+        deref_write(ptr_add(g, 1), to_u8((a >> 8) & 255))
+        deref_write(ptr_add(g, 2), to_u8((a >> 16) & 255))
+        deref_write(ptr_add(g, 3), to_u8((a >> 24) & 255))
+        deref_write(ptr_add(g, 4), to_u8(b & 255))
+        deref_write(ptr_add(g, 5), to_u8((b >> 8) & 255))
+        deref_write(ptr_add(g, 6), to_u8(c & 255))
+        deref_write(ptr_add(g, 7), to_u8((c >> 8) & 255))
+        deref_write(ptr_add(g, 8), to_u8(d0))
+        deref_write(ptr_add(g, 9), to_u8(d1))
+        deref_write(ptr_add(g, 10), to_u8(d2))
+        deref_write(ptr_add(g, 11), to_u8(d3))
+        deref_write(ptr_add(g, 12), to_u8(d4))
+        deref_write(ptr_add(g, 13), to_u8(d5))
+        deref_write(ptr_add(g, 14), to_u8(d6))
+        deref_write(ptr_add(g, 15), to_u8(d7))
+        return g
+    }
+}
+
+// ---------- HSTRING ----------
+
+@[safety.provided("s 为本函数新建 HSTRING；返回句柄由调用方 WindowsDeleteString 释放")]
+func _smtc_hstr_new(s: string) -> i64 {
+    unsafe {
+        var n = len(s)
+        var buf: ptr<u8> = alloc((n + 1) * 2)
+        var i: i64 = 0
+        while i < n {
+            var cp: i64 = char_code(str_char(s, i))
+            deref_write(ptr_add(buf, i * 2), to_u8(cp & 0xFF))
+            deref_write(ptr_add(buf, i * 2 + 1), to_u8((cp >> 8) & 0xFF))
+            i = i + 1
+        }
+        deref_write(ptr_add(buf, n * 2), to_u8(0))
+        deref_write(ptr_add(buf, n * 2 + 1), to_u8(0))
+        var o = alloc(8)
+        deref_write(o, 0)
+        var hr = dyn_call(g_smtc_ws, ptr_to_int(buf), n, ptr_to_int(o), 0, 0)
+        var h: i64 = 0
+        if hr >= 0 {
+            h = _smtc_rd64(ptr_to_int(o))
+        }
+        free(o)
+        free(buf)
+        return h
+    }
+}
+
+@[safety.provided("h 为有效 HSTRING 或 0；只读字符缓冲，不修改")]
+func _smtc_hstr_str(h: i64) -> string {
+    unsafe {
+        if h == 0 {
+            return ""
+        }
+        var raw = dyn_call_p(g_smtc_wgs, h, 0, 0, 0, 0)
+        if raw == 0 {
+            return ""
+        }
+        var outp = ""
+        var i: i64 = 0
+        while i < 4096 {
+            var p: ptr<u8> = int_to_ptr(raw + i * 2)
+            var lo = to_i64(deref(p)) & 0xFF
+            var p2: ptr<u8> = int_to_ptr(raw + i * 2 + 1)
+            var hi = to_i64(deref(p2)) & 0xFF
+            var cp = lo + (hi << 8)
+            if cp == 0 {
+                break
+            }
+            outp = outp + str_from_code(cp)
+            i = i + 1
+        }
+        return outp
+    }
+}
+
+// ---------- 异步等待 ----------
+
+// 轮询 IAsyncInfo（QueryInterface 取得）至终态；返回 status：1=Completed
+// 2=Error 3=Canceled 0=Started；-1=QI 失败。最多约 3 秒（30 × 100ms）。
+@[safety.provided("op 为有效异步对象（本函数 QueryInterface 后释放）")]
+func _smtc_wait(op: i64) -> i64 {
+    unsafe {
+        var iid = _smtc_guid(0x00000036, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46)
+        var ai = _smtc_qi(op, iid)
+        free(iid)
+        if ai == 0 {
+            return -1
+        }
+        var buf = alloc(8)
+        var guard: i64 = 0
+        var st: i64 = 0
+        while guard < 300 {
+            deref_write(buf, 0)
+            _smtc_vabs(ai, 7, ptr_to_int(buf), 0, 0)   // IAsyncInfo::get_Status
+            st = to_i64(deref(buf))
+            if st == 1 || st == 2 || st == 3 {
+                break
+            }
+            // 让出 CPU 给 WinRT 线程；短等待使首调延迟可控
+            var h = load_library("kernel32.dll")
+            var sl = get_proc(h, "Sleep")
+            dyn_call(sl, 10, 0, 0, 0, 0)
+            guard = guard + 1
+        }
+        free(buf)
+        _smtc_vabs(ai, 2, 0, 0, 0)   // Release（IUnknown::Release）
+        return st
+    }
+}
+
+// IAsyncOperation<T>::GetResults（槽 8）→ 结果对象 ptr
+@[safety.provided("op 为已完成 IAsyncOperation<T>；结果对象交调用方 Release")]
+func _smtc_result(op: i64) -> i64 {
+    unsafe {
+        var o = alloc(8)
+        deref_write(o, 0)
+        _smtc_vabs(op, 8, ptr_to_int(o), 0, 0)
+        var r = _smtc_rd64(ptr_to_int(o))
+        free(o)
+        return r
+    }
+}
+
+// 取 HSTRING 属性并释放；失败返回 ""
+@[safety.provided("obj 为有效对象；slot 为属性 getter 槽；返回新字符串")]
+func _smtc_str_prop(obj: i64, slot: i64) -> string {
+    unsafe {
+        var o = alloc(8)
+        deref_write(o, 0)
+        var hr = _smtc_vabs(obj, slot, ptr_to_int(o), 0, 0)
+        if hr < 0 {
+            free(o)
+            return ""
+        }
+        var h = _smtc_rd64(ptr_to_int(o))
+        free(o)
+        var s = _smtc_hstr_str(h)
+        if h != 0 {
+            dyn_call(g_smtc_wds, h, 0, 0, 0, 0)
+        }
+        return s
+    }
+}
+
+// 取 i64 出参属性；失败返回 -1
+@[safety.provided("obj 为有效对象；slot 为属性 getter 槽")]
+func _smtc_i64_prop(obj: i64, slot: i64) -> i64 {
+    unsafe {
+        var o = alloc(8)
+        deref_write(o, 0)
+        var hr = _smtc_vabs(obj, slot, ptr_to_int(o), 0, 0)
+        if hr < 0 {
+            free(o)
+            return -1
+        }
+        var v = to_i64(deref(o))
+        free(o)
+        return v
+    }
+}
+
+// 对象释放（IUnknown::Release，槽 2）
+@[safety.provided("obj 为本进程 WinRT 对象或 0")]
+func _smtc_release(obj: i64) {
+    unsafe {
+        if obj != 0 {
+            _smtc_vabs(obj, 2, 0, 0, 0)
+        }
+    }
+}
+
+// 初始化 combase 导出（幂等）；失败返回 false
+@[safety.provided("只加载系统 combase.dll 并解析导出函数地址，不改全局状态以外的资源")]
+func _smtc_init() -> bool {
+    unsafe {
+        if g_smtc_init == 1 {
+            return true
+        }
+        var comb = load_library("combase.dll")
+        if comb == 0 {
+            return false
+        }
+        g_smtc_ws = get_proc(comb, "WindowsCreateString")
+        g_smtc_wgs = get_proc(comb, "WindowsGetStringRawBuffer")
+        g_smtc_wds = get_proc(comb, "WindowsDeleteString")
+        g_smtc_act = get_proc(comb, "RoGetActivationFactory")
+        var ini = get_proc(comb, "RoInitialize")
+        if g_smtc_ws == 0 || g_smtc_act == 0 || ini == 0 {
+            return false
+        }
+        dyn_call(ini, 1, 0, 0, 0, 0)   // RO_INIT_MULTITHREADED（已初始化则忽略）
+        g_smtc_init = 1
+        return true
+    }
+}
+
+// ============================================================================
+// 公开 API
+// ============================================================================
+
+// 本平台是否支持（仅 Windows 返回 true）
+pub func available() -> bool {
+    return true
+}
+
+// 查询全部媒体会话；每行 "app\tstatus\ttitle\tartist\talbum"
+// status: 0=Closed 1=Opened 2=Changing 3=Stopped 4=Playing 5=Paused
+// 失败返回空表。
+pub func query() -> table<string> {
+    var rows: table<string> = []
+    unsafe {
+        if !_smtc_init() {
+            return rows
+        }
+        var cls = _smtc_hstr_new("Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager")
+        var iid = _smtc_guid(0x2050c4ee, 0x11a0, 0x57de, 0xae, 0xd7, 0xc9, 0x7c, 0x70, 0x33, 0x82, 0x45)
+        var fac_p = alloc(8)
+        deref_write(fac_p, 0)
+        var hr = dyn_call(g_smtc_act, cls, ptr_to_int(iid), ptr_to_int(fac_p), 0, 0)
+        dyn_call(g_smtc_wds, cls, 0, 0, 0, 0)
+        free(iid)
+        var statics = _smtc_rd64(ptr_to_int(fac_p))
+        free(fac_p)
+        if hr < 0 || statics == 0 {
+            return rows
+        }
+
+        var op_p = alloc(8)
+        deref_write(op_p, 0)
+        _smtc_vabs(statics, 6, ptr_to_int(op_p), 0, 0)   // IGlobalSystemMediaTransportControlsSessionManagerStatics::RequestAsync
+        var op = _smtc_rd64(ptr_to_int(op_p))
+        free(op_p)
+        if op == 0 {
+            _smtc_release(statics)
+            return rows
+        }
+        var st = _smtc_wait(op)
+        if st != 1 {
+            _smtc_release(op)
+            _smtc_release(statics)
+            return rows
+        }
+        var mgr = _smtc_result(op)
+        _smtc_release(op)
+        if mgr == 0 {
+            _smtc_release(statics)
+            return rows
+        }
+
+        // GetSessions（槽 7）→ IVectorView<Session>
+        var vec_p = alloc(8)
+        deref_write(vec_p, 0)
+        var hr3 = _smtc_vabs(mgr, 7, ptr_to_int(vec_p), 0, 0)
+        var vec = _smtc_rd64(ptr_to_int(vec_p))
+        free(vec_p)
+        if hr3 < 0 || vec == 0 {
+            _smtc_release(mgr)
+            _smtc_release(statics)
+            return rows
+        }
+        // IVectorView: Size=槽 7，GetAt=槽 6
+        var cbuf = alloc(8)
+        deref_write(cbuf, 0)
+        _smtc_vabs(vec, 7, ptr_to_int(cbuf), 0, 0)
+        var count = to_i64(deref(cbuf))
+        free(cbuf)
+
+        var idx: i64 = 0
+        while idx < count {
+            var sp = alloc(8)
+            deref_write(sp, 0)
+            _smtc_vabs(vec, 6, idx, ptr_to_int(sp), 0)
+            var sess = _smtc_rd64(ptr_to_int(sp))
+            free(sp)
+            if sess != 0 {
+                var app = _smtc_str_prop(sess, 6)   // get_SourceAppUserModelId
+                var pstat: i64 = -1
+                var pbp = alloc(8)
+                deref_write(pbp, 0)
+                if _smtc_vabs(sess, 9, ptr_to_int(pbp), 0, 0) >= 0 {
+                    var pb = _smtc_rd64(ptr_to_int(pbp))
+                    if pb != 0 {
+                        pstat = _smtc_i64_prop(pb, 7)   // get_PlaybackStatus
+                        _smtc_release(pb)
+                    } else {
+                        pstat = 0
+                    }
+                }
+                free(pbp)
+                var title = ""
+                var artist = ""
+                var album = ""
+                var mpp = alloc(8)
+                deref_write(mpp, 0)
+                if _smtc_vabs(sess, 7, ptr_to_int(mpp), 0, 0) >= 0 {   // TryGetMediaPropertiesAsync
+                    var mop = _smtc_rd64(ptr_to_int(mpp))
+                    if mop != 0 {
+                        var stt = _smtc_wait(mop)
+                        if stt == 1 {
+                            var props = _smtc_result(mop)
+                            if props != 0 {
+                                title = _smtc_str_prop(props, 6)    // get_Title
+                                artist = _smtc_str_prop(props, 9)   // get_Artist
+                                album = _smtc_str_prop(props, 10)   // get_AlbumTitle
+                                _smtc_release(props)
+                            }
+                        }
+                        _smtc_release(mop)
+                    }
+                }
+                free(mpp)
+                table_push(rows, app + "\t" + to_string(pstat) + "\t" + title + "\t" + artist + "\t" + album)
+                _smtc_release(sess)
+            }
+            idx = idx + 1
+        }
+        _smtc_release(vec)
+        _smtc_release(mgr)
+        _smtc_release(statics)
+        return rows
+    }
+}
+
+// 按「网易云优先 + 播放中优先 + 非空标题」挑一行；无合适行返回 ""
+pub func pick(rows: table<string>) -> string {
+    var best = ""
+    var best_score: i64 = -1
+    var i: i64 = 0
+    while i < len(rows) {
+        var r = rows[i]
+        var app = field(r, 0)
+        var st = field(r, 1)
+        var title = field(r, 2)
+        var score: i64 = 0
+        if smtc_str.contains(app, "cloudmusic") || smtc_str.contains(app, "netease") {
+            score = score + 100
+        }
+        if str_len(title) > 0 {
+            score = score + 10
+        }
+        if st == "4" {
+            score = score + 50
+        } else if st == "5" {
+            score = score + 5
+        } else if st == "3" {
+            score = score + 1
+        }
+        if score > best_score {
+            best_score = score
+            best = r
+        }
+        i = i + 1
+    }
+    return best
+}
+
+// 行内第 idx 个字段（0 app / 1 status / 2 title / 3 artist / 4 album）；越界返回 ""
+pub func field(row: string, idx: i64) -> string {
+    var cur: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    var n = str_len(row)
+    while i < n {
+        if str_byte(row, i) == 9 {   // '\t'
+            if cur == idx {
+                return smtc_str.slice(row, start, i)
+            }
+            cur = cur + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if cur == idx {
+        return smtc_str.slice(row, start, n)
+    }
+    return ""
+}
+
+// status 是否为播放中
+pub func is_playing(row: string) -> bool {
+    return field(row, 1) == "4"
+}
+
+// status 是否为暂停
+pub func is_paused(row: string) -> bool {
+    return field(row, 1) == "5"
+}
