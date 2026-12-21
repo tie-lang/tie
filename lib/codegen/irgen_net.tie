@@ -561,8 +561,11 @@ func tig_widen_u8_i64(edata: i64, rawB: i64, nr: i64) {
 }
 
 // net_tcp_recv_bytes(h, max) -> 表<i64>：recv 原始字节 → 逐字节装入 i64 元素表
-//    （cap=max, len=实收, data=8×max 元素缓冲, esz=8——仿 tig_byte_read 表格式）
+//    （cap=len=实收, data=8×实收 元素缓冲, esz=8——仿 tig_byte_read 表格式）
 //    拓宽循环整体交给运行时 tbl_widen_u8_i64（本函数只留分配 + 一次调用 + 采纳）。
+//    缓冲按**实收**字节数分配：max 只是 recv 的上限，按 max 分配在「请求大、实收小」
+//    时会白付一份 max*8 的分配与缺页（httpc 传 65536 而 TLS 记录通常 16KB）。
+//    返回表的 cap 因此等于 len；调用方要往后追加由 table_push 自行扩容。
 // Linux 分支——recv 的 fd 参数传 （表格式构建同 Windows）。
 func tig_net_tcp_recv_bytes(h: i64, max: i64) -> i64 {
     var T64 = types.named(TK_I64)
@@ -580,10 +583,10 @@ func tig_net_tcp_recv_bytes(h: i64, max: i64) -> i64 {
         var rgt0 = tig_icmp_c(r, tig_int_lit_ty(0, I32), 3)
         var r64 = tig_sext(r, I32, T64)
         var nr = tig_select_i(rgt0, r64, tig_int_lit(0), T64)
-        var edata = s21_raw_alloc_str(s21_bin(10, max, tig_int_lit(3)))  // max*8 字节
+        var edata = s21_raw_alloc_str(s21_bin(10, nr, tig_int_lit(3)))  // nr*8 字节
         tig_widen_u8_i64(edata, rawB, nr)
         tig_ext_call1("free", rawB, ST, -1)
-        return tig_fill_table(edata, max, nr)
+        return tig_fill_table(edata, nr, nr)
     }
     tig_wsa_init()
     var rawB = s21_raw_alloc_str(max)
@@ -597,10 +600,10 @@ func tig_net_tcp_recv_bytes(h: i64, max: i64) -> i64 {
     var rgt0 = tig_icmp_c(r, tig_int_lit_ty(0, I32), 3)
     var r64 = tig_sext(r, I32, T64)
     var nr = tig_select_i(rgt0, r64, tig_int_lit(0), T64)
-    var edata = s21_raw_alloc_str(s21_bin(10, max, tig_int_lit(3)))  // max*8 字节
+    var edata = s21_raw_alloc_str(s21_bin(10, nr, tig_int_lit(3)))  // nr*8 字节
     tig_widen_u8_i64(edata, rawB, nr)
     tig_ext_call1("free", rawB, ST, -1)
-    return tig_fill_table(edata, max, nr)
+    return tig_fill_table(edata, nr, nr)
 }
 // net_close(h) -> bool：closesocket 返回 0 = 成功
 // Linux 分支——close(int) 回收 fd（返回 0 = 成功）。
