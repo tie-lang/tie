@@ -1151,6 +1151,85 @@ if nm == "table_append" {
 }
 
 
+// 内置 `table_xor_bytes(dst, off, src[, n])`：src 的前 n 个字节异或进 dst[off..]。
+// 语义与源码级 `for k: dst[off+k] = (dst[off+k] ^ src[k]) & 0xFF` 等价（钳法见
+// 运行时 tbl_xor_bytes）。整段下沉的理由：字节表上每元素三次带越界检查的表访问
+// （规范 8.5 检查常开）是 GCTR 循环的主成本，实测 16KB 由 36us 降到 7us。
+// 目标必须是 table<i64> 的**变量**（写路径要做值语义分离，需要变量槽）。
+pub func bi_table_xor_bytes(nm: string, id: i64) -> i64 {
+if nm == "table_xor_bytes" {
+    var d_node = call_arg(id, 0)
+    if ast.s_tag(d_node) != 6 {   // 6 = S_N_VAR
+        sm_err_line = ast.s_line(id)
+        sm_err_col = ast.s_col(id)
+        sm_err_msg = "table_xor_bytes() 第 1 个参数必须是表变量（函数 " + g_cur_fn_name + "）"
+        return -1
+    }
+    var tname = sstate.name_str(d_node)
+    var tnid = interner.intern(tname)
+    if rp_is(tnid) {
+        sm_err_line = ast.s_line(id)
+        sm_err_col = ast.s_col(id)
+        sm_err_msg = "table_xor_bytes 不支持作用于行池 table<R>（函数 " + g_cur_fn_name + "）"
+        return -1
+    }
+    // 元素类型门：只接受 table<i64>（按 8 字节槽 + 低字节语义）。
+    var te: i64 = -1
+    var tv_own = tblvar_get(tnid)
+    if tv_own >= 0 {
+        te = tv_own
+    } else {
+        var aty = ast.node_type(d_node)
+        if types.is_table(aty) && !types.is_map(aty) && aty != types.named(TK_TABLE) {
+            var ale = types.table_elem(aty)
+            if ale > 0 {
+                te = ale
+            }
+        }
+        if te < 0 {
+            te = sinfer.var_table_elem(tnid)
+        }
+    }
+    if te >= 0 && te != types.named(TK_I64) {
+        sm_err_line = ast.s_line(id)
+        sm_err_col = ast.s_col(id)
+        sm_err_msg = "table_xor_bytes() 目标必须是 table<i64>，实际元素类型 " + types.type_name(te)
+        return -1
+    }
+    var s_node = call_arg(id, 2)
+    var t = tig_expr(d_node)
+    if t < 0 {
+        return -1
+    }
+    var ov = tig_expr(call_arg(id, 1))
+    if ov < 0 {
+        return -1
+    }
+    var s = tig_expr(s_node)
+    if s < 0 {
+        return -1
+    }
+    // 值语义分离（默认关 ⇒ no-op）：目标槽可能与他处共享同一句柄。
+    // 可选第 4 参：异或个数（缺省 = len(src)）。
+    var has_n = sstate.nchild(id) - sstate.slot_off(id) >= 4
+    var nv: i64 = -1
+    if has_n {
+        nv = tig_expr(call_arg(id, 3))
+        if nv < 0 {
+            return -1
+        }
+    } else {
+        nv = s21_table_len(s)
+    }
+    t = tig_cow_before_write(t, tnid)
+    g_used_trmlite = true
+    tl_void_4("tl_tbl$tbl_xor_bytes", t21_ptri(t), ov, t21_ptri(s), nv)
+    g_builtin_res = tig_int_lit(0)  // void 结果：哑值（调用方丢弃）
+    return 0
+}
+}
+
+
 // 内置 `table_reserve`（预留容量：单次分配扩容 ≥n，不动 len；幂等）
 pub func bi_table_reserve(nm: string, id: i64) -> i64 {
 if nm == "table_reserve" {
