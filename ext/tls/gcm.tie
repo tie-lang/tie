@@ -230,9 +230,18 @@ func gctr(prep: table<i64>, start: table<i64>, x: table<i64>) -> table<i64> {
     if xn > 0 {
         table_append(out, x, xn)
     }
+    // 密钥流块复用同一张表：block_e 每块新建表（16 次 push + 两次扩容 + retain/release），
+    // 16KB 正文是 1024 块，实测这项簿记比 AES 十轮本身贵 4~6 倍。这里只拷贝计数器
+    // 块（16 次元素写）后原地加密，循环内不再分配。
+    var ks = copy16(cur)
     var pos: i64 = 0
     while pos < xn {
-        var ks = block_e(prep, cur)
+        var c: i64 = 0
+        while c < 16 {
+            ks[c] = cur[c]
+            c = c + 1
+        }
+        aes.encrypt_block_prep(prep, ks)
         var take = xn - pos
         if take > 16 {
             take = 16
