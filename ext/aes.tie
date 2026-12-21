@@ -29,6 +29,13 @@ type tie<class>
 
 var aes_sbox: table<i64>;     // S 盒（256 项）
 var aes_isbox: table<i64>;    // 逆 S 盒（256 项）
+// T 表（Te0..Te3）：把 SubBytes + ShiftRows + MixColumns 合成一次查表。
+// Te0[x] = (2·S[x])‖S[x]‖S[x]‖(3·S[x])（32 位大端字节序），其余三张为循环右移 8/16/24。
+// 加密每轮只需 16 次查表 + 异或，取代逐字节 S 盒 + 逐列 xtime 运算。
+var aes_te0: table<i64>;
+var aes_te1: table<i64>;
+var aes_te2: table<i64>;
+var aes_te3: table<i64>;
 
 namespace aes;
 
@@ -139,6 +146,25 @@ func build_sboxes() {
         aes_isbox[aes_sbox[i]] = i
         i = i + 1
     }
+    // T 表（与 S 盒同批构建；一次 256 项，之后每块热路径只查表）
+    i = 0
+    while i < 256 {
+        var sv = aes_sbox[i]
+        var s2 = xtime(sv)
+        var s3 = s2 ^ sv
+        var w = (s2 << 24) | (sv << 16) | (sv << 8) | s3
+        w = w & 0xFFFFFFFF
+        table_push(aes_te0, w)
+        table_push(aes_te1, ror32(w, 8))
+        table_push(aes_te2, ror32(w, 16))
+        table_push(aes_te3, ror32(w, 24))
+        i = i + 1
+    }
+}
+
+// 32 位循环右移（T 表旋转用）。
+func ror32(v: i64, n: i64) -> i64 {
+    return ((v >> n) | (v << (32 - n))) & 0xFFFFFFFF
 }
 
 // ---- 字节操作 ----
@@ -342,18 +368,54 @@ pub func decrypt_block_prep(prep: table<i64>, st: ref table<i64>) {
 // ---- 块加/解密 ----
 
 func encrypt_block(st: ref table<i64>, rk: table<i64>, Nr: i64) {
-    add_round_key(st, rk, 0)
-    var round: i64 = 1
-    while round < Nr {
-        sub_bytes(st)
-        shift_rows(st)
-        mix_columns(st)
-        add_round_key(st, rk, round)
-        round = round + 1
+    build_sboxes()
+    // 载入 4 个列字（列主序：字 c 的 4 个字节是 st[c*4+0..3]，大端）
+    var s0 = ((st[0] << 24) | (st[1] << 16) | (st[2] << 8) | st[3]) & 0xFFFFFFFF
+    var s1 = ((st[4] << 24) | (st[5] << 16) | (st[6] << 8) | st[7]) & 0xFFFFFFFF
+    var s2 = ((st[8] << 24) | (st[9] << 16) | (st[10] << 8) | st[11]) & 0xFFFFFFFF
+    var s3 = ((st[12] << 24) | (st[13] << 16) | (st[14] << 8) | st[15]) & 0xFFFFFFFF
+    s0 = s0 ^ rk[0]
+    s1 = s1 ^ rk[1]
+    s2 = s2 ^ rk[2]
+    s3 = s3 ^ rk[3]
+    // 中间轮：一次查表完成 SubBytes+ShiftRows+MixColumns（Te 版）
+    var r: i64 = 1
+    while r < Nr {
+        var t0 = aes_te0[(s0 >> 24) & 255] ^ aes_te1[(s1 >> 16) & 255] ^ aes_te2[(s2 >> 8) & 255] ^ aes_te3[s3 & 255] ^ rk[r * 4]
+        var t1 = aes_te0[(s1 >> 24) & 255] ^ aes_te1[(s2 >> 16) & 255] ^ aes_te2[(s3 >> 8) & 255] ^ aes_te3[s0 & 255] ^ rk[r * 4 + 1]
+        var t2 = aes_te0[(s2 >> 24) & 255] ^ aes_te1[(s3 >> 16) & 255] ^ aes_te2[(s0 >> 8) & 255] ^ aes_te3[s1 & 255] ^ rk[r * 4 + 2]
+        var t3 = aes_te0[(s3 >> 24) & 255] ^ aes_te1[(s0 >> 16) & 255] ^ aes_te2[(s1 >> 8) & 255] ^ aes_te3[s2 & 255] ^ rk[r * 4 + 3]
+        s0 = t0 & 0xFFFFFFFF
+        s1 = t1 & 0xFFFFFFFF
+        s2 = t2 & 0xFFFFFFFF
+        s3 = t3 & 0xFFFFFFFF
+        r = r + 1
     }
-    sub_bytes(st)
-    shift_rows(st)
-    add_round_key(st, rk, Nr)
+    // 末轮：只做 SubBytes+ShiftRows（无 MixColumns）
+    var u0 = (((aes_sbox[(s0 >> 24) & 255] << 24) | (aes_sbox[(s1 >> 16) & 255] << 16) |
+               (aes_sbox[(s2 >> 8) & 255] << 8) | aes_sbox[s3 & 255]) ^ rk[Nr * 4]) & 0xFFFFFFFF
+    var u1 = (((aes_sbox[(s1 >> 24) & 255] << 24) | (aes_sbox[(s2 >> 16) & 255] << 16) |
+               (aes_sbox[(s3 >> 8) & 255] << 8) | aes_sbox[s0 & 255]) ^ rk[Nr * 4 + 1]) & 0xFFFFFFFF
+    var u2 = (((aes_sbox[(s2 >> 24) & 255] << 24) | (aes_sbox[(s3 >> 16) & 255] << 16) |
+               (aes_sbox[(s0 >> 8) & 255] << 8) | aes_sbox[s1 & 255]) ^ rk[Nr * 4 + 2]) & 0xFFFFFFFF
+    var u3 = (((aes_sbox[(s3 >> 24) & 255] << 24) | (aes_sbox[(s0 >> 16) & 255] << 16) |
+               (aes_sbox[(s1 >> 8) & 255] << 8) | aes_sbox[s2 & 255]) ^ rk[Nr * 4 + 3]) & 0xFFFFFFFF
+    st[0] = (u0 >> 24) & 255
+    st[1] = (u0 >> 16) & 255
+    st[2] = (u0 >> 8) & 255
+    st[3] = u0 & 255
+    st[4] = (u1 >> 24) & 255
+    st[5] = (u1 >> 16) & 255
+    st[6] = (u1 >> 8) & 255
+    st[7] = u1 & 255
+    st[8] = (u2 >> 24) & 255
+    st[9] = (u2 >> 16) & 255
+    st[10] = (u2 >> 8) & 255
+    st[11] = u2 & 255
+    st[12] = (u3 >> 24) & 255
+    st[13] = (u3 >> 16) & 255
+    st[14] = (u3 >> 8) & 255
+    st[15] = u3 & 255
 }
 
 func decrypt_block(st: ref table<i64>, rk: table<i64>, Nr: i64) {
