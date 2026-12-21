@@ -41,16 +41,22 @@ namespace aes;
 
 // ---- 通用 hex / 字节表 ----
 
-func hex_nibble(c: string) -> i64 {
-    var digits = "0123456789abcdef"
-    var i: i64 = 0
-    while i < 16 {
-        if str_char(digits, i) == c {
-            return i
-        }
-        i = i + 1
+// hex 字符（字节码）→ 0..15（算术判定；旧实现遍历 16 个模板字符 + 分配）。
+func nib_of(c: i64) -> i64 {
+    if c >= 48 && c <= 57 {
+        return c - 48
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
     }
     return 0
+}
+
+func hex_nibble(c: string) -> i64 {
+    return nib_of(str_byte(c, 0))
 }
 
 // hex 字符串 → 字节表（每两位 hex 一个 0..255 字节；输入须偶数长度）。
@@ -59,8 +65,8 @@ func hex_to_bytes(h: string) -> table<i64> {
     var n: i64 = len(h)
     var i: i64 = 0
     while i < n {
-        var hi = hex_nibble(str_char(h, i))
-        var lo = hex_nibble(str_char(h, i + 1))
+        var hi = nib_of(str_byte(h, i))
+        var lo = nib_of(str_byte(h, i + 1))
         table_push(out, (hi << 4) | lo)
         i = i + 2
     }
@@ -69,14 +75,18 @@ func hex_to_bytes(h: string) -> table<i64> {
 
 // 字节表 → 小写 hex 字符串。
 func bytes_to_hex(bs: table<i64>) -> string {
+    // string_builder 是摊还 O(1) 追加；逐字节字符串拼接是 O(n²)——96 条根证书
+    // 的 SPKI/subject 编码曾因此吃掉 250ms（ca.ensure 的主要开销）。
     var hex = "0123456789abcdef"
-    var out: string = ""
+    var sb = string_builder()
     var i: i64 = 0
     while i < len(bs) {
-        out = out + str_char(hex, (bs[i] >> 4) & 0xF) + str_char(hex, bs[i] & 0xF)
+        var b = bs[i]
+        sb_append_byte(sb, str_byte(hex, (b >> 4) & 0xF))
+        sb_append_byte(sb, str_byte(hex, b & 0xF))
         i = i + 1
     }
-    return out
+    return sb_build(sb)
 }
 
 // ---- GF(2^8) 与 S 盒 ----

@@ -15,26 +15,36 @@ namespace tbt;
 
 // ---- hex ↔ 字节表 ----
 
-func hex_nibble(c: string) -> i64 {
-    var digits = "0123456789abcdef"
-    var i: i64 = 0
-    while i < 16 {
-        if str_char(digits, i) == c {
-            return i
-        }
-        i = i + 1
+// 单个 hex 字符（字节码）→ 0..15；非法字符按 0（调用方自担输入合法性）。
+// 旧实现「遍历 16 个模板字符 + str_char 分配 + 字符串比较」每 nibble 一次，
+// 4.6KB 的根证书 hex 要 74K 次分配——这是 ca 装载 250ms 的根源。
+func nib_of(c: i64) -> i64 {
+    if c >= 48 && c <= 57 {
+        return c - 48        // '0'..'9'
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87        // 'a'..'f'
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55        // 'A'..'F'
     }
     return 0
 }
 
+func hex_nibble(c: string) -> i64 {
+    return nib_of(str_byte(c, 0))
+}
+
 // 小写 hex 字符串 → 字节表（每 2 个 hex 字符 1 字节；输入须偶数长度）。
+// hex → 字节表。按字节下标扫描（hex 恒为 ASCII）；str_char 每字符分配一个
+// 字符串，大输入下是纯浪费。
 pub func hex_to_bytes(h: string) -> table<i64> {
     var out = table_new_i64()
     var n: i64 = len(h)
     var i: i64 = 0
-    while i < n {
-        var hi = hex_nibble(str_char(h, i))
-        var lo = hex_nibble(str_char(h, i + 1))
+    while i + 1 < n {
+        var hi = nib_of(str_byte(h, i))
+        var lo = nib_of(str_byte(h, i + 1))
         table_push(out, (hi << 4) | lo)
         i = i + 2
     }
@@ -43,14 +53,27 @@ pub func hex_to_bytes(h: string) -> table<i64> {
 
 // 字节表 → 小写 hex 字符串（每字节 2 个 hex 字符）。
 pub func bytes_to_hex(bs: table<i64>) -> string {
-    var hex = "0123456789abcdef"
-    var out: string = ""
+    // string_builder 是摊还 O(1) 追加；逐字节字符串拼接是 O(n²)——96 条根证书
+    // 的 SPKI/subject 编码曾因此吃掉 250ms（ca.ensure 的主要开销）。
+    var sb = string_builder()
     var i: i64 = 0
     while i < len(bs) {
-        out = out + str_char(hex, (bs[i] >> 4) & 0xF) + str_char(hex, bs[i] & 0xF)
+        var b = bs[i] & 0xFF
+        var hi = (b >> 4) & 0xF
+        var lo = b & 0xF
+        if hi < 10 {
+            sb_append_byte(sb, 48 + hi)
+        } else {
+            sb_append_byte(sb, 87 + hi)
+        }
+        if lo < 10 {
+            sb_append_byte(sb, 48 + lo)
+        } else {
+            sb_append_byte(sb, 87 + lo)
+        }
         i = i + 1
     }
-    return out
+    return sb_build(sb)
 }
 
 // ---- 基本表运算 ----

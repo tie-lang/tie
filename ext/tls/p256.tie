@@ -325,6 +325,58 @@ func scalar_mul_jac(k: table<i64>, qx: table<i64>, qy: table<i64>) -> (table<i64
     return jac_to_affine(R)
 }
 
+// 位展开（LSB 在前）：u 的二进制位，长度 = bitlen(u)。
+func bits_lsb(u: table<i64>) -> table<i64> {
+    var out = table_new_i64()
+    var kk = table_new_i64()
+    var i: i64 = 0
+    while i < len(u) {
+        table_push(kk, u[i])
+        i = i + 1
+    }
+    while bigint.is_zero(kk) == false {
+        var bit = bigint.and(kk, g_one)
+        if bigint.is_zero(bit) {
+            table_push(out, 0)
+        } else {
+            table_push(out, 1)
+        }
+        kk = bigint.shr_bits(kk, 1)
+    }
+    return out
+}
+
+// 联合标量乘：u1·G + u2·Q（仿射出口）。Shamir 交错双倍——每个位只做一次倍点，
+// 按位分别加 G / Q。相比「两次独立标量乘 + 一次点加」，倍点数减半
+// （验签里倍点约占 2/3 的域乘，实测整链校验再降约三成）。
+pub func muladd_g(u1: table<i64>, u2: table<i64>, qx: table<i64>, qy: table<i64>) -> (table<i64>, table<i64>, bool) {
+    ensure()
+    var b1 = bits_lsb(u1)
+    var b2 = bits_lsb(u2)
+    var nb = len(b1)
+    if len(b2) > nb {
+        nb = len(b2)
+    }
+    if nb == 0 {
+        return (table_new_i64(), table_new_i64(), false)
+    }
+    var JG = jac_from_aff(g_gx, g_gy)
+    var JQ = jac_from_aff(qx, qy)
+    var R = jac_inf()
+    var i = nb - 1
+    while i >= 0 {
+        R = jac_double(R)
+        if i < len(b1) && b1[i] == 1 {
+            R = jac_add(R, JG)
+        }
+        if i < len(b2) && b2[i] == 1 {
+            R = jac_add(R, JQ)
+        }
+        i = i - 1
+    }
+    return jac_to_affine(R)
+}
+
 // ---- 序列化辅助 ----
 
 // 大整数 → 32 字节大端（P-256 坐标/私钥定长；高位补零）。
