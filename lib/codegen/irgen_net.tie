@@ -544,13 +544,29 @@ func tig_net_tcp_send_bytes(h: i64, data: i64) -> i64 {
     tig_ext_call1("free", nytes, ST, -1)
     return rs
 }
+// 把 rawB 的 nr 个 u8 拓宽进 edata 的 nr 个 i64 槽。
+// 目的端以 ptr 形态传入：tie 侧唯一能发 8 字节存储的写法是 ptr<i64> 的
+// deref_write（int_to_ptr 恒为 ptr<u8>，句柄形态只能按字节写）。实现在运行时
+// tbl 成员，循环在那里按 -O2 -march=native 向量化。
+func tig_widen_u8_i64(edata: i64, rawB: i64, nr: i64) {
+    var T64 = types.named(TK_I64)
+    var ST = types.named(TK_STR)
+    var ats: table<i64> = table_new_i64()
+    var avs: table<i64> = table_new_i64()
+    table_push(ats, ST); table_push(avs, edata)
+    table_push(ats, ST); table_push(avs, rawB)
+    table_push(ats, T64); table_push(avs, nr)
+    g_used_trmlite = true
+    tig_trmlite_call("tl_tbl$tbl_widen_u8_i64", ats, avs, T64)
+}
+
 // net_tcp_recv_bytes(h, max) -> 表<i64>：recv 原始字节 → 逐字节装入 i64 元素表
 //    （cap=max, len=实收, data=8×max 元素缓冲, esz=8——仿 tig_byte_read 表格式）
+//    拓宽循环整体交给运行时 tbl_widen_u8_i64（本函数只留分配 + 一次调用 + 采纳）。
 // Linux 分支——recv 的 fd 参数传 （表格式构建同 Windows）。
 func tig_net_tcp_recv_bytes(h: i64, max: i64) -> i64 {
     var T64 = types.named(TK_I64)
     var I32 = types.named(TK_I32)
-    var I8 = types.named(TK_I8)
     var ST = types.named(TK_STR)
     if tig_is_linux() {
         var rawB = s21_raw_alloc_str(max)
@@ -565,30 +581,7 @@ func tig_net_tcp_recv_bytes(h: i64, max: i64) -> i64 {
         var r64 = tig_sext(r, I32, T64)
         var nr = tig_select_i(rgt0, r64, tig_int_lit(0), T64)
         var edata = s21_raw_alloc_str(s21_bin(10, max, tig_int_lit(3)))  // max*8 字节
-        var i_slot = ir.new_inst(g_cur_block, 20, T64)
-        ir.add_operand(i_slot, T64, 2)
-        var iv = ir.get_value(i_slot)
-        s21_store(iv, tig_int_lit(0), T64)
-        var bCond = ir.new_block(g_cur_func, interner.intern("rb.c"))
-        var bBody = ir.new_block(g_cur_func, interner.intern("rb.b"))
-        var bExit = ir.new_block(g_cur_func, interner.intern("rb.e"))
-        var b0 = ir.new_inst(g_cur_block, 30, -1)
-        ir.add_operand(b0, bCond, 1)
-        g_cur_block = bCond
-        var ci = s21_load(iv, T64)
-        var cond = tig_icmp_c(ci, nr, 2)   // i < nr
-        var cb = ir.new_inst(g_cur_block, 31, -1)
-        ir.add_operand(cb, cond, 0)
-        ir.add_operand(cb, bBody, 1)
-        ir.add_operand(cb, bExit, 1)
-        g_cur_block = bBody
-        var ci2 = s21_load(iv, T64)
-        var bval = s21_zext(s21_load(s21_gep(rawB, ci2, false), I8), I8)  // 原始字节 → i64
-        s21_store(s21_gep(edata, s21_bin(10, ci2, tig_int_lit(3)), false), bval, T64)  // edata[i*8]
-        s21_store(iv, s21_bin(0, ci2, tig_int_lit(1)), T64)
-        var brb = ir.new_inst(g_cur_block, 30, -1)
-        ir.add_operand(brb, bCond, 1)
-        g_cur_block = bExit
+        tig_widen_u8_i64(edata, rawB, nr)
         tig_ext_call1("free", rawB, ST, -1)
         return tig_fill_table(edata, max, nr)
     }
@@ -605,30 +598,7 @@ func tig_net_tcp_recv_bytes(h: i64, max: i64) -> i64 {
     var r64 = tig_sext(r, I32, T64)
     var nr = tig_select_i(rgt0, r64, tig_int_lit(0), T64)
     var edata = s21_raw_alloc_str(s21_bin(10, max, tig_int_lit(3)))  // max*8 字节
-    var i_slot = ir.new_inst(g_cur_block, 20, T64)
-    ir.add_operand(i_slot, T64, 2)
-    var iv = ir.get_value(i_slot)
-    s21_store(iv, tig_int_lit(0), T64)
-    var bCond = ir.new_block(g_cur_func, interner.intern("rb.c"))
-    var bBody = ir.new_block(g_cur_func, interner.intern("rb.b"))
-    var bExit = ir.new_block(g_cur_func, interner.intern("rb.e"))
-    var b0 = ir.new_inst(g_cur_block, 30, -1)
-    ir.add_operand(b0, bCond, 1)
-    g_cur_block = bCond
-    var ci = s21_load(iv, T64)
-    var cond = tig_icmp_c(ci, nr, 2)   // i < nr
-    var cb = ir.new_inst(g_cur_block, 31, -1)
-    ir.add_operand(cb, cond, 0)
-    ir.add_operand(cb, bBody, 1)
-    ir.add_operand(cb, bExit, 1)
-    g_cur_block = bBody
-    var ci2 = s21_load(iv, T64)
-    var bval = s21_zext(s21_load(s21_gep(rawB, ci2, false), I8), I8)  // 原始字节 → i64
-    s21_store(s21_gep(edata, s21_bin(10, ci2, tig_int_lit(3)), false), bval, T64)  // edata[i*8]
-    s21_store(iv, s21_bin(0, ci2, tig_int_lit(1)), T64)
-    var brb = ir.new_inst(g_cur_block, 30, -1)
-    ir.add_operand(brb, bCond, 1)
-    g_cur_block = bExit
+    tig_widen_u8_i64(edata, rawB, nr)
     tig_ext_call1("free", rawB, ST, -1)
     return tig_fill_table(edata, max, nr)
 }

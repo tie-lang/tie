@@ -301,4 +301,29 @@ unsafe func copy_from_body(hd: i64, off: i64, hs: i64, n: i64) -> i64 {
     return len_v(pd)
 }
 
+// ---------- 字节 → i64 元素拓宽（向量化入口）----------
+// 把 sp 的 n 个 u8 逐个拓宽成 i64 写进 dp 的 n 个连续槽（dp[k] = zext(sp[k])）。
+// 用途：net.tcp_recv_bytes 把 recv 到的原始字节装进 table<i64>——原先是 codegen
+// 逐元素发 load i8 / zext / store i64，在 -l2（clang -O1）下不向量化。
+// 本成员按 -O2 -march=native 编译，clang 把该循环拆成 AVX2 的 vpmovzxbq + vmovdqu
+// （每轮 32 字节输入 → 256 字节输出）。
+//
+// 为什么目的端是 ptr<i64> 而不是表句柄：tie 没有 i64 → ptr<i64> 的指针类型转换
+// （int_to_ptr 恒为 ptr<u8>），拿句柄只能用 deref_write(ptr<u8>) 按字节写，每个
+// 元素退化成 4 次存储，比现有 codegen 更慢；8 字节存储只能由 ptr<i64> 的
+// deref_write 发出（同 tbl_vec_find_i64 的取址方式）。目的缓冲由调用方分配，
+// 调用后连同长度一起交给表采纳（adopt），因此这里不碰句柄、不需要表锁。
+@[safety("dp 指向至少 n 个连续 i64 槽；sp 指向至少 n 字节可读缓冲；两者不得重叠")]
+pub unsafe func tbl_widen_u8_i64(dp: ptr<i64>, sp: ptr<u8>, n: i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    var k: i64 = 0
+    while k < n {
+        deref_write(ptr_add(dp, k), to_i64(deref(ptr_add(sp, k))))
+        k = k + 1
+    }
+    return n
+}
+
 
