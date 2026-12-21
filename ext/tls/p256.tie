@@ -58,6 +58,15 @@ struct Point {
     var inf: bool = true
 }
 
+// 雅可比坐标点（X/Z², Y/Z³；inf=true 表示无穷远）。验签热路径专用——
+// 仿射每步一次域 inversion，一次标量乘 500+ 次；雅可比把它压到最后一次。
+struct P256Jac {
+    var x: table<i64> = table_new_i64()
+    var y: table<i64> = table_new_i64()
+    var z: table<i64> = table_new_i64()
+    var inf: bool = true
+}
+
 namespace p256;
 
 func ensure() {
@@ -193,6 +202,129 @@ func scalar_mul(k: table<i64>, P: Point) -> Point {
     return R
 }
 
+// ---- 雅可比坐标（验签热路径）----
+// 公式与 P-384 同源（EFD dbl-2001-b / add-2007-bl，a = -3）：
+//   倍点 delta=Z², gamma=Y², beta=X·gamma, alpha=3(X-delta)(X+delta)
+//        X3=alpha²-8beta, Z3=(Y+Z)²-gamma-delta, Y3=alpha(4beta-X3)-8gamma²
+//   点加 Z1Z1=Z1², Z2Z2=Z2², U1=X1·Z2Z2, U2=X2·Z1Z1, S1=Y1·Z2·Z2Z2, S2=Y2·Z1·Z1Z1
+//        H=U2-U1, I=(2H)², J=H·I, r=2(S2-S1), V=U1·I
+//        X3=r²-J-2V, Y3=r(V-X3)-2S1·J, Z3=((Z1+Z2)²-Z1Z1-Z2Z2)·H
+// 标量乘用 LSB-first double-and-add（R/T 都在雅可比域），结束时唯一一次 inversion。
+
+func three_mod(a: table<i64>) -> table<i64> {
+    return add_mod(add_mod(a, a), a)
+}
+
+func eight_mod(a: table<i64>) -> table<i64> {
+    var t2 = add_mod(a, a)
+    var t4 = add_mod(t2, t2)
+    return add_mod(t4, t4)
+}
+
+func jac_inf() -> P256Jac {
+    var r = P256Jac()
+    r.inf = true
+    return r
+}
+
+func jac_from_aff(ax: table<i64>, ay: table<i64>) -> P256Jac {
+    var r = P256Jac()
+    r.x = ax
+    r.y = ay
+    r.z = g_one
+    r.inf = false
+    return r
+}
+
+func jac_double(P: P256Jac) -> P256Jac {
+    var r = P256Jac()
+    if P.inf {
+        r.inf = true
+        return r
+    }
+    var delta = sq_mod(P.z)
+    var gamma = sq_mod(P.y)
+    var beta = mul_mod(P.x, gamma)
+    var alpha = mul_mod(mul_mod(g_three, sub_mod(P.x, delta)), add_mod(P.x, delta))
+    var x3 = sub_mod(sq_mod(alpha), eight_mod(beta))
+    var beta2 = add_mod(beta, beta)
+    var beta4 = add_mod(beta2, beta2)
+    var y3 = sub_mod(mul_mod(alpha, sub_mod(beta4, x3)), eight_mod(sq_mod(gamma)))
+    var z3 = sub_mod(sub_mod(sq_mod(add_mod(P.y, P.z)), gamma), delta)
+    r.x = x3
+    r.y = y3
+    r.z = z3
+    r.inf = false
+    return r
+}
+
+func jac_add(P: P256Jac, Q: P256Jac) -> P256Jac {
+    var r = P256Jac()
+    if P.inf {
+        return Q
+    }
+    if Q.inf {
+        return P
+    }
+    var z1z1 = sq_mod(P.z)
+    var z2z2 = sq_mod(Q.z)
+    var u1 = mul_mod(P.x, z2z2)
+    var u2 = mul_mod(Q.x, z1z1)
+    var s1 = mul_mod(mul_mod(P.y, Q.z), z2z2)
+    var s2 = mul_mod(mul_mod(Q.y, P.z), z1z1)
+    if bigint.cmp(u1, u2) == 0 {
+        if bigint.cmp(s1, s2) == 0 {
+            return jac_double(P)
+        }
+        r.inf = true
+        return r
+    }
+    var hh = sub_mod(u2, u1)
+    var rr = add_mod(sub_mod(s2, s1), sub_mod(s2, s1))
+    var hh2 = sq_mod(hh)
+    var i4 = sq_mod(mul_mod(g_two, hh))
+    var jj = mul_mod(hh, i4)
+    var vv = mul_mod(u1, i4)
+    var x3 = sub_mod(sub_mod(sq_mod(rr), jj), add_mod(vv, vv))
+    var y3 = sub_mod(mul_mod(rr, sub_mod(vv, x3)), mul_mod(g_two, mul_mod(s1, jj)))
+    var z3 = mul_mod(sub_mod(sub_mod(sq_mod(add_mod(P.z, Q.z)), z1z1), z2z2), hh)
+    r.x = x3
+    r.y = y3
+    r.z = z3
+    r.inf = false
+    return r
+}
+
+func jac_to_affine(P: P256Jac) -> (table<i64>, table<i64>, bool) {
+    if P.inf || bigint.is_zero(P.z) {
+        return (table_new_i64(), table_new_i64(), false)
+    }
+    var zi = inv(P.z)
+    var zi2 = sq_mod(zi)
+    var zi3 = mul_mod(zi2, zi)
+    return (mul_mod(P.x, zi2), mul_mod(P.y, zi3), true)
+}
+
+func scalar_mul_jac(k: table<i64>, qx: table<i64>, qy: table<i64>) -> (table<i64>, table<i64>, bool) {
+    var kk = table_new_i64()
+    var ki: i64 = 0
+    while ki < len(k) {
+        table_push(kk, k[ki])
+        ki = ki + 1
+    }
+    var R = jac_inf()
+    var T = jac_from_aff(qx, qy)
+    while bigint.is_zero(kk) == false {
+        var bit = bigint.and(kk, g_one)
+        if bigint.is_zero(bit) == false {
+            R = jac_add(R, T)
+        }
+        T = jac_double(T)
+        kk = bigint.shr_bits(kk, 1)
+    }
+    return jac_to_affine(R)
+}
+
 // ---- 序列化辅助 ----
 
 // 大整数 → 32 字节大端（P-256 坐标/私钥定长；高位补零）。
@@ -303,11 +435,7 @@ pub func mulf(k: table<i64>) -> (table<i64>, table<i64>, bool) {
     if bigint.is_zero(k) || bigint.cmp(k, g_n) >= 0 {
         return (table_new_i64(), table_new_i64(), false)
     }
-    var P = scalar_mul(k, pt(g_gx, g_gy))
-    if P.inf {
-        return (table_new_i64(), table_new_i64(), false)
-    }
-    return (P.x, P.y, true)
+    return scalar_mul_jac(k, g_gx, g_gy)
 }
 
 // k·Q（Q=(qx,qy)，调用方须已做过 on-curve 校验）→ (x, y, ok)；ok=false 同上。
@@ -316,11 +444,7 @@ pub func mulp(k: table<i64>, qx: table<i64>, qy: table<i64>) -> (table<i64>, tab
     if bigint.is_zero(k) || bigint.cmp(k, g_n) >= 0 {
         return (table_new_i64(), table_new_i64(), false)
     }
-    var P = scalar_mul(k, pt(qx, qy))
-    if P.inf {
-        return (table_new_i64(), table_new_i64(), false)
-    }
-    return (P.x, P.y, true)
+    return scalar_mul_jac(k, qx, qy)
 }
 
 // 仿射点加 A+B → (x, y, ok)；ok=false 表示结果为无穷点（A=-B 等退化）。
