@@ -9,9 +9,10 @@ type tie<class>
 //   - E_K ：预排密钥 + 单块就地加密（aes.prepare / encrypt_block_prep）。
 //           每次 seal/open 只排一次密钥、逐块复用——早期实现每块调
 //           encrypt_ecb（hex 往返 + 每次重排密钥），在 TLS 记录尺寸下占一半开销。
-//   - GHASH：GF(2^128) 乘法用 (hi, lo) 两个 i64 承载、零分配。位串 MSB 在前，
-//           y 逐步右移、移出位为 1 时异或 R=0xE1‖0…（早期实现逐位操作 16 元素
-//           表，每块 128 次表读写，是大正文的主瓶颈）。
+//   - GHASH：GF(2^128) 乘法用 (hi, lo) 两个 i64 承载、零分配。乘 H 走 4 位
+//           位置分组窗口——32 个半字节位各预计算 16 种取值（1024 个 i64，8KB），
+//           每块 32 次查表异或；块数不足 40 时退回逐位（建表 4.3us 摊不平）。
+//           表按调用建、不做模块级缓存，故模块无跨调用可变状态。
 //   - GCTR ：计数器大端 +1（inc32：仅最低 32 位进位），输出先在数据副本上
 //           就地异或，避免逐字节 push 进增长中的表。
 //   - 标签 ：T = GHASH(A ‖ 0^lenA ‖ C ‖ lenA(64) ‖ lenC(64)) XOR E_K(J0)；J0 规则：
@@ -80,7 +81,14 @@ func xor16(a: table<i64>, b: table<i64>) -> table<i64> {
 // 0xE100000000000000 字面量越过 i64 取值范围。
 
 // 取 b[off..off+8) 为大端 i64；不足 8 字节按 0 补（lim = 有效长度）。
+// 主路径（还有整 8 字节）直接展开成 8 次移位或——每块要调两次，逐字节带边界
+// 判断的循环在 16KB 正文上是 32 轮 × 8 次迭代，比乘法本身还贵。
 func b2h_pad(b: table<i64>, off: i64, lim: i64) -> i64 {
+    if off + 8 <= lim {
+        return ((b[off] & 0xFF) << 56) | ((b[off + 1] & 0xFF) << 48) | ((b[off + 2] & 0xFF) << 40) |
+            ((b[off + 3] & 0xFF) << 32) | ((b[off + 4] & 0xFF) << 24) | ((b[off + 5] & 0xFF) << 16) |
+            ((b[off + 6] & 0xFF) << 8) | (b[off + 7] & 0xFF)
+    }
     var v: i64 = 0
     var i: i64 = 0
     while i < 8 {
@@ -96,6 +104,7 @@ func b2h_pad(b: table<i64>, off: i64, lim: i64) -> i64 {
 
 // GF(2^128) 乘法（GCM 位序）：返回 (zh, zl) = (xh,xl) · (yh,yl)。
 // 经典逐位算法：扫 x 的 128 位（MSB 起），y 每步右移，移出位 1 则异或 R。
+// 小载荷走这条：窗口表建一次要 4.3us，块数不多时反而不划算（阈值见 ghash）。
 func gf_mul_hl(xh: i64, xl: i64, yh: i64, yl: i64) -> (i64, i64) {
     var zh: i64 = 0
     var zl: i64 = 0
@@ -128,28 +137,136 @@ func gf_mul_hl(xh: i64, xl: i64, yh: i64, yl: i64) -> (i64, i64) {
     return (zh, zl)
 }
 
+// 右移一位（GCM 位序）：跨 i64 借位、移出位为 1 时异或 R = 0xE1‖0…。
+func rshift1(h: i64, l: i64) -> (i64, i64) {
+    var rmask: i64 = 225
+    rmask = rmask << 56
+    var lsb = l & 1
+    var nh = (h >> 1) & 0x7FFFFFFFFFFFFFFF
+    var nl = ((l >> 1) & 0x7FFFFFFFFFFFFFFF) | ((h & 1) << 63)
+    if lsb != 0 {
+        nh = nh ^ rmask
+    }
+    return (nh, nl)
+}
+
+// ---- 乘 H 的 4 位位置分组窗口 ----
+// 乘 H 是 GF(2) 上的线性映射：X·H = ⊕_{i: bit_i(X)=1} (H 右移 127-i 次)。
+// 把 128 位切成 32 个半字节，第 p 组（p=0 为最低 4 位）预先把 16 种取值算好：
+//   TW[(p*16+v)*2 + {0,1}] = ⊕_{k: bit_k(v)=1} sh^{127-4p-k}(H) 的 (hi, lo)
+// 每块于是只剩 32 次查表异或，取代逐位算法的 128 轮「取位 / 异或 / 移位+约简」。
+// 表 1024 个 i64（8KB，驻 L1）。
+//
+// 表按调用建、不做模块级缓存：建表约 1.5us + 分配约 2.6us，相对一次记录的
+// 其余开销可忽略（16KB 记录整条 open 约 250us），而缓存会引入跨调用的可变
+// 状态——同一时刻两个不同密钥的会话会互相踩表，静默算错标签。
+
+// 建表：返回 1024 项的窗口表。
+func hwin_build(hh: i64, hl: i64) -> table<i64> {
+    var tw = table_new_i64()
+    var n: i64 = 0
+    while n < 1024 {
+        table_push(tw, 0)
+        n = n + 1
+    }
+    var bh = hh
+    var bl = hl
+    var p: i64 = 31
+    while p >= 0 {
+        // 本组基值 base = sh^{4*(31-p)}(H)；组内第 k 位（k=0 最低）用 sh^{3-k}(base)
+        var a3h = bh
+        var a3l = bl
+        var (a2h, a2l) = rshift1(a3h, a3l)
+        var (a1h, a1l) = rshift1(a2h, a2l)
+        var (a0h, a0l) = rshift1(a1h, a1l)
+        var v: i64 = 0
+        while v < 16 {
+            var oh: i64 = 0
+            var ol: i64 = 0
+            if (v & 1) != 0 {
+                oh = oh ^ a0h
+                ol = ol ^ a0l
+            }
+            if (v & 2) != 0 {
+                oh = oh ^ a1h
+                ol = ol ^ a1l
+            }
+            if (v & 4) != 0 {
+                oh = oh ^ a2h
+                ol = ol ^ a2l
+            }
+            if (v & 8) != 0 {
+                oh = oh ^ a3h
+                ol = ol ^ a3l
+            }
+            var idx = (p * 16 + v) * 2
+            tw[idx] = oh
+            tw[idx + 1] = ol
+            v = v + 1
+        }
+        // 下一组（低 4 位）= 本组基值再右移 4 位
+        var (nbh, nbl) = rshift1(a0h, a0l)
+        bh = nbh
+        bl = nbl
+        p = p - 1
+    }
+    return tw
+}
+
+// Z·H：tw 非空走查表，空表退回逐位。低 64 位走 p=0..15、高 64 位走 p=16..31。
+func mul_by_h(tw: table<i64>, hh: i64, hl: i64, zh: i64, zl: i64) -> (i64, i64) {
+    if len(tw) == 0 {
+        return gf_mul_hl(zh, zl, hh, hl)
+    }
+    var oh: i64 = 0
+    var ol: i64 = 0
+    var p: i64 = 0
+    while p < 16 {
+        var idx = (p * 16 + ((zl >> (p * 4)) & 15)) * 2
+        oh = oh ^ tw[idx]
+        ol = ol ^ tw[idx + 1]
+        p = p + 1
+    }
+    p = 0
+    while p < 16 {
+        var idx2 = ((p + 16) * 16 + ((zh >> (p * 4)) & 15)) * 2
+        oh = oh ^ tw[idx2]
+        ol = ol ^ tw[idx2 + 1]
+        p = p + 1
+    }
+    return (oh, ol)
+}
+
 // GHASH(H, A, C)：A/C 各按 16 字节块补零后乘 H，末尾追加 64 位长度块。
 func ghash(h: table<i64>, a: table<i64>, c: table<i64>) -> table<i64> {
     var hh = b2h_pad(h, 0, 16)
     var hl = b2h_pad(h, 8, 16)
+    var alen = len(a)
+    var clen = len(c)
+    // 盈亏平衡：建表约 4.3us（1.5 建 + 2.6 分配），查表每块比逐位省约 0.12us，
+    // 故约 36 块打平；取 40 块（640 字节）留余量。小记录走逐位，避免为了化 3us
+    // 的载荷先付 4us 建表。
+    var blocks = (alen + 15) / 16 + (clen + 15) / 16
+    var tw = table_new_i64()
+    if blocks >= 40 {
+        tw = hwin_build(hh, hl)
+    }
     var zh: i64 = 0
     var zl: i64 = 0
-    var alen = len(a)
     var pos: i64 = 0
     while pos < alen {
         zh = zh ^ b2h_pad(a, pos, alen)
         zl = zl ^ b2h_pad(a, pos + 8, alen)
-        var (nh, nl) = gf_mul_hl(zh, zl, hh, hl)
+        var (nh, nl) = mul_by_h(tw, hh, hl, zh, zl)
         zh = nh
         zl = nl
         pos = pos + 16
     }
-    var clen = len(c)
     pos = 0
     while pos < clen {
         zh = zh ^ b2h_pad(c, pos, clen)
         zl = zl ^ b2h_pad(c, pos + 8, clen)
-        var (nh2, nl2) = gf_mul_hl(zh, zl, hh, hl)
+        var (nh2, nl2) = mul_by_h(tw, hh, hl, zh, zl)
         zh = nh2
         zl = nl2
         pos = pos + 16
@@ -157,7 +274,7 @@ func ghash(h: table<i64>, a: table<i64>, c: table<i64>) -> table<i64> {
     // 长度块：lenA（bit）‖ lenC（bit），各 8 字节大端
     zh = zh ^ (alen * 8)
     zl = zl ^ (clen * 8)
-    var (fh, fl) = gf_mul_hl(zh, zl, hh, hl)
+    var (fh, fl) = mul_by_h(tw, hh, hl, zh, zl)
     var out = table_new_i64()
     var i: i64 = 0
     while i < 8 {
