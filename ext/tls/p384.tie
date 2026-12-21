@@ -29,10 +29,13 @@ type tie<class>
 //          SHA-512 摘要须先截断，由调用方完成）
 //
 // == 算法 ==
-//   仿射 Weierstrass 点运算（λ 斜线公式，a=-3 用 3x²+a 的简化倍点），
-//   LSB-first double-and-add；域求逆 bigint.invmod。
+//   雅可比坐标（x=X/Z², y=Y/Z³）：域求逆推迟到标量乘末尾唯一一次，过程只有域乘加。
+//   倍点 dbl-2001-b（a=-3）／点加 add-2007-bl。
 //   验签：w=s⁻¹ mod n；u1=z·w；u2=r·w；X=u1·G+u2·Q；X≠∞ 且 X.x mod n == r。
-//   一次性低频操作（每跳一次，~576 次域求逆），不做常数时间处理（同 p256 定位）。
+//   联合标量乘 muladd_g：两侧都按 4 位窗口扫描——每 4 位倍点 4 次后，
+//   u1 侧加一次预计算好的 nib·G（G 的 1..15 倍在首次验签时建表），u2 侧加一次
+//   每次验签现建的 nib·Q。点加数从 bitlen 降到 bitlen/4。
+//   一次性低频操作（每跳一次），不做常数时间处理（同 p256 定位）。
 //
 // == 命名 ==
 //   编译器把整棵导入树展平成**同一命名空间**，p256.tie 已占用 g_p/g_a/Point
@@ -52,6 +55,9 @@ var g384_n: table<i64>;
 var g384_one: table<i64>;
 var g384_two: table<i64>;
 var g384_three: table<i64>;
+// 定基点窗口表：G, 2G, …, 15G 的雅可比坐标，扁平存放 [k*3+0]=X、[k*3+1]=Y、
+// [k*3+2]=Z；k=0 放空表占位（无穷远）。元素是 bigint，故容器为 table<table<i64>>。
+var g384_gwin: table<table<i64>>;
 
 // 仿射点（x, y ∈ F_p；inf=true 表示无穷远点）。
 struct P384Point {
@@ -82,6 +88,7 @@ func ensure() {
     g384_one = bigint.from_hex("1")
     g384_two = bigint.from_hex("2")
     g384_three = bigint.from_hex("3")
+    g384_gwin = build_win(g384_gx, g384_gy)
 }
 
 // ---- 域算术（mod p）----
@@ -250,7 +257,8 @@ func on_curve(x: table<i64>, y: table<i64>) -> bool {
 //   倍点 dbl-2001-b（a = -3）／通用加 add-2007-bl。
 // 标量乘用 LSB-first double-and-add：R 与 T 都在雅可比域，结束时一次
 // jac_to_affine（唯一 inversion）。**不按字节取位**——位序依赖 bigint 内部
-// 表示，改用 bigint.shr_bits 逐位右移（与 affine 版同源）。
+// 表示，改用 bigint.shr_bits 逐位右移（与 affine 版同源）。muladd_g 再在
+// 位扫描之上叠 4 位窗口（见下文「4 位窗口」）。
 
 func jac_inf() -> P384Jac {
     var r = P384Jac()
@@ -355,6 +363,44 @@ func jac_to_affine(P: P384Jac) -> (table<i64>, table<i64>, bool) {
     return (mul_mod(P.x, zi2), mul_mod(P.y, zi3), true)
 }
 
+// ---- 4 位窗口（验签热路径）----
+// 每组 4 位若按位加，最多 4 次 jac_add；把 nib·P 预先算好，整组只加一次。
+// G 是编译期常量，表只在首次验签时建（14 次点加 + 1 次倍点），此后零成本复用。
+
+// 建表：P, 2P, …, 15P 的雅可比坐标，扁平存放 [k*3+c]。k=0 为三项空表占位
+// （无穷远，取用时 nib==0 整项跳过，不会读到）。窗口数字上限 15，故 16P 不需要。
+func build_win(gx: table<i64>, gy: table<i64>) -> table<table<i64>> {
+    var out: table<table<i64>> = []
+    var k: i64 = 0
+    while k < 3 {
+        table_push(out, table_new_i64())
+        k = k + 1
+    }
+    var base = jac_from_aff(gx, gy)
+    var cur = base
+    k = 1
+    while k <= 15 {
+        if k > 1 {
+            cur = jac_add(cur, base)
+        }
+        table_push(out, cur.x)
+        table_push(out, cur.y)
+        table_push(out, cur.z)
+        k = k + 1
+    }
+    return out
+}
+
+// 取窗口表 t 的第 i 项（1 ≤ i ≤ 15）的雅可比坐标。
+func win_of(t: table<table<i64>>, i: i64) -> P384Jac {
+    var r = P384Jac()
+    r.x = t[i * 3]
+    r.y = t[i * 3 + 1]
+    r.z = t[i * 3 + 2]
+    r.inf = false
+    return r
+}
+
 // k·(qx,qy)：LSB-first double-and-add（全雅可比），返回仿射坐标。
 func scalar_mul_jac(k: table<i64>, qx: table<i64>, qy: table<i64>) -> (table<i64>, table<i64>, bool) {
     var kk = table_new_i64()
@@ -397,33 +443,70 @@ func bits_lsb(u: table<i64>) -> table<i64> {
     return out
 }
 
-// 联合标量乘：u1·G + u2·Q（仿射出口）。Shamir 交错双倍——每个位只做一次倍点，
-// 按位分别加 G / Q。相比「两次独立标量乘 + 一次点加」，倍点数减半
-// （验签里倍点约占 2/3 的域乘，实测整链校验再降约三成）。
+// 4 位窗口数字：把 LSB-first 位表按 4 位打包，out[g] = 第 g 组（0 = 最低 4 位），
+// 高位组不足 4 位时高位补 0。
+func nibbles(bits: table<i64>) -> table<i64> {
+    var nb = len(bits)
+    var nn = (nb + 3) / 4
+    var out = table_new_i64()
+    var g: i64 = 0
+    while g < nn {
+        var v: i64 = 0
+        var k: i64 = 3
+        while k >= 0 {
+            v = v + v
+            var pos = g * 4 + k
+            if pos < nb {
+                if bits[pos] == 1 {
+                    v = v + 1
+                }
+            }
+            k = k - 1
+        }
+        table_push(out, v)
+        g = g + 1
+    }
+    return out
+}
+
+// 联合标量乘：u1·G + u2·Q（仿射出口），两侧都走 4 位窗口。
+// 每组 4 位：倍点 4 次 → 加 nib1·G → 加 nib2·Q。G 用首次验签建好的常量表，
+// Q 每次验签现建（14 次点加换掉 bitlen/4 次按位加，仍然净赚）。
+// 相比全按位，点加数从 bitlen 降到 bitlen/4（P-384：384 → 96）。
 pub func muladd_g(u1: table<i64>, u2: table<i64>, qx: table<i64>, qy: table<i64>) -> (table<i64>, table<i64>, bool) {
     ensure()
-    var b1 = bits_lsb(u1)
-    var b2 = bits_lsb(u2)
-    var nb = len(b1)
-    if len(b2) > nb {
-        nb = len(b2)
+    var n1 = nibbles(bits_lsb(u1))
+    var n2 = nibbles(bits_lsb(u2))
+    var nn = len(n1)
+    if len(n2) > nn {
+        nn = len(n2)
     }
-    if nb == 0 {
+    if nn == 0 {
         return (table_new_i64(), table_new_i64(), false)
     }
-    var JG = jac_from_aff(g384_gx, g384_gy)
-    var JQ = jac_from_aff(qx, qy)
+    var qwin = build_win(qx, qy)
     var R = jac_inf()
-    var i = nb - 1
-    while i >= 0 {
+    var g = nn - 1
+    while g >= 0 {
         R = jac_double(R)
-        if i < len(b1) && b1[i] == 1 {
-            R = jac_add(R, JG)
+        R = jac_double(R)
+        R = jac_double(R)
+        R = jac_double(R)
+        var a1: i64 = 0
+        if g < len(n1) {
+            a1 = n1[g]
         }
-        if i < len(b2) && b2[i] == 1 {
-            R = jac_add(R, JQ)
+        if a1 != 0 {
+            R = jac_add(R, win_of(g384_gwin, a1))
         }
-        i = i - 1
+        var a2: i64 = 0
+        if g < len(n2) {
+            a2 = n2[g]
+        }
+        if a2 != 0 {
+            R = jac_add(R, win_of(qwin, a2))
+        }
+        g = g - 1
     }
     return jac_to_affine(R)
 }
