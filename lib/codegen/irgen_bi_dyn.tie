@@ -1115,6 +1115,16 @@ if nm == "table_append" {
     if nv < 0 {
         return -1
     }
+    // 可选第 4 参：源表元素偏移（缺省 0）。带偏移时走 *_at 入口，一次 memcpy
+    // 搬 src[off..off+n)——解析类库的切片搬运避免逐字节 push。
+    var has_off = sstate.nchild(id) - sstate.slot_off(id) >= 4
+    var ov: i64 = -1
+    if has_off {
+        ov = tig_expr(call_arg(id, 3))
+        if ov < 0 {
+            return -1
+        }
+    }
     // 免锁：dst 写侧 esc_take（对齐 table_push）；src 读侧 esc_live_or_lock
     // （只查询版本，不重复计数）。双成立才走 _nl 入口。
     var nl_ok = esc_take(tname_node, "table_append") && esc_live_or_lock(s_node)
@@ -1124,7 +1134,13 @@ if nm == "table_append" {
         t = tig_cow_before_write(t, tnid)
     }
     g_used_trmlite = true
-    if nl_ok {
+    if has_off {
+        if nl_ok {
+            tl_void_4("tl_tbl$tbl_append_tbl_at_nl", t21_ptri(t), t21_ptri(s), ov, nv)
+        } else {
+            tl_void_4("tl_tbl$tbl_append_tbl_at", t21_ptri(t), t21_ptri(s), ov, nv)
+        }
+    } else if nl_ok {
         tl_void_3("tl_tbl$tbl_append_tbl_nl", t21_ptri(t), t21_ptri(s), nv)
     } else {
         tl_void_3("tl_tbl$tbl_append_tbl", t21_ptri(t), t21_ptri(s), nv)

@@ -64,6 +64,68 @@ unsafe func append_tbl_body(hd: i64, hs: i64, n: i64) -> i64 {
     return need
 }
 
+// ---------- 带源偏移的批量追加：dst 尾追 src[off .. off+n) ----------
+// 语义与「对 i in 0..n: table_push(dst, src[off+i])」逐元素等价，但只做一次
+// 扩容 + 一次 memcpy。off < 0 钳 0；off >= len(src) 视为空；n 钳到 len(src)-off。
+// 用途：解析类库的「切片搬运」（TLS 记录体、HTTP chunk 正文、证书 DER 子段）——
+// 这些路径原本都是逐字节 table_push，在大正文上占主要耗时。
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func tbl_append_tbl_at(hd: i64, hs: i64, off: i64, n: i64) -> i64 {
+    if n <= 0 {
+        return len_v(int_to_ptr(hd))
+    }
+    if hd == hs {
+        lock_enter(hd)
+        var r0 = append_tbl_at_body(hd, hs, off, n)
+        lock_leave(hd)
+        return r0
+    }
+    var l1 = hd
+    var l2 = hs
+    if l1 > l2 {
+        l1 = hs
+        l2 = hd
+    }
+    lock_enter(l1)
+    lock_enter(l2)
+    var r = append_tbl_at_body(hd, hs, off, n)
+    lock_leave(l2)
+    lock_leave(l1)
+    return r
+}
+
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+pub unsafe func tbl_append_tbl_at_nl(hd: i64, hs: i64, off: i64, n: i64) -> i64 {
+    return append_tbl_at_body(hd, hs, off, n)
+}
+
+@[safety("h 必须是本运行时分配且未释放的句柄；句柄无效或已释放时按裸地址访问，结果未定义")]
+unsafe func append_tbl_at_body(hd: i64, hs: i64, off: i64, n: i64) -> i64 {
+    var pd = int_to_ptr(hd)
+    var ps = int_to_ptr(hs)
+    if off < 0 {
+        off = 0
+    }
+    var avail = len_v(ps) - off
+    if avail < 0 {
+        avail = 0
+    }
+    if n > avail {
+        n = avail
+    }
+    if n <= 0 {
+        return len_v(pd)
+    }
+    var esz = esz_v(pd) & TBL_MASK
+    var len_d = len_v(pd)
+    var need = len_d + n
+    var data_s = data_v(ps)
+    var data_d = grow(pd, cap_v(pd), len_d, data_v(pd), esz, need)
+    memcpy(int_to_ptr(data_d + len_d * esz), int_to_ptr(data_s + off * esz), n * esz)
+    set_len_v(pd, need)
+    return need
+}
+
 // 批量零填充：追加 n 个「全零字节」元素。语义同 n 次「push 零元素」，一次定容 +
 // memset。调用方保证元素类型零值 = 全零字节（string 表禁用——string 的零值须为
 // 合法 "" 指针，由编译器侧把关）。
