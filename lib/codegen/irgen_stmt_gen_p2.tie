@@ -144,7 +144,10 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
         // 进入本层循环时先清空外层白名单：本层若不适用，它体内的检查必须照常发射。
         var saved_act = g_clamp_act
         var saved_act_n = g_clamp_act_n
+        var saved_wact = g_clamp_wact
+        var saved_wact_n = g_clamp_wact_n
         g_clamp_act_n = 0
+        g_clamp_wact_n = 0
         var kend = tig_clamp_try(cond, body)
         var cond_blk = ir.new_block(g_cur_func, interner.intern("while.cond"))
         var body_blk = ir.new_block(g_cur_func, interner.intern("while.body"))
@@ -305,6 +308,8 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
         }
         g_clamp_act = saved_act
         g_clamp_act_n = saved_act_n
+        g_clamp_wact = saved_wact
+        g_clamp_wact_n = saved_wact_n
         if bb < 0 {
             return -1
         }
@@ -1089,6 +1094,22 @@ func tig_clamp_scan(node: i64, dep: i64) -> bool {
                     }
                     k2 = k2 + 1
                 }
+                // 登记写站点：基表 + 下标 + 复合赋值码。写是否可免检查，取决于
+                // 「同表同下标在读站点已被白名单化」——由覆盖判定逐条核对。
+                if ast.s_tag(tgt) == 13 && nt2 >= 2 {
+                    var wbase = sstate.child(tgt, 0)
+                    var widx = sstate.child(tgt, 1)
+                    var wci2: i64 = 0 - 1
+                    if wbase >= 0 && widx >= 0 && ast.s_tag(wbase) == 6 {
+                        var wnid = interner.intern(sstate.name_str(wbase))
+                        if tig_clamp_table_var(wnid, wbase) {
+                            wci2 = tig_clamp_cand_add(wnid, wbase)
+                        }
+                    }
+                    table_push(g_clamp_wkey, widx)
+                    table_push(g_clamp_wci, wci2)
+                    table_push(g_clamp_wop, ast.s_val(node))
+                }
             }
             if !tig_clamp_scan(sstate.child(node, 1), dep) {
                 return false
@@ -1389,6 +1410,62 @@ func tig_clamp_act_enter() {
         i = i + 1
     }
     g_clamp_act_n = n
+    // 写白名单同生命周期：同样拷贝（不共享 wsites，理由同上——内层 try 会重新绑定）
+    g_clamp_wact = table_new_i64()
+    var wn = len(g_clamp_wsites)
+    i = 0
+    while i < wn {
+        table_push(g_clamp_wact, g_clamp_wsites[i])
+        i = i + 1
+    }
+    g_clamp_wact_n = wn
+}
+
+// 当前循环体的写站点白名单查询（发射循环体期间有效）。
+func tig_clamp_wsite_has(idx: i64) -> bool {
+    var i: i64 = 0
+    while i < g_clamp_wact_n {
+        if g_clamp_wact[i] == idx {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// 两个下标项是否「同构」：同形字面量或同名变量。仅用于写覆盖判定——两边都是
+// 纯表达式（调用方另用 tig_clamp_pure 复核），同构即运行期相等。
+func tig_clamp_same_term(a: i64, b: i64) -> bool {
+    if a == b {
+        return true
+    }
+    if a < 0 || b < 0 {
+        return false
+    }
+    var ta = ast.s_tag(a)
+    if ta != ast.s_tag(b) {
+        return false
+    }
+    if ta == 0 {
+        return ast.s_val(a) == ast.s_val(b)
+    }
+    if ta == 6 {
+        return sstate.name_str(a) == sstate.name_str(b)
+    }
+    return false
+}
+
+// 两个下标是否同为 `c*iv + d` 且 c、d 各自同构（⇒ 同一轮取值相等）。
+func tig_clamp_same_aff(a: i64, b: i64) -> bool {
+    if a == b {
+        return true
+    }
+    var (ac, ad, aok) = tig_clamp_split(a, g_clamp_ivnm)
+    var (bc, bd, bok) = tig_clamp_split(b, g_clamp_ivnm)
+    if !aok || !bok {
+        return false
+    }
+    return tig_clamp_same_term(ac, bc) && tig_clamp_same_term(ad, bd)
 }
 
 // 尝试为 `while cond { body }` 建立上界钳制。成功返回 kend 值引用（调用方
@@ -1488,6 +1565,14 @@ func tig_clamp_try(cond: i64, body: i64) -> i64 {
     g_clamp_cs = table_new_i64()
     g_clamp_ds = table_new_i64()
     g_clamp_ls = table_new_i64()
+    g_clamp_sci = table_new_i64()
+    // 写站点清单与写白名单同样逐次复位（跨 try 残留会让写判据读到上一个循环）。
+    g_clamp_wkey = table_new_i64()
+    g_clamp_wci = table_new_i64()
+    g_clamp_wop = table_new_i64()
+    g_clamp_wsites = table_new_i64()
+    g_clamp_wact = table_new_i64()
+    g_clamp_wact_n = 0
     // 第一遍：结构 + 站点（同时收集「体内被赋值/被声明」的名字）。
     // 守卫形态先扫条件：站点顺序 = 求值顺序（失败报告按此定位）。
     var condkey: i64 = -1
@@ -1529,7 +1614,35 @@ func tig_clamp_try(cond: i64, body: i64) -> i64 {
     var ncand = len(g_clamp_cand)
     var cx: i64 = 0
     while cx < ncand {
-        if g_clamp_cand_bad[cx] != 0 || g_clamp_cand_ref[cx] != g_clamp_cand_reads[cx] {
+        // 「体内只读」原判据：出现次数必须全落在下标读上。
+        // 放宽一档：被写的表也能当候选，前提是
+        //   ① 它同时有读站点（写有读兜底——原实现在 k == len 处先由读报越界，
+        //      永远走不到写，所以写的「i == len 即追加」分支不可能被触发）；
+        //   ② 非读引用恰好都是纯赋值（复合赋值读写同槽，不在此列）；
+        //   ③ 表可证独占（写站点要发免检查裸 store，共享表必须先拿到锁/独占证明）。
+        var wcnt: i64 = 0
+        var wok = true
+        var wi: i64 = 0
+        while wi < len(g_clamp_wci) {
+            if g_clamp_wci[wi] == cx {
+                wcnt = wcnt + 1
+                if g_clamp_wop[wi] >= 0 {
+                    wok = false
+                }
+            }
+            wi = wi + 1
+        }
+        var refs_ok = false
+        if g_clamp_cand_ref[cx] == g_clamp_cand_reads[cx] {
+            refs_ok = true
+        } else if wcnt > 0 && g_clamp_cand_reads[cx] > 0 && wok &&
+            g_clamp_cand_ref[cx] == g_clamp_cand_reads[cx] + wcnt {
+            var wbnm = esc_var_id(g_clamp_cand_node[cx])
+            if wbnm >= 0 && esc_is_live(wbnm) {
+                refs_ok = true
+            }
+        }
+        if g_clamp_cand_bad[cx] != 0 || !refs_ok {
             g_clamp_cand_bad[cx] = 1
         }
         var cnid = g_clamp_cand[cx]
@@ -1568,8 +1681,44 @@ func tig_clamp_try(cond: i64, body: i64) -> i64 {
             table_push(g_clamp_cs, g_clamp_raw_c[ri])
             table_push(g_clamp_ds, g_clamp_raw_d[ri])
             table_push(g_clamp_ls, g_clamp_raw_len[ri])
+            table_push(g_clamp_sci, rci)
         }
         ri = ri + 1
+    }
+    // 写站点覆盖判定：活动候选（未被判 bad）上的每一处写，都必须被同表、同下标的
+    // **已白名单化读站点**覆盖。覆盖 ⇒ 该写也可免检查（读先越界，写走不到）。
+    // 有写没被覆盖 ⇒ 它的 i == len 追加语义可能被钳制改掉，整体放弃本轮钳制。
+    var wj: i64 = 0
+    while wj < len(g_clamp_wci) {
+        var wcx = g_clamp_wci[wj]
+        if wcx >= 0 && g_clamp_cand_bad[wcx] == 0 {
+            var cov = false
+            var sjk: i64 = 0
+            while sjk < len(g_clamp_sites) {
+                if g_clamp_sci[sjk] == wcx && tig_clamp_same_aff(g_clamp_sites[sjk], g_clamp_wkey[wj]) {
+                    var (wc2, wd2, wok2) = tig_clamp_split(g_clamp_wkey[wj], g_clamp_ivnm)
+                    if wok2 && tig_clamp_pure(wc2) && tig_clamp_pure(wd2) {
+                        cov = true
+                    }
+                }
+                sjk = sjk + 1
+            }
+            if !cov {
+                return -1
+            }
+            var dup = false
+            var dj: i64 = 0
+            while dj < len(g_clamp_wact) {
+                if g_clamp_wact[dj] == g_clamp_wkey[wj] {
+                    dup = true
+                }
+                dj = dj + 1
+            }
+            if !dup {
+                table_push(g_clamp_wsites, g_clamp_wkey[wj])
+            }
+        }
+        wj = wj + 1
     }
     var n = len(g_clamp_sites)
     if n <= 0 {

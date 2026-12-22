@@ -263,6 +263,16 @@ func tig_table_read_raw(t: i64, iv: i64, elem_llvm_ty: i64, bs: i64) -> i64 {
     return s21_load(s21_gep(data, off, false), elem_llvm_ty)
 }
 
+// 已被循环上界钳制覆盖的表写：同下标的读站点已在体内先过界，写这里只做
+// data + iv*bs 的内联存储。前提＝该表已证独占（共享表必须走带锁的赋值桥）。
+// 注意与「i == len 即追加」不冲突：覆盖判定要求同表同下标先被读，而原实现在
+// k == len 处先由读报越界，追加分支根本到不了。
+func tig_table_write_raw(t: i64, iv: i64, elem_llvm_ty: i64, bs: i64, v: i64) {
+    var data = s21_load(s21_gep(t, RT_TBL_OFF_DATA, true), types.named(TK_STR))
+    var off = s21_bin(2, iv, tig_int_lit(bs))
+    s21_store(s21_gep(data, off, false), v, elem_llvm_ty)
+}
+
 func tig_table_bounds_check(ok_addr: i64, iv: i64, t: i64, idx_node: i64, target: i64, base: i64) -> i64 {
     if !g_check_bounds {
         return 0
@@ -1117,6 +1127,14 @@ func tig_index_assign(id: i64) -> i64 {
             }
             v = bx
         }
+    }
+    // 已被循环上界钳制覆盖的写站点：同表同下标在体内**先**被读，原实现在
+    // k == len 处会在读站点报越界，因此这里不必保留「i == len 即追加」分支，
+    // 也不必再发一次长度检查。前提＝表可证独占（与读侧的 raw 路径同一判据）。
+    var wbs = rt_elem_inline_bytes(pty)
+    if op < 0 && wbs > 0 && tig_cb_target() == 1 && tig_clamp_wsite_has(idx) && esc_live_or_lock(base) {
+        tig_table_write_raw(t, iv, pty, wbs, v)
+        return 0
     }
     // 独占免锁：写路径同样按独占判定选免锁入口（越界静默跳过语义不变）
     var ex_w = esc_take(base, "写 t[i]")
