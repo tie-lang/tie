@@ -88,8 +88,11 @@ pub var w_ms_key: i64 = 0;
 // import 内联后同作用域重名即重复定义报错。
 pub var w_err: string = "";
 
-// 句柄字段偏移（与 lib/rt/src/tbl/tl_tbl.tie 的 48 字节句柄一致）
-const W_HOFF_RC: i64 = 40;
+// 句柄字段偏移：必须同 lib/codegen/rt_abi.tie 的 RT_TBL_OFF_* 一致。
+// 表头布局：0=len, 8=cap, 16=fix, 24=rc, 32=esz, 40=lock, 48=data。
+// ★ 切勿写 40：40 是每表锁缓冲（RT_TBL_OFF_LOCK），往那里写计数会把锁指针
+//   改成小整数，下一次表操作加锁即解引用野地址段错误。
+const W_HOFF_RC: i64 = 24;
 
 namespace vval;
 
@@ -123,10 +126,10 @@ unsafe func w_w_i64(p: i64, v: i64) -> i64 {
 }
 
 // 表句柄引用计数 +1（本模块为值持有的一份引用）。
-// 安全契约：`t` 必须是本运行时分配的真表句柄（48 字节布局，refcount 在
+// 安全契约：`t` 必须是本运行时分配的真表句柄（refcount 位于偏移 24（rt_abi.tie 的 RT_TBL_OFF_RC），位于
 // @W_HOFF_RC）。传入非表值/已释放句柄会按裸地址写内存 → 立即报错由调用方
 // 承担；本函数不做句柄有效性校验（校验本身要读同一处内存，无法自证）。
-@[safety("t 必须是本运行时分配且未释放的表句柄；refcount 字段按 48 字节布局位于 @W_HOFF_RC")]
+@[safety("t 必须是本运行时分配且未释放的表句柄；refcount 字段按表头布局位于偏移 24（RT_TBL_OFF_RC）")]
 unsafe func wrap_table(t: table<Value>) -> table<Value> {
     var h = ptr_to_int(t)
     if h != 0 {

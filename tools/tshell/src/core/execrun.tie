@@ -95,6 +95,7 @@ namespace execrun;
 
 // ==================== 公共：小端整数读写（两平台共用） ====================
 
+@[safety("向 p+off 写 4 字节小端整数：p 必须是至少 off+4 字节可写的缓冲，本函数不校验边界")]
 unsafe func wr_u32(p: ptr<u8>, off: i64, v: i64) {
     deref_write(ptr_add(p, off), to_u8(v & 0xFF))
     deref_write(ptr_add(p, off + 1), to_u8((v >> 8) & 0xFF))
@@ -102,6 +103,7 @@ unsafe func wr_u32(p: ptr<u8>, off: i64, v: i64) {
     deref_write(ptr_add(p, off + 3), to_u8((v >> 24) & 0xFF))
 }
 
+@[safety("从 p+off 读 4 字节小端整数：p 必须是至少 off+4 字节可读的缓冲，本函数不校验边界")]
 unsafe func rd_u32(p: ptr<u8>, off: i64) -> i64 {
     return to_i64(deref(ptr_add(p, off))) |
         (to_i64(deref(ptr_add(p, off + 1))) << 8) |
@@ -109,6 +111,7 @@ unsafe func rd_u32(p: ptr<u8>, off: i64) -> i64 {
         (to_i64(deref(ptr_add(p, off + 3))) << 24)
 }
 
+@[safety("从 p+off 读 8 字节小端整数：p 必须是至少 off+8 字节可读的缓冲，本函数不校验边界")]
 unsafe func rd_u64(p: ptr<u8>, off: i64) -> i64 {
     var v: i64 = 0
     var k: i64 = 0
@@ -119,6 +122,7 @@ unsafe func rd_u64(p: ptr<u8>, off: i64) -> i64 {
     return v
 }
 
+@[safety("向 p+off 写 8 字节小端整数：p 必须是至少 off+8 字节可写的缓冲，本函数不校验边界")]
 unsafe func wr_u64(p: ptr<u8>, off: i64, v: i64) {
     var k: i64 = 0
     while k < 8 {
@@ -134,6 +138,7 @@ unsafe func wr_u64(p: ptr<u8>, off: i64, v: i64) {
 // ---- 内部：宽串/缓冲（自包含，参照 sys/win32.tie 范式） ----
 
 // tie 字符串 → alloc 的 UTF-16LE C 串（含尾双 0）。
+@[safety("把 string 转成以双 0 结尾的 UTF-16LE 缓冲并返回裸指针：调用方负责释放，且不得在释放后使用")]
 unsafe func wstr(s: string) -> ptr<u8> {
     var n = str_len(s)
     var p: ptr<u8> = alloc(n * 4 + 4)
@@ -163,6 +168,7 @@ unsafe func wstr(s: string) -> ptr<u8> {
 }
 
 // 零填充 alloc。
+@[safety("分配 n 字节并清零，返回裸指针：调用方负责在用完后释放，n 必须为正")]
 unsafe func zalloc(n: i64) -> ptr<u8> {
     var p = alloc(n)
     var i: i64 = 0
@@ -175,6 +181,7 @@ unsafe func zalloc(n: i64) -> ptr<u8> {
 
 // ---- 句柄/管道/文件原语 ----
 
+@[safety("关闭内核句柄 h：h 必须是本模块取得且尚未关闭的有效句柄；h<=0 时为空操作")]
 unsafe func x_close(h: i64) {
     if h > 0 {
         CloseHandle(h)
@@ -182,12 +189,14 @@ unsafe func x_close(h: i64) {
 }
 
 // 置继承位（仅 spawn 前瞬时置位；spawn 后即清，防泄漏进无关子进程）。
+@[safety("为句柄 h 置继承位：h 必须是本模块取得的有效句柄，且只能在 spawn 前瞬时置位、spawn 后立即 x_uninh")]
 unsafe func x_inh(h: i64) {
     if h > 0 {
         SetHandleInformation(h, to_u32(1), to_u32(1))
     }
 }
 
+@[safety("清除句柄 h 的继承位：h 必须是本模块取得的有效句柄；须与 x_inh 成对调用以杜绝句柄泄漏进无关子进程")]
 unsafe func x_uninh(h: i64) {
     if h > 0 {
         SetHandleInformation(h, to_u32(1), to_u32(0))
@@ -195,6 +204,7 @@ unsafe func x_uninh(h: i64) {
 }
 
 // 建管道 → (读端, 写端)；两端默认不可继承（由调用方按需 x_inh）。
+@[safety("创建匿名管道并返回 (读端, 写端)：返回的两端必须由调用方经 x_close 释放；两端默认不可继承")]
 unsafe func x_pipe() -> (i64, i64) {
     var r: i64 = 0
     var w: i64 = 0
@@ -206,6 +216,7 @@ unsafe func x_pipe() -> (i64, i64) {
 }
 
 // 打开输出文件（继承句柄）；append=true 为追加。失败 0。
+@[safety("打开 path 供写（append 决定追加或覆盖）并返回句柄：返回句柄必须由调用方经 x_close 释放；失败返回 0")]
 unsafe func x_open_write(path: string, append: bool) -> i64 {
     var sa = zalloc(24)
     wr_u32(sa, 0, 24)
@@ -225,6 +236,7 @@ unsafe func x_open_write(path: string, append: bool) -> i64 {
 }
 
 // 打开输入文件（继承句柄，只读）。失败 0。
+@[safety("打开 path 供读并返回句柄：返回句柄必须由调用方经 x_close 释放；失败返回 0")]
 unsafe func x_open_read(path: string) -> i64 {
     var sa = zalloc(24)
     wr_u32(sa, 0, 24)
@@ -238,6 +250,7 @@ unsafe func x_open_read(path: string) -> i64 {
 }
 
 // 阻塞读到 EOF → 字符串（字节级；UTF-8 原样）。
+@[safety("读尽句柄 h 的全部内容：h 必须是本模块取得的可读句柄；调用方须在 read 前把文件位置置于期望起点")]
 unsafe func x_read_all(h: i64) -> string {
     var sb = string_builder()
     if h <= 0 {
@@ -265,6 +278,7 @@ unsafe func x_read_all(h: i64) -> string {
 }
 
 // 全量写（循环直至写完；部分写重试）。返回是否全部写出。
+@[safety("向句柄 h 写完全部 s：h 必须是本模块取得的可写句柄；返回 false 表示中途写失败（已写字节不回滚）")]
 unsafe func x_write_all(h: i64, s: string) -> bool {
     if h <= 0 {
         return false
@@ -298,6 +312,7 @@ unsafe func x_write_all(h: i64, s: string) -> bool {
 }
 
 // 等待进程并取退出码（随后关闭进程句柄）。失败 -1。
+@[safety("等待进程句柄 h 结束并取退出码：h 必须是 CreateProcessW 返回的进程句柄；调用方须另行 x_close(h)")]
 unsafe func x_wait(h: i64) -> i64 {
     if h <= 0 {
         return -1
@@ -387,6 +402,7 @@ func build_cmdline(words: table<string>) -> string {
 //     （仅 err_merge 用：与子 stdout 同目标）；其余 >0 = 显式句柄；
 //   use_h：是否启用 STARTF_USESTDHANDLES（直通模式 = false，子进程取控制台默认）。
 // 返回 (ok, hProcess)。句柄继承位由本函数在 spawn 前瞬时置位、随后清除。
+@[safety("启动子进程：words 非空且 words[0] 可解析；use_h 为 false 时走控制台直通，为 true 时 hin/hout/herr 为 -1 表示标准流、其余须为有效管道端点（返回前已撤继承位）；返回的进程句柄/pid 由调用方负责回收（Windows 经 x_close/x_wait，POSIX 经 waitpid）")]
 unsafe func x_spawn(words: table<string>, cwd: string, hin: i64, hout: i64, herr: i64, use_h: bool) -> (bool, i64) {
     var cl = build_cmdline(words)
     var _fl = fflush(0)
@@ -456,6 +472,7 @@ unsafe func x_spawn(words: table<string>, cwd: string, hin: i64, hout: i64, herr
 // fd 卫生：管道一律 pipe2(O_CLOEXEC) 创建（dup2 目标自动清 CLOEXEC）——子进程 exec
 // 时其余端点自动关闭，杜绝跨子进程端点泄漏（对齐 Win 侧「即时继承位」纪律）。
 
+@[safety("关闭内核句柄 h：h 必须是本模块取得且尚未关闭的有效句柄；h<=0 时为空操作")]
 unsafe func x_close(h: i64) {
     if h > 2 {
         close(to_i32(h))
@@ -463,13 +480,16 @@ unsafe func x_close(h: i64) {
 }
 
 // 继承位：POSIX 无对应机制（dup2 在子进程内显式接线）——空实现（对齐 Win 调用面）。
+@[safety("为句柄 h 置继承位：h 必须是本模块取得的有效句柄，且只能在 spawn 前瞬时置位、spawn 后立即 x_uninh")]
 unsafe func x_inh(h: i64) {
 }
 
+@[safety("清除句柄 h 的继承位：h 必须是本模块取得的有效句柄；须与 x_inh 成对调用以杜绝句柄泄漏进无关子进程")]
 unsafe func x_uninh(h: i64) {
 }
 
 // 管道（两端 O_CLOEXEC）→ (读端, 写端)。失败 (0, 0)。
+@[safety("创建匿名管道并返回 (读端, 写端)：返回的两端必须由调用方经 x_close 释放；两端默认不可继承")]
 unsafe func x_pipe() -> (i64, i64) {
     var buf = alloc(8)
     var ok = pipe2(buf, to_i32(0x80000))  // O_CLOEXEC
@@ -480,6 +500,7 @@ unsafe func x_pipe() -> (i64, i64) {
 }
 
 // 打开输出文件（O_CLOEXEC）。append=true 追加。失败 0。
+@[safety("打开 path 供写（append 决定追加或覆盖）并返回句柄：返回句柄必须由调用方经 x_close 释放；失败返回 0")]
 unsafe func x_open_write(path: string, append: bool) -> i64 {
     var flags: i64 = 0x80241  // O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC
     if append {
@@ -493,6 +514,7 @@ unsafe func x_open_write(path: string, append: bool) -> i64 {
 }
 
 // 打开输入文件（只读，O_CLOEXEC）。失败 0。
+@[safety("打开 path 供读并返回句柄：返回句柄必须由调用方经 x_close 释放；失败返回 0")]
 unsafe func x_open_read(path: string) -> i64 {
     var h = open(path, to_i32(0x80000), to_i32(0))  // O_RDONLY|O_CLOEXEC（mode 忽略）
     if h < 0 {
@@ -502,6 +524,7 @@ unsafe func x_open_read(path: string) -> i64 {
 }
 
 // 阻塞读到 EOF → 字符串（字节级；UTF-8 原样）。
+@[safety("读尽句柄 h 的全部内容：h 必须是本模块取得的可读句柄；调用方须在 read 前把文件位置置于期望起点")]
 unsafe func x_read_all(h: i64) -> string {
     var sb = string_builder()
     if h <= 0 {
@@ -523,6 +546,7 @@ unsafe func x_read_all(h: i64) -> string {
 }
 
 // 全量写（循环直至写完；部分写重试）。返回是否全部写出。
+@[safety("向句柄 h 写完全部 s：h 必须是本模块取得的可写句柄；返回 false 表示中途写失败（已写字节不回滚）")]
 unsafe func x_write_all(h: i64, s: string) -> bool {
     if h <= 0 {
         return false
@@ -550,6 +574,7 @@ unsafe func x_write_all(h: i64, s: string) -> bool {
 }
 
 // 等待子进程（waitpid）并解码退出码。非正常退出（信号）失败 -1。
+@[safety("等待进程句柄 h 结束并取退出码：h 必须是 CreateProcessW 返回的进程句柄；调用方须另行 x_close(h)")]
 unsafe func x_wait(h: i64) -> i64 {
     if h <= 0 {
         return -1
@@ -567,6 +592,7 @@ unsafe func x_wait(h: i64) -> i64 {
 }
 
 // 命令解析：含 '/' 直接用；否则沿 PATH 检索（access X_OK；字节级切分）。
+@[safety("在 PATH 中解析可执行程序路径：w0 必须是已切分好的非空命令词，不含引号与通配符")]
 unsafe func resolve_cmd(w0: string) -> string {
     if len(w0) == 0 {
         return ""
@@ -610,6 +636,7 @@ unsafe func resolve_cmd(w0: string) -> string {
 }
 
 // C 串（ptr）→ tie 字符串（读至 NUL）。
+@[safety("读以 0 结尾的窄 C 串：p 必须指向含 0 字节终止的有效可读缓冲，本函数不校验长度上界")]
 unsafe func cstr_read(p: ptr<u8>) -> string {
     var sb = string_builder()
     var i: i64 = 0
@@ -625,6 +652,7 @@ unsafe func cstr_read(p: ptr<u8>) -> string {
 }
 
 // 直启一个进程（fork + dup2 接线 + chdir + execv）。语义与 Win 侧一致。
+@[safety("启动子进程：words 非空且 words[0] 可解析；use_h 为 false 时走控制台直通，为 true 时 hin/hout/herr 为 -1 表示标准流、其余须为有效管道端点（返回前已撤继承位）；返回的进程句柄/pid 由调用方负责回收（Windows 经 x_close/x_wait，POSIX 经 waitpid）")]
 unsafe func x_spawn(words: table<string>, cwd: string, hin: i64, hout: i64, herr: i64, use_h: bool) -> (bool, i64) {
     var w0 = words[0]
     var path = resolve_cmd(w0)
