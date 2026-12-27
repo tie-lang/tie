@@ -180,6 +180,7 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
         var sv_ubv = g_clamp_ubv
         var sv_noub = g_clamp_noub
         var sv_gform = g_clamp_guard_form
+        var sv_frozen = g_clamp_shared_frozen
         var sv_step = g_clamp_step
         if kend >= 0 {
             // 白名单须在**条件发射前**激活：守卫形态的条件里就有站点
@@ -291,6 +292,9 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
             g_clamp_guard_form = sv_gform
             g_clamp_step = sv_step
         }
+        // 无条件恢复：内层 try 若提前失败返回，上面的 if (kend >= 0) 进不来，
+        // 但它已经把 g_clamp_shared_frozen 清成 false 了，外层冻结态不能丢。
+        g_clamp_shared_frozen = sv_frozen
         // 单 push 循环：记录本层是否实际走快路径，并恢复外层绑定。
         if pf_tn >= 0 {
             pf_this_used = g_pf_used
@@ -1468,6 +1472,50 @@ func tig_clamp_same_aff(a: i64, b: i64) -> bool {
     return tig_clamp_same_term(ac, bc) && tig_clamp_same_term(ad, bd)
 }
 
+// 共享句柄冻结 len 的纯性白名单（在 tig_clamp_scan 已通过的基础上再加一层）：
+// 只有纯表达式、下标读、局部变量声明/赋值/if/while/语句块放行。
+// 明确拒绝：
+//   7  普通调用（可能经别名 table_pop/trunc 缩小候选表）；
+//   18 方法调用（作用在别的对象上的方法同样可能持有并修改本表）；
+//   9 且 op=18/19/1000  箭头调用 `->` / 反向箭头 / 管道（语法糖，实为函数调用）；
+//   162 块管道；
+//   116 下标赋值（任意目标形态——g_clamp_wci 只在目标为裸变量时登记，不能依赖它）；
+//   115 字段赋值、132 闭包、101 嵌套函数定义及其余一切未知节点。
+// 用白名单而非黑名单计数：以后新增语法节点默认被拒，不会静默漏过改 len 的路径。
+func tig_clamp_shared_clean(node: i64) -> bool {
+    if node < 0 {
+        return true
+    }
+    var t = ast.s_tag(node)
+    if t > 6 {
+        if t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14 ||
+           t == 15 || t == 16 || t == 17 || t == 21 {
+            // 一元 / 三元 / 区间 / 表字面量 / 下标读 / 元组字面量 / 字段读 /
+            // 路径 / 类型字面量 / 元组字段：纯求值，子节点继续递归核对
+        } else if t == 9 {
+            var op9 = ast.s_val(node)
+            if op9 == 18 || op9 == 19 || op9 == 1000 {
+                return false
+            }
+        } else if t == 100 || t == 102 || t == 103 || t == 104 || t == 105 ||
+                  t == 106 || t == 122 {
+            // 局部声明 / 表达式语句 / 赋值 / return / if / while / 语句列表
+            // （103 若赋的是候选表本身，候选过滤已把它的站点全部剔除）
+        } else {
+            return false
+        }
+    }
+    var n = sstate.nchild(node)
+    var i: i64 = 0
+    while i < n {
+        if !tig_clamp_shared_clean(sstate.child(node, i)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
 // 尝试为 `while cond { body }` 建立上界钳制。成功返回 kend 值引用（调用方
 // 用它替换循环条件），并填好站点白名单；失败返回 -1，调用方必须原样走旧路径
 // （此时 g_clamp_act_n = 0，体内检查全部照常发射）。
@@ -1476,6 +1524,7 @@ func tig_clamp_try(cond: i64, body: i64) -> i64 {
     g_clamp_act_n = 0
     g_clamp_guard_form = false
     g_clamp_noub = false
+    g_clamp_shared_frozen = false
     if !g_check_bounds {
         return -1
     }
@@ -1487,12 +1536,28 @@ func tig_clamp_try(cond: i64, body: i64) -> i64 {
     var ubn: i64 = -1
     var accn: i64 = -1
     var othn: i64 = -1
-    if op == 7 {
-        ivn = sstate.child(cond, 0)
-        ubn = sstate.child(cond, 1)
-    } else if op == 8 {
-        ivn = sstate.child(cond, 1)
-        ubn = sstate.child(cond, 0)
+    if op == 7 || op == 8 {
+        // op 7/8 有两种形态：`iv < ub`（计数形态）与 `t[仿射] < 纯表达式`
+        // （守卫形态，条件即访问）。只要有一侧是下标访问就按守卫形态处理；
+        // 否则按计数形态取归纳变量侧与上界侧。
+        var lc7 = sstate.child(cond, 0)
+        var rc7 = sstate.child(cond, 1)
+        if ast.s_tag(lc7) == 13 || ast.s_tag(rc7) == 13 {
+            if ast.s_tag(lc7) == 13 {
+                accn = lc7
+                othn = rc7
+            } else {
+                accn = rc7
+                othn = lc7
+            }
+            ivn = tig_clamp_iv_of(sstate.child(accn, 1))
+        } else if op == 7 {
+            ivn = lc7
+            ubn = rc7
+        } else {
+            ivn = rc7
+            ubn = lc7
+        }
     } else if op == 5 || op == 6 || op == 9 || op == 10 {
         // 守卫形态（条件即访问）：`t[仿射] relop 纯表达式`（或反向）。
         // 条件不可替换——出口由数据决定；改为前置守卫 iv >= kend。
@@ -1741,11 +1806,33 @@ func tig_clamp_try(cond: i64, body: i64) -> i64 {
         var alen0 = g_clamp_ls[0]
         var bnode0 = g_clamp_bases[0]
         if bnode0 >= 0 {
-            // 守卫是逐轮开销：只有站点检查真的会被跳过（句柄独占）才有收益，
-            // 否则循环里守卫与原检查并存，纯付成本 ⇒ 整体放弃。
+            // 守卫是逐轮开销：只有站点检查真的会被跳过才有收益，否则循环里
+            // 守卫与原检查并存，纯付成本 ⇒ 整体放弃。
+            // 判据：
+            //   ① 句柄独占（esc_is_live）：既有路径；
+            //   ② 或句柄共享但能证「循环期间 len 不变」：候选表的全部引用都是
+            //      下标读（g_clamp_cand_ref == reads，无写站点、无传参/别名），
+            //      且条件与循环体通过 tig_clamp_shared_clean 白名单（无任何
+            //      调用/箭头调用/下标写/字段写），且无并发（g_noconc）——这时
+            //      循环期间没有任何执行流能把表缩小，冻结的 kend 与逐轮现算
+            //      len 等价，跳过检查只是去掉一次比较与分支。
             // 纯查询（不消费逃逸判定的单调状态，与 esc_take 的取用分开）。
             var escnm = esc_var_id(bnode0)
-            if escnm < 0 || !esc_is_live(escnm) {
+            var frozen_ok = false
+            if escnm >= 0 && esc_is_live(escnm) {
+                frozen_ok = true
+            } else if escnm >= 0 && g_noconc && len(g_clamp_sites) >= 1 &&
+                      len(g_clamp_sci) >= 1 &&
+                      tig_clamp_shared_clean(cond) && tig_clamp_shared_clean(body) {
+                var c0i = g_clamp_sci[0]
+                if c0i >= 0 && c0i < len(g_clamp_cand_ref) &&
+                   g_clamp_cand_ref[c0i] == g_clamp_cand_reads[c0i] &&
+                   g_clamp_cand_reads[c0i] > 0 {
+                    frozen_ok = true
+                    g_clamp_shared_frozen = true
+                }
+            }
+            if !frozen_ok {
                 return -1
             }
         }
@@ -1797,6 +1884,10 @@ func tig_clamp_try(cond: i64, body: i64) -> i64 {
         }
         var okall = tig_clamp_bin_ty(6, sane, ok0, i1ty)
         limv = tig_select_i(okall, limv, iv0v, i64ty)
+        // 守卫形态只有条件里那一处站点，必须独立起表；若沿用上一循环的
+        // g_clamp_lims，chk 块会引用已失效的旧 preheader 值 id（LLVM 报
+        // 未定义值）。计数形态在下面另行新建该表。
+        g_clamp_lims = table_new_i64()
         table_push(g_clamp_lims, limv)
         var kend = limv
         g_clamp_ivn = ivn

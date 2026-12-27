@@ -567,7 +567,20 @@ func s21_table_set_ex(t: i64, i: i64, elem_llvm_ty: i64, v: i64, excl: bool) {
     ir.add_operand(slot, elem_llvm_ty, 2)
     var sv = ir.get_value(slot)
     s21_store(sv, v, elem_llvm_ty)
-    // 负下标守卫
+    // 写路径快路径：一次无符号比较 `(u64)i >= (u64)len` 判「不在 [0,len)」——
+    // 不在界内（极少）才进慢路径做负下标 / 空洞 / 追加三套检查与诊断；在界内
+    // 直接跳到存储块 ge，跳过原来 3 个比较+分支（内层逐元素写每处省 2 次比较
+    // 与 2 个分支）。负下标在 u64 域必然 >= len，归慢路径处理，诊断不变。
+    var lenv = s21_table_len(t)
+    var ge = ir.new_block(g_cur_func, interner.intern("ts.ge"))
+    var oo = tig_icmp_c(i, lenv, 9)          // uge：(u64)i >= (u64)len
+    var sl = ir.new_block(g_cur_func, interner.intern("ts.sl"))
+    var cbf = ir.new_inst(g_cur_block, 31, -1)
+    ir.add_operand(cbf, oo, 0)
+    ir.add_operand(cbf, sl, 1)
+    ir.add_operand(cbf, ge, 1)
+    // 慢路径：负下标守卫
+    g_cur_block = sl
     var negc = tig_icmp_c(i, tig_int_lit(0), 2)  // slt i, 0 → i<0
     var nb = ir.new_block(g_cur_func, interner.intern("ts.neg"))
     var mg = ir.new_block(g_cur_func, interner.intern("ts.mg"))
@@ -594,7 +607,6 @@ func s21_table_set_ex(t: i64, i: i64, elem_llvm_ty: i64, v: i64, excl: bool) {
     // ★ 这**不**改变 push/pop 的共享语义：那些是显式操作，共享可见是 tie 的既有
     //   惯用法（tiu 有 73 处依赖「struct 按值传参 + 表字段共享」累积结果）。
     //   显式扩容（想让别名也看到）请先 table_resize/table_reserve 再写。
-    var lenv = s21_table_len(t)
     var need = s21_bin(0, i, tig_int_lit(1))  // i+1
     // 规则 C：只有 i == len（末尾追加）允许隐式扩容；i > len 会留下空洞，
     // 一律运行时诊断——空洞补零会让 len 变成 i+1，是**隐性改变表形状**。
@@ -610,7 +622,6 @@ func s21_table_set_ex(t: i64, i: i64, elem_llvm_ty: i64, v: i64, excl: bool) {
     g_cur_block = ga
     var growc = tig_icmp_c(need, lenv, 3)     // sgt
     var gt = ir.new_block(g_cur_func, interner.intern("ts.gt"))
-    var ge = ir.new_block(g_cur_func, interner.intern("ts.ge"))
     var cb1 = ir.new_inst(g_cur_block, 31, -1)
     ir.add_operand(cb1, growc, 0)
     ir.add_operand(cb1, gt, 1)

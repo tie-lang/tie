@@ -547,14 +547,16 @@ func tig_index_read(id: i64) -> i64 {
     //    闭包捕获），长度就可能在循环内变短，冻结的 kend 会偏大。此时保留
     //    体内检查（不清零 kend：kend 只会偏大，检查先于循环条件命中）。
     //    增长方向的 push/append 反而会 COW（实测），故只有缩小是危险方向。
-    if tig_clamp_site_has(idx) && excl_rd {
+    if tig_clamp_site_has(idx) && (excl_rd || g_clamp_shared_frozen) {
         if cb_tgt == 1 && bs_rd > 0 {
             return tig_table_read_raw(t, iv, ret_ty, bs_rd)
         }
-        var ok_slot_c = ir.new_inst(g_cur_block, 20, types.named(TK_I8))  // alloca i8
-        ir.add_operand(ok_slot_c, types.named(TK_I8), 2)
-        var ok_addr_c = ir.get_value(ok_slot_c)
-        return s21_table_at_ex(t, iv, ok_addr_c, ret_ty, true)
+        if excl_rd {
+            var ok_slot_c = ir.new_inst(g_cur_block, 20, types.named(TK_I8))  // alloca i8
+            ir.add_operand(ok_slot_c, types.named(TK_I8), 2)
+            var ok_addr_c = ir.get_value(ok_slot_c)
+            return s21_table_at_ex(t, iv, ok_addr_c, ret_ty, true)
+        }
     }
     // 边界检查开 + 「诊断后退出」模式 + 可内联 ⇒ 融合读：
     // 一条无符号比较直接定界，成功臂取值，不再有「值或零」phi 与 ok 出参往返。
