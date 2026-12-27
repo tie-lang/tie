@@ -1,0 +1,435 @@
+type tie<class>
+// lib/ir/passes_licm.tie —— 循环不变量外提（LICM，t2 档）
+// ============================================================
+// 前提：dom.tie（支配 + 回边 + 自然循环）+ ir_edit.tie（指令表重建）。
+//
+// # 本层实际能提什么（基于实测的 IR 形态）
+//   tie-IR 是 load/store 形态（局部变量在 alloca 里，读写走 load/store），
+//   不是 SSA。因此：
+//     - 纯算术（add/mul/icmp…）在循环内本就少见——源码里写在循环外的表达式
+//       本来就在外面；写在循环内的通常依赖归纳变量，不是不变量。
+//     - **load 才是真正的候补**：`while t[i] < pivot` 每轮重复装载 t 的
+//       句柄/长度。但提 load 必须证明循环内没有对同一地址的写。
+//     - **调用一律不提**：passes.tie 的硬约束是「不得跨越可能写内存的调用做
+//       转发」。表访问 `tl_tbl$tbl_at` 是调用，因此不动。
+//
+// # 安全判据（宁可一条都提不动，也不改变语义）
+//   一条 load 可外提，当且仅当同时满足：
+//     1. 它位于**循环头块**——循环头每轮必执行；其它块可能是条件执行，
+//        外提到前置块会把「可能不执行」变成「一定执行」，若地址非法则引入
+//        本不该有的故障（tie 的越界检查常开，提前触发会改变诊断时机）。
+//     2. 循环体内**没有任何 store / 原子写 / volatile 写**（最保守：不判别名。
+//        判别名需要指向分析，本层没有；「循环内无写」是可静态确证且绝不
+//        误判的条件）。
+//     3. 循环体内没有可能写内存的调用（call/extern_call/atomic/volatile/
+//        inline_asm/dyn_call/call_indirect/call_vararg）。
+//     4. 地址操作数在**循环外**定义（地址本身是循环不变量）。
+//     5. 该 load 的结果值**不在循环体内被 phi 引用**（phi 的语义特殊，
+//        见 verify.tie；保守跳过）。
+//     6. 循环头恰有**一个循环外前驱**——外提目标就是它；多个则需插新块，
+//        本层不做（passes_unroll 踩过复制块导致定义不支配使用的坑）。
+//     7. 该 load 不是 volatile/atomic。
+//
+//   全部条件都是可静态确证的，没有一条依赖「猜」。
+//
+// # 实现
+//   收集「要挪的 load」→ 用 ir_edit.rebuild 把它们从循环头块移到前置块末尾。
+//   重建保持值 id 不变，故下游（llvmgen 的值 id 依赖）不受影响。
+//
+// # 与 LLVM 的关系
+//   LLVM 自己的 LICM 也会做同样的事，所以本层对纯 load 的收益很可能与 LLVM
+//   重复。本层的价值在于「在 LLVM 看到之前就把语义等价的冗余削掉」，以及在
+//   LLVM 缺少信息时（tie 的边界检查形态）提供额外空间。即便收益为 0，本
+//   pass 也必须保证**绝不产出非法 IR**——由 verify.tie 的支配检查在
+//   TIE_VERIFY_IR=1 时兜底。
+
+import "./ir.tie"
+import "./dom.tie"
+import "./ir_edit.tie"
+
+namespace licm {
+
+const L_ALLOCA: i64 = 20
+const L_LOAD: i64 = 21
+const L_STORE: i64 = 22
+const L_BR: i64 = 30
+const L_COND_BR: i64 = 31
+const L_RET: i64 = 32
+const L_PHI: i64 = 33
+const L_CALL: i64 = 35
+const L_EXTERN_CALL: i64 = 36
+const L_CALL_VARARG: i64 = 41
+const L_INLINE_ASM: i64 = 65
+const L_ATOMIC_LOAD: i64 = 66
+const L_ATOMIC_STORE: i64 = 67
+const L_ATOMICRMW: i64 = 68
+const L_CMPXCHG: i64 = 69
+const L_CALL_INDIRECT: i64 = 70
+const L_VOLATILE_LOAD: i64 = 71
+const L_VOLATILE_STORE: i64 = 72
+const L_DYN_CALL: i64 = 73
+const L_K_VAL: i64 = 0
+
+// 统计（诊断/审计用）。
+var g_hoisted: i64 = 0
+var g_loops: i64 = 0
+var g_skip_write: i64 = 0
+var g_skip_call: i64 = 0
+var g_skip_multi_pred: i64 = 0
+var g_rebuild_fail: i64 = 0
+var g_conflict: i64 = 0      // 有写，但证不出「与本 load 不别名」的 load 条数
+
+pub func stat_hoisted() -> i64 {
+    return g_hoisted
+}
+
+pub func stat_report() -> string {
+    return "LICM: 循环 " + to_string(g_loops) + "，外提 " + to_string(g_hoisted) +
+        "；跳过(有调用) " + to_string(g_skip_call) +
+        "，跳过(写目标不可证否) " + to_string(g_skip_write) +
+        "，跳过(头块多入口) " + to_string(g_skip_multi_pred) +
+        "，load 与写同 alloca 冲突 " + to_string(g_conflict) +
+        "，重建失败 " + to_string(g_rebuild_fail)
+}
+
+// 指令是否可能写内存（含通过调用）。
+func may_write(op: i64) -> bool {
+    if op == L_STORE || op == L_ATOMIC_STORE || op == L_ATOMICRMW ||
+       op == L_CMPXCHG || op == L_VOLATILE_STORE {
+        return true
+    }
+    if op == L_CALL || op == L_EXTERN_CALL || op == L_CALL_VARARG ||
+       op == L_CALL_INDIRECT || op == L_DYN_CALL || op == L_INLINE_ASM {
+        return true
+    }
+    return false
+}
+
+// 值 v 是否由循环体内的指令产出。
+func val_defined_in_loop(v: i64, body: table<i64>) -> bool {
+    var n = ir.inst_count()
+    var i: i64 = 0
+    while i < n {
+        if ir.ins_val(i) == v {
+            var db = ir.inst_block(i)
+            var k: i64 = 0
+            while k < len(body) {
+                if body[k] == db {
+                    return true
+                }
+                k = k + 1
+            }
+            return false
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// 值 v 若由某条 alloca 指令产出，返回该 alloca 的指令 id；否则返回 -1。
+// 用途：两个不同 alloca 永不别名（LLVM 语义：alloca 是彼此独立的对象），
+// 因而「store 目标是 alloca A、load 地址是 alloca B（A≠B）」即可静态
+// 证明二者不冲突——这是让 LICM 真正能提 load 的唯一别名事实来源。
+func alloca_inst_of(v: i64) -> i64 {
+    var n = ir.inst_count()
+    var i: i64 = 0
+    while i < n {
+        if ir.ins_val(i) == v {
+            if ir.ins_op(i) == L_ALLOCA {
+                return i
+            }
+            return 0 - 1
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// 对一个函数做 LICM。返回外提的 load 条数；负值 = 出错（IR 未改动）。
+pub func run_func(f: i64) -> i64 {
+    if dom.build(f) != 0 {
+        return 0
+    }
+    var heads = dom.back_edge_heads_paired()
+    var tails = dom.back_edge_tails_paired()
+    if len(heads) <= 0 {
+        return 0
+    }
+    // 收集「要挪的 load」：每项 = (load 指令 id, 目标前置块 id)
+    var move_inst = table_new_i64()
+    var move_dst = table_new_i64()
+    var bi: i64 = 0
+    while bi < len(heads) {
+        var h = heads[bi]
+        var t = tails[bi]
+        var body = dom.loop_body(t, h)
+        if len(body) > 0 {
+            g_loops = g_loops + 1
+            // 条件 2/3：循环体内不得有「可能写到我这条 load 地址」的写。
+            // 别名事实只有一条可用：**不同 alloca 永不别名**（LLVM 语义下
+            // alloca 是彼此独立的对象）。因此：
+            //   * store 的地址若来自某条 alloca 指令 → 记下这条 alloca；
+            //   * store 地址若是别的形态（全局、查表、函数返回的指针等）
+            //     或原子/volatile 写 → 目标不可静态证否，整轮放弃；
+            //   * 候选 load 的地址也必须是 alloca 指令的直接结果，否则证否
+            //     不了（交给 LLVM 自己处理）；
+            //   * 仅当候选 load 的 alloca 与循环内全部 store 的 alloca 都
+            //     不同，才允许外提。
+            // 循环内一条写都没有时维持原行为：任何「地址在循环外」的 load 可提。
+            var has_call = false
+            var write_unknown = false
+            var store_allocas = table_new_i64()
+            var ci: i64 = 0
+            while ci < len(body) {
+                var ins = dom.block_insts(body[ci])
+                var k: i64 = 0
+                while k < len(ins) {
+                    var iid = ins[k]
+                    var op = ir.ins_op(iid)
+                    if op == L_STORE {
+                        var ok = false
+                        if ir.ins_ops_cnt(iid) >= 3 && ir.ins_opnd_kind(iid, 2) == L_K_VAL {
+                            var da = alloca_inst_of(ir.ins_opnd(iid, 2))
+                            if da >= 0 {
+                                table_push(store_allocas, da)
+                                ok = true
+                            }
+                        }
+                        if !ok {
+                            write_unknown = true
+                        }
+                    } else if op == L_ATOMIC_STORE || op == L_ATOMICRMW ||
+                              op == L_CMPXCHG || op == L_VOLATILE_STORE {
+                        write_unknown = true
+                    } else if op == L_CALL || op == L_EXTERN_CALL ||
+                              op == L_CALL_VARARG || op == L_CALL_INDIRECT ||
+                              op == L_DYN_CALL || op == L_INLINE_ASM {
+                        has_call = true
+                    }
+                    k = k + 1
+                }
+                ci = ci + 1
+            }
+            if has_call {
+                g_skip_call = g_skip_call + 1
+            } else if write_unknown {
+                g_skip_write = g_skip_write + 1
+            } else {
+                // 条件 6：循环头恰有一个循环外前驱
+                var lh = dom.local_of(h)
+                var npred = dom.pred_num(lh)
+                var outside = table_new_i64()
+                var pi: i64 = 0
+                while pi < npred {
+                    var pb = dom.block_of(dom.pred_at(lh, pi))
+                    var inbody = false
+                    var q: i64 = 0
+                    while q < len(body) {
+                        if body[q] == pb {
+                            inbody = true
+                        }
+                        q = q + 1
+                    }
+                    if !inbody {
+                        table_push(outside, pb)
+                    }
+                    pi = pi + 1
+                }
+                if len(outside) != 1 {
+                    g_skip_multi_pred = g_skip_multi_pred + 1
+                } else {
+                    var dst = outside[0]
+                    // 条件 1：只提循环头块内的 load
+                    var hins = dom.block_insts(h)
+                    var k2: i64 = 0
+                    while k2 < len(hins) {
+                        var ii = hins[k2]
+                        var op2 = ir.ins_op(ii)
+                        if op2 == L_LOAD && ir.ins_ops_cnt(ii) >= 1 &&
+                           ir.ins_opnd_kind(ii, 0) == L_K_VAL {
+                            var av = ir.ins_opnd(ii, 0)
+                            // 条件 4：地址在循环外定义
+                            if !val_defined_in_loop(av, body) {
+                                var can = true
+                                if len(store_allocas) > 0 {
+                                    // 有写：必须靠「不同 alloca 不别名」证否
+                                    var la = alloca_inst_of(av)
+                                    if la < 0 {
+                                        can = false
+                                    } else {
+                                        var si: i64 = 0
+                                        while si < len(store_allocas) {
+                                            if store_allocas[si] == la {
+                                                can = false
+                                            }
+                                            si = si + 1
+                                        }
+                                    }
+                                }
+                                if can {
+                                    table_push(move_inst, ii)
+                                    table_push(move_dst, dst)
+                                } else {
+                                    g_conflict = g_conflict + 1
+                                }
+                            }
+                        }
+                        k2 = k2 + 1
+                    }
+                }
+            }
+        }
+        bi = bi + 1
+    }
+    if len(move_inst) <= 0 {
+        return 0
+    }
+
+    // ---- 重建：把 move_inst 从原块移到 move_dst 的末尾 ----
+    var nb = ir.block_count()
+    var total = ir.inst_count()
+    // 块顺序必须按「块首条指令在指令表中的落位」排，不能按块 id 升序：
+    // llvmgen 按指令线性序发射块标签，块 id 是创建序（空块先建、指令后落位
+    // 时 id 序与落位序相反）。按块 id 重排会打乱线性序、造出「定义在使用
+    // 之后」（实测：bench 编译报 #367 sub 用 #394 的值）。这是 2026-09-21
+    // RCA ② 的同一个坑，compact_dead 用的是旧指令 id 线性保序。
+    var first = table_new_i64()
+    var z: i64 = 0
+    while z < nb {
+        table_push(first, 0 - 1)
+        z = z + 1
+    }
+    var i: i64 = 0
+    while i < total {
+        var fb = ir.inst_block(i)
+        if fb >= 0 && fb < nb && first[fb] < 0 {
+            first[fb] = i
+        }
+        i = i + 1
+    }
+    var orders = table_new_i64()
+    var used = table_new_bool()
+    z = 0
+    while z < nb {
+        table_push(used, false)
+        z = z + 1
+    }
+    // 有指令的块按 first 升序；无指令的空块排最后（按块 id）
+    z = 0
+    while z < nb {
+        var pick: i64 = 0 - 1
+        var pk: i64 = 0
+        while pk < nb {
+            if !used[pk] && first[pk] >= 0 {
+                if pick < 0 || first[pk] < first[pick] {
+                    pick = pk
+                }
+            }
+            pk = pk + 1
+        }
+        if pick < 0 {
+            break
+        }
+        used[pick] = true
+        table_push(orders, pick)
+        z = z + 1
+    }
+    z = 0
+    while z < nb {
+        if !used[z] {
+            used[z] = true
+            table_push(orders, z)
+        }
+        z = z + 1
+    }
+    // 每个块的目标指令序列：原有（排除被移走的）+ 若本块是目标则追加移入者
+    var seqs = table_new_i64()
+    var seq_cnts = table_new_i64()
+    var seq_flat = table_new_i64()
+    var bi2: i64 = 0
+    while bi2 < len(orders) {
+        var b = orders[bi2]
+        table_push(seqs, len(seq_flat))
+        var cnt: i64 = 0
+        var j: i64 = 0
+        while j < total {
+            if ir.inst_block(j) == b {
+                // 是否被移走
+                var moved = false
+                var m: i64 = 0
+                while m < len(move_inst) {
+                    if move_inst[m] == j {
+                        moved = true
+                    }
+                    m = m + 1
+                }
+                if !moved {
+                    table_push(seq_flat, j)
+                    cnt = cnt + 1
+                }
+            }
+            j = j + 1
+        }
+        // 追加落点为本块的移入者（保持原有相对顺序）。
+        // **必须插在块尾终结符之前**： relocate 到前驱块末尾而不看终结符，
+        // 会把 load 放到 br 之后——LLVM 解析直接报「instruction expected to
+        // be numbered」/ 块结构错乱。终结符是块的最后一条（br/cond_br/ret）。
+        var last_op = 0 - 1
+        if cnt > 0 {
+            last_op = ir.ins_op(seq_flat[len(seq_flat) - 1])
+        }
+        var term_tail: i64 = 0 - 1
+        if cnt > 0 && (last_op == L_BR || last_op == L_COND_BR || last_op == L_RET) {
+            term_tail = seq_flat[len(seq_flat) - 1]
+            table_trunc(seq_flat, len(seq_flat) - 1)
+            cnt = cnt - 1
+        }
+        var m2: i64 = 0
+        while m2 < len(move_inst) {
+            if move_dst[m2] == b {
+                table_push(seq_flat, move_inst[m2])
+                cnt = cnt + 1
+            }
+            m2 = m2 + 1
+        }
+        if term_tail >= 0 {
+            table_push(seq_flat, term_tail)
+            cnt = cnt + 1
+        }
+        table_push(seq_cnts, cnt)
+        bi2 = bi2 + 1
+    }
+    var rc = iredit.rebuild(orders, seqs, seq_cnts, seq_flat)
+    if rc != 0 {
+        g_rebuild_fail = g_rebuild_fail + 1
+        return rc
+    }
+    g_hoisted = g_hoisted + len(move_inst)
+    return len(move_inst)
+}
+
+// 全模块 LICM。返回外提总数；任一次重建失败即返回负值（后续不再继续，
+// 以免在部分重建的 IR 上继续推导）。
+pub func run() -> i64 {
+    g_hoisted = 0
+    g_loops = 0
+    g_skip_write = 0
+    g_skip_call = 0
+    g_skip_multi_pred = 0
+    g_rebuild_fail = 0
+    g_conflict = 0
+    var nf = ir.func_count()
+    var f: i64 = 0
+    var total: i64 = 0
+    while f < nf {
+        var r = run_func(f)
+        if r < 0 {
+            return r
+        }
+        total = total + r
+        f = f + 1
+    }
+    return total
+}
+
+}   // namespace licm

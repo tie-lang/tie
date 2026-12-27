@@ -693,6 +693,21 @@ func run_t2() -> i64 {
     if rd != 0 {
         return rd
     }
+    // 循环不变量外提（passes_licm）：把满足全部安全条件的 load 从循环头
+    // 挪到其唯一循环外前驱。放在 dce 之后、unroll 之前——
+    //   * dce 之后：先把死指令清掉，重建的指令表更小；
+    //   * unroll 之前：unroll 会把循环体复制 4 份，先提不变量能少复制。
+    // 重建失败（区间校验不过）时返回负值，按「本 pass 放弃、不改 IR」处理，
+    // 不影响其它 pass 的成果。
+    var rl = licm.run()
+    if rl < 0 {
+        // 重建失败属于保守放弃，不是编译错误：IR 未被改动，继续后续 pass。
+        rl = 0
+    }
+    // 审计：TIEC_LICM_AUDIT=1 打印本轮 LICM 的统计（提了多少 / 因何跳过）。
+    if get_env("TIEC_LICM_AUDIT") == "1" {
+        print_err("[licm] " + licm.stat_report() + "\n")
+    }
     // 循环展开（passes_unroll）：clang -O1 的流水线只有整循环展开，热循环
     // 到 LLVM 手上永远是「一次一迭代」，同一份 IR 开到 -funroll-loops 才
     // 有 4 连体。这一步在 tie-IR 上把单块循环体复制 4 份，把缺的那一步补

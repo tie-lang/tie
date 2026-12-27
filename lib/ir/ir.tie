@@ -601,6 +601,73 @@ pub func diag_len_ops_kind() -> i64 {
 pub func diag_off(inst_id: i64) -> i64 {
     return ir_insts_ops_off[inst_id]
 }
+// 操作数扁平段的原始读写（重建类 pass 用：ir_edit 需要按绝对下标搬移操作数
+// 段与函数参数段，而 ins_opnd 只按「指令 + 序号」访问、无法触到参数段）。
+pub func raw_ops_at(k: i64) -> i64 {
+    if k < 0 || k >= len(ir_ops) {
+        return 0 - 1
+    }
+    return ir_ops[k]
+}
+pub func raw_ops_kind_at(k: i64) -> i64 {
+    if k < 0 || k >= len(ir_ops_kind) {
+        return 0 - 1
+    }
+    return ir_ops_kind[k]
+}
+
+// ---------- 整表提交（重建类 pass 的写入口） ----------
+// 为什么需要：ir.tie 的表都在 namespace ir 内，外部无法直接赋值
+// （`ir.ir_insts_op = ...` 报「未声明的变量 'ir'」）。重建类 pass
+// （ir_edit 的指令重排）必须把整张表换掉，故在此开一个受控入口。
+// 调用方负责保证各表长度自洽——本函数只搬运，不做校验；
+// 校验责任在调用方（ir_edit.rebuild 在提交前已做完整校验）。
+pub func commit_tables(insts_op: table<i64>, insts_ty: table<i64>,
+                       insts_blk: table<i64>, insts_val: table<i64>,
+                       insts_off: table<i64>, insts_cnt: table<i64>,
+                       ops: table<i64>, ops_kind: table<i64>,
+                       blk_start: table<i64>, blk_end: table<i64>,
+                       params_off: table<i64>) -> i64 {
+    var n = len(insts_op)
+    if len(insts_ty) != n || len(insts_blk) != n || len(insts_val) != n ||
+       len(insts_off) != n || len(insts_cnt) != n {
+        return 0 - 1
+    }
+    if len(ops) != len(ops_kind) {
+        return 0 - 1
+    }
+    var nb = len(ir_blocks_func)
+    if len(blk_start) != nb || len(blk_end) != nb {
+        return 0 - 1
+    }
+    var nf = len(ir_funcs_names)
+    if len(params_off) != nf {
+        return 0 - 1
+    }
+    ir_insts_op = insts_op
+    ir_insts_ty = insts_ty
+    ir_insts_blk = insts_blk
+    ir_insts_val = insts_val
+    ir_insts_ops_off = insts_off
+    ir_insts_ops_cnt = insts_cnt
+    ir_ops = ops
+    ir_ops_kind = ops_kind
+    reset_dead_flags(n)
+    var b: i64 = 0
+    while b < nb {
+        ir_blocks_start[b] = blk_start[b]
+        ir_blocks_end[b] = blk_end[b]
+        b = b + 1
+    }
+    var f: i64 = 0
+    while f < nf {
+        if params_off[f] >= 0 {
+            ir_funcs_params_off[f] = params_off[f]
+        }
+        f = f + 1
+    }
+    return 0
+}
 
 // ---------- 中端 pass 写 API ----------
 // 原则：最小写面。改写只允许两种形态——整指令改写为单 IMM 常量（const 折叠）、

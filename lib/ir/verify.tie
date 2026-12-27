@@ -19,6 +19,7 @@ type tie<class>
 // 不 panic——自检本身不该把编译器变成崩溃点。
 
 import "./ir.tie"
+import "./dom.tie"
 
 namespace irv;
 
@@ -26,11 +27,15 @@ namespace irv;
 // 不用 OK_VALUE 这个名字：ir.tie 里有同名的文件级私有常量，同名会互相遮挡）
 const K_VAL: i64 = 0;
 // 涉及副作用的 opcode（实现权威字面量，取自 ir.tie 的 opcode 数据表）
+// 反查方式：ir.op_name(n) 实测 —— 29=zext 30=br 31=cond_br 32=ret。
+// 此前本文件把 br/cond_br/ret 写成 29/30/31（整体错一位）：副作用判据因此把
+// br 当成了 zext（不判副作用）、把 zext 当成了 br（误判副作用），使 check_dead
+// 实际失效。以编译器自报的 op_name 为准，不要按名表下标数。
 const OP_GEP: i64 = 23;
 const OP_STORE: i64 = 22;
-const OP_BR: i64 = 29;
-const OP_COND_BR: i64 = 30;
-const OP_RET: i64 = 31;
+const OP_BR: i64 = 30;
+const OP_COND_BR: i64 = 31;
+const OP_RET: i64 = 32;
 const OP_CALL: i64 = 35;
 const OP_EXTERN_CALL: i64 = 36;
 const OP_INLINE_ASM: i64 = 65;
@@ -64,17 +69,22 @@ func bad(ii: i64, why: string) -> string {
     return "ir.verify: 指令 #" + to_string(ii) + "（" + ir.op_name(ir.ins_op(ii)) + "）" + why
 }
 
-// 块区间检查：块不要求按块 id 升序排布（不同函数的块在全局指令表里天生
-// 交错，发射时靠 block_func 过滤），但**同一段指令不得被两个块同时认领**。
-// 这正是此前破坏过的形态：退出块被插进循环体中间。
+// 块区间检查（不变式级）。
+//
+// 历史：本检查原先断言「同一段指令不得被两个块同时认领」。该断言在真实
+// IR 上不成立——irgen 会先建块后落位指令，跨块交错落位时区间本来就重叠
+// （见 ir.tie 的 inst_block 注释），用 TIE_VERIFY_IR=1 自举编译器自身时
+// 必然报「指令同时归属块 A 与块 B」。一条从第一天起就无法通过的检查等于
+// 没有检查，而且会把真正的违例淹掉。
+//
+// 现改为检查真正该成立的不变式：
+//   1) 区间不倒置、不越界；
+//   2) 每个块按 inst_block 归属的指令，必须落在该块自己的 [start, end) 内。
+//      —— 这正是「退出块被插进循环体中间」那类破坏的检测面：一旦某条指令
+//      的归属块与它所在的区间不符，真值由 inst_block 给出，区间必须容纳它。
+// 区间允许重叠（多块可覆盖同一条指令），归属的唯一权威仍是 inst_block。
 func check_blocks(n: i64) -> string {
     var nb = ir.block_count()
-    var owner = table_new_i64()
-    var z: i64 = 0
-    while z < n {
-        table_push(owner, 0 - 1)
-        z = z + 1
-    }
     var b: i64 = 0
     while b < nb {
         var s = ir.block_start(b)
@@ -85,16 +95,23 @@ func check_blocks(n: i64) -> string {
         if e > n {
             return "ir.verify: 块 " + to_string(b) + " 越出指令序列（end=" + to_string(e) + "，指令数=" + to_string(n) + "）"
         }
-        var k = s
-        while k < e {
-            if owner[k] >= 0 {
-                return "ir.verify: 指令 #" + to_string(k) + " 同时归属块 " + to_string(owner[k]) +
-                       " 与块 " + to_string(b) + "（区间重叠或嵌套）"
-            }
-            owner[k] = b
-            k = k + 1
-        }
         b = b + 1
+    }
+    // 归属一致性：指令的归属块必须容纳它（区间覆盖）
+    var i: i64 = 0
+    while i < n {
+        var ob = ir.inst_block(i)
+        if ob >= 0 && ob < nb {
+            var os = ir.block_start(ob)
+            var oe = ir.block_end(ob)
+            if i < os || i >= oe {
+                return "ir.verify: 指令 #" + to_string(i) + " 的归属块是 " + to_string(ob) +
+                       "，但该块区间 [" + to_string(os) + ", " + to_string(oe) + ") 不含此指令"
+            }
+        } else if ob >= nb {
+            return "ir.verify: 指令 #" + to_string(i) + " 的归属块 " + to_string(ob) + " 不存在（块数=" + to_string(nb) + "）"
+        }
+        i = i + 1
     }
     return ""
 }
@@ -169,6 +186,85 @@ func check_dead(n: i64) -> string {
     return ""
 }
 
+// 支配检查：每个 SSA 值的定义必须支配它的每一处使用。
+//
+// 为什么需要：线性序检查（check_order）只能拦住「定义写在后面」，拦不住
+// 「定义在兄弟分支里」——菱形 join 块使用 then 分支的值，线性序是合法的
+// （then 在前），但 then 并不支配 join，LLVM 会报
+// Instruction does not dominate all uses 而拒绝整个模块。
+// passes_unroll.tie 记录过这个坑（复制体引用不支配自己的定义）。
+//
+// 只查跨块的使用：同块内由 check_order 的线性序覆盖，重复检查无收益。
+// 无定义指令的值（形参、全局、符号池）不查——它们不由指令产出。
+//
+// **phi 必须排除**：phi 的操作数是「(值, 前驱块)」成对出现的，语义是
+// 「从该前驱块进来时取该值」。因此定义只需支配**对应的前驱块**，不需要
+// 支配 phi 所在块——phi 所在块的其它前驱路径上该值可能根本不可用。
+// 不排除会误报合法代码（实测：带 phi 的真实程序立刻被误判）。
+//
+// **不可达块必须跳过**：不可达块里的指令永远不会执行，LLVM 对其不做
+// 支配校验（LLVM 会给这类引用补 undef）。要求「定义支配不可达块」在
+// 语义上没有意义，强求会把大量合法 IR 判为违例。
+//
+// **alloca 的值必须豁免**：llvmgen 在 gen_func 里把函数全部 alloca 前置到
+// entry block 输出（跳过原位置），见 llvmgen.tie 的 g_hoisted_allocas 说明。
+// 因此 tie-IR 里 alloca 落在哪个块都无所谓——发射后它一定在 entry，必然
+// 支配一切。不豁免会把大量合法 IR 判为违例（实测：自举编译器自身立刻报错）。
+const OP_PHI: i64 = 33;
+const OP_ALLOCA: i64 = 20;
+
+func check_dom(n: i64, ref def_of: table<i64>) -> string {
+    var nf = ir.func_count()
+    var f: i64 = 0
+    while f < nf {
+        if dom.build(f) == 0 {
+            var i: i64 = 0
+            while i < n {
+                var blk = ir.inst_block(i)
+                // 只查「当前函数内、可达、非 phi」的使用点
+                if dom.local_of(blk) >= 0 && dom.reachable(blk) && ir.ins_op(i) != OP_PHI {
+                    var cnt = ir.ins_ops_cnt(i)
+                    var op = ir.ins_op(i)
+                    var k: i64 = 0
+                    while k < cnt {
+                        if ir.ins_opnd_kind(i, k) == K_VAL && !is_sym_slot(op, k) {
+                            var v = ir.ins_opnd(i, k)
+                            if v > 0 && v < len(def_of) {
+                                var d = def_of[v]
+                                // d < 0：该值不由指令产出（形参/全局），跳过
+                                // alloca 的定义：发射时会被提到 entry，跳过
+                                if d >= 0 && d != i && ir.ins_op(d) != OP_ALLOCA {
+                                    var dblk = ir.inst_block(d)
+                                    if dblk != blk {
+                                        if !dom.dominates(dblk, blk) {
+                                            // 报错附定义级复核结论：屏蔽定义块后使用块是否
+                                            // 仍可达。true = 定义确实不支配使用（IR 真非法）；
+                                            // false = 支配树与定义级算法不一致（分析自身有 bug，
+                                            // 检查不该据此判违例，应在 dom 侧修）。这条附加信息
+                                            // 让下一次排查不必重新发明诊断手段。
+                                            var reach_wo = dom.reach_without_blk(dblk, blk)
+                                            return bad(i, " 的操作数 " + to_string(k) +
+                                                " 使用了值 " + to_string(v) + "，其定义（#" +
+                                                to_string(d) + "，块 " + to_string(dblk) +
+                                                "）所在块不支配本块（块 " + to_string(blk) +
+                                                "）；屏蔽定义块后使用块仍可达=" +
+                                                to_string(reach_wo) + "（true 表示确属非法引用）")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        k = k + 1
+                    }
+                }
+                i = i + 1
+            }
+        }
+        f = f + 1
+    }
+    return ""
+}
+
 // 全量自检入口：返回空串表示产物满足全部不变式。
 pub func run() -> string {
     var n = ir.inst_count()
@@ -194,6 +290,10 @@ pub func run() -> string {
     var rk = check_dead(n)
     if rk != "" {
         return rk
+    }
+    var rdom = check_dom(n, def_of)
+    if rdom != "" {
+        return rdom
     }
     return ""
 }

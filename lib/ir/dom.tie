@@ -1,0 +1,736 @@
+type tie<class>
+// lib/ir/dom.tie —— 支配关系分析（CFG + 立即支配者 + 循环识别）
+// ============================================================
+// 面向中端 pass 的支配分析：由 IR 块与其终结符重建 CFG，算出每个块的立即
+// 支配者（idom），在它之上提供 dominates() 查询与回边/自然循环识别。
+// LICM、跨块 CSE、循环优化都以它为共同前提。
+//
+// # 为什么需要
+//   ir.tie 只暴露 block_start/block_end/block_func，不提供前驱/后继查询；
+//   「某定义是否支配某使用」是 pass 改动 CFG 之前必须回答的问题。
+//   passes.tie 自述「跨块 CSE 与 LICM 依赖支配分析，顺延」；
+//   passes_unroll.tie 记录过不做支配分析的后果——复制体引用不支配自己的
+//   定义，LLVM 直接拒绝（Instruction does not dominate all uses）。
+//
+// # 指令归属：只用 inst_block，绝不用块区间
+//   ir.inst_block 是唯一权威归属；块区间 [start, end) 因跨块交错落位会重叠，
+//   把它当「本块指令集合」曾使 t2 的块内 CSE 跨块合并、产出 uses-before-dominate
+//   的非法 IR（见 ir.tie 的 inst_block 注释）。本文件一律按 inst_block 归集。
+//
+// # opcode 字面量的来源
+//   实测 ir.op_name：20=alloca 21=load 22=store 30=br 31=cond_br 32=ret 33=phi。
+//   不要按 ir.tie 名表的下标去数（那张表的 ks 数组是稀疏的，按位置数会错位——
+//   verify.tie 曾因此把 br/cond_br/ret 整体写错一位）。
+//
+// # 算法（迭代数据流法，Cooper-Harvey-Kennedy）
+//   1. 按 block_func 分组，为每个函数建块局部编号；局部 0 = 入口块（func_entry）。
+//      跨函数不建边。
+//   2. 后继：读块尾终结符，操作数 kind==1 者为目标块；目标须属同一函数，
+//      否则丢弃该边（跨函数边本不该存在，保守丢弃优于崩溃）。
+//   3. 逆后序（RPO）编号后，idom[0] = 0，其余初值 -1（未定），反复用
+//      intersect() 沿 idom 上溯求交，直到不动点。块数在千级，O(n^2) 可接受。
+//   4. 回边：存在边 t→h 且 h 支配 t。自然循环体 = 从 t 出发沿前驱上溯到 h
+//      能到的全部块（含 h）。
+//
+// # 不可达块
+//   entry 到不了的块没有 idom（-1）。dominates() 对其一律返回 false（除 a==b
+//   平凡情形）。调用方据此放弃在该块上优化——宁可不优化，也不在来路不明的
+//   块上假设支配关系。
+//
+// # 语言边界（实测）
+//   - 全局实体在文件顶层；命名空间体内只允许函数/类/嵌套命名空间。
+//   - 表作形参是值拷贝，需要就地写时用 ref。
+//   - 单遍解析不允许同文件内向前引用。
+//
+// 调用：dom.build(func_id) 建立单函数分析 → dom.dominates(a,b) /
+//       dom.idom_of(blk) / dom.back_edges() / dom.loop_body(head,tail)。
+// 命名规范：命名空间内函数不加前缀；内部工具私有。
+
+import "./ir.tie"
+
+namespace dom {
+
+// ---------- opcode 字面量（实测 ir.op_name 确认） ----------
+const D_ALLOCA: i64 = 20
+const D_LOAD: i64 = 21
+const D_STORE: i64 = 22
+const D_BR: i64 = 30
+const D_COND_BR: i64 = 31
+const D_RET: i64 = 32
+const D_PHI: i64 = 33
+const D_K_VAL: i64 = 0
+const D_K_BLOCK: i64 = 1
+const D_K_IMM: i64 = 2
+
+// ---------- 单函数分析结果（build 时整体重建） ----------
+// 块 id ↔ 局部编号：按块 id 直接索引的 d_local（-1 = 不属于当前函数），
+// 以及反向的 d_blk。
+var d_local: table<i64> = []
+var d_blk: table<i64> = []
+var d_idom: table<i64> = []      // 局部编号 → idom 局部编号，-1 = 无
+var d_rpo: table<i64> = []       // 局部编号 → RPO 序（越大越靠后），-1 = 不可达
+var d_pred_off: table<i64> = []  // 前驱段（嵌套布局，与 ir.tie 同款）
+var d_pred_cnt: table<i64> = []
+var d_pred_flat: table<i64> = []
+var d_nblk: i64 = 0
+var d_fn: i64 = 0 - 1
+
+// 块 id → 局部编号（不在当前分析函数内返回 -1）。
+pub func local_of(blk: i64) -> i64 {
+    if blk < 0 || blk >= len(d_local) {
+        return 0 - 1
+    }
+    return d_local[blk]
+}
+
+// 局部编号 → 块 id（越界返回 -1）。
+pub func block_of(local: i64) -> i64 {
+    if local < 0 || local >= d_nblk {
+        return 0 - 1
+    }
+    return d_blk[local]
+}
+
+// 当前分析的块数。
+pub func block_num() -> i64 {
+    return d_nblk
+}
+
+// 立即支配者的局部编号（入口与不可达块返回 -1）。
+pub func idom_of(local: i64) -> i64 {
+    if local < 0 || local >= d_nblk {
+        return 0 - 1
+    }
+    if local == 0 {
+        return 0 - 1
+    }
+    return d_idom[local]
+}
+
+// 块是否可达（entry 恒可达；无 idom 的块不可达）。
+pub func reachable(blk: i64) -> bool {
+    var l = local_of(blk)
+    if l < 0 {
+        return false
+    }
+    if l == 0 {
+        return true
+    }
+    return d_idom[l] >= 0
+}
+
+// a 是否支配 b（块 id 入参）。含自反（a 支配自己）。
+// 不可达块一律 false（除 a==b）：不做「不知道就当支配」的乐观假设。
+pub func dominates(a: i64, b: i64) -> bool {
+    if a == b {
+        return local_of(a) >= 0
+    }
+    var la = local_of(a)
+    var lb = local_of(b)
+    if la < 0 || lb < 0 {
+        return false
+    }
+    // b 不可达时没有支配者链，任何块都不「支配」它。
+    // 注意：这一条必须排在入口特判之前——入口支配的是「所有可达块」，
+    // 不是「所有块」；漏判会让 pass 在不可达块上错误地假设支配关系。
+    if d_idom[lb] < 0 {
+        return false
+    }
+    if la == 0 {
+        return true          // 入口支配所有可达块
+    }
+    // 沿 b 的 idom 链上溯，看能否遇到 a。
+    // 注意：不能按局部编号大小剪枝——局部编号是按**块 id 升序**分配的，
+    // 而 idom 链的编号并不保证单调（idom 必然是 RPO 上更早的块，但与
+    // 块 id 顺序无关）。曾在此处误加 `if nx >= x { return false }`，
+    // 结果在真实 IR 上把「a 支配 b」误判成不支配（构造小图恰好编号单调
+    // 所以测不出来）。只按 RPO 序判收敛。
+    var x = lb
+    var guard: i64 = 0
+    while x >= 0 && x != la {
+        guard = guard + 1
+        if guard > d_nblk + 2 {
+            return false        // 防御：链长不该超过块数
+        }
+        var nx = d_idom[x]
+        if nx < 0 {
+            return false
+        }
+        if nx == la {
+            return true
+        }
+        x = nx
+    }
+    return x == la
+}
+
+// ---------- 构造 ----------
+
+// 块内最后一条指令（按 inst_block 归属）。无指令返回 -1。
+// 每次 O(inst_count)；build 时按块缓存，见 build 内的 last 表。
+func last_inst_of(blk: i64, ref order: table<i64>) -> i64 {
+    var n = len(order)
+    var i = n - 1
+    while i >= 0 {
+        if ir.inst_block(order[i]) == blk {
+            return order[i]
+        }
+        i = i - 1
+    }
+    return 0 - 1
+}
+
+// 收集 blk 的后继局部编号（追加进 out；不查重，集合语义由调用方处理）。
+func succ_append(blk: i64, last: i64, out: ref table<i64>) {
+    if last < 0 {
+        return
+    }
+    var op = ir.ins_op(last)
+    if op != D_BR && op != D_COND_BR {
+        return
+    }
+    var cnt = ir.ins_ops_cnt(last)
+    var k: i64 = 0
+    while k < cnt {
+        if ir.ins_opnd_kind(last, k) == D_K_BLOCK {
+            var tl = local_of(ir.ins_opnd(last, k))
+            if tl >= 0 {
+                table_push(out, tl)
+            }
+        }
+        k = k + 1
+    }
+}
+
+// 建前驱段：给定每个块的前驱扁平列表 csr_off/csr_flat。
+func pred_push(local: i64, from_local: i64) {
+    table_push(d_pred_flat, from_local)
+}
+
+// 求 a、b 的最近公共支配者（沿 idom 上溯，用 RPO 序决定谁先上）。
+// 前置：a、b 都必须是可达块（RPO 序 >= 0）。任一侧不可达直接返回 -1——
+// 否则会拿 d_rpo 的 -1 去比较，把两边都上溯到无处可去。
+func intersect(a: i64, b: i64) -> i64 {
+    if a < 0 || b < 0 {
+        return 0 - 1
+    }
+    if d_rpo[a] < 0 || d_rpo[b] < 0 {
+        return 0 - 1
+    }
+    var x = a
+    var y = b
+    var guard: i64 = 0
+    while x != y {
+        guard = guard + 1
+        if guard > d_nblk + 2 {
+            return 0 - 1        // 防御：不该发生，出现了就是分析自身有环
+        }
+        while x >= 0 && d_rpo[x] > d_rpo[y] {
+            x = d_idom[x]
+        }
+        while y >= 0 && d_rpo[y] > d_rpo[x] {
+            y = d_idom[y]
+        }
+        if x < 0 || y < 0 {
+            return 0 - 1
+        }
+    }
+    return x
+}
+
+// 建立 func_id 的支配分析。成功返回 0，失败返回负值。
+// 说明：本函数会重建全部结果表，单函数复用（不缓存多函数）。
+pub func build(func_id: i64) -> i64 {
+    d_local = table_new_i64()
+    d_blk = table_new_i64()
+    d_idom = table_new_i64()
+    d_rpo = table_new_i64()
+    d_pred_off = table_new_i64()
+    d_pred_cnt = table_new_i64()
+    d_pred_flat = table_new_i64()
+    d_nblk = 0
+    d_fn = func_id
+
+    // 1) 归集本函数的块（按块 id 升序，入口块排局部 0）
+    var nb = ir.block_count()
+    var entry = ir.func_entry(func_id)
+    var b: i64 = 0
+    while b < nb {
+        if ir.block_func(b) == func_id {
+            var l = d_nblk
+            d_nblk = d_nblk + 1
+            table_push(d_blk, b)
+            // d_local 按块 id 索引，先扩到 b
+            while len(d_local) <= b {
+                table_push(d_local, 0 - 1)
+            }
+            d_local[b] = l
+        }
+        b = b + 1
+    }
+    if d_nblk <= 0 {
+        return 0 - 1
+    }
+    // 入口块换成局部 0：若不是第一个遇到的块，交换局部 0 与它的编号
+    var le = local_of(entry)
+    if le < 0 {
+        return 0 - 2        // 入口块不属于该函数：IR 非法，拒绝分析
+    }
+    if le != 0 {
+        var b0 = d_blk[0]
+        d_blk[0] = d_blk[le]
+        d_blk[le] = b0
+        d_local[d_blk[0]] = 0
+        d_local[d_blk[le]] = le
+    }
+
+    // 2) 初始化 idom / rpo / 前驱段
+    var i: i64 = 0
+    while i < d_nblk {
+        table_push(d_idom, 0 - 1)
+        table_push(d_rpo, 0 - 1)
+        table_push(d_pred_cnt, 0)
+        table_push(d_pred_off, 0)
+        i = i + 1
+    }
+
+    // 3) 按块归集指令（一次线性扫描，按 inst_block 落到 owning block）
+    //    order[]：全指令 id 升序（ir 的指令表天然升序，按块过滤即可）
+    var n = ir.inst_count()
+    var last = table_new_i64()      // [local] = 块尾指令 id
+    i = 0
+    while i < d_nblk {
+        table_push(last, 0 - 1)
+        i = i + 1
+    }
+    var ii: i64 = 0
+    while ii < n {
+        var lb = local_of(ir.inst_block(ii))
+        if lb >= 0 {
+            last[lb] = ii
+        }
+        ii = ii + 1
+    }
+
+    // 4) 后继（临时，用于 RPO 深搜）与前驱计数
+    var succ_off = table_new_i64()
+    var succ_cnt = table_new_i64()
+    var succ_flat = table_new_i64()
+    var l: i64 = 0
+    while l < d_nblk {
+        var tmp = table_new_i64()
+        succ_append(d_blk[l], last[l], tmp)
+        table_push(succ_off, len(succ_flat))
+        table_push(succ_cnt, len(tmp))
+        var t: i64 = 0
+        while t < len(tmp) {
+            table_push(succ_flat, tmp[t])
+            d_pred_cnt[tmp[t]] = d_pred_cnt[tmp[t]] + 1
+            t = t + 1
+        }
+        l = l + 1
+    }
+    // 前驱段落位（计数已得，按 off 累计后回填）
+    var acc: i64 = 0
+    l = 0
+    while l < d_nblk {
+        d_pred_off[l] = acc
+        acc = acc + d_pred_cnt[l]
+        l = l + 1
+    }
+    var fill = table_new_i64()
+    l = 0
+    while l < d_nblk {
+        table_push(fill, d_pred_off[l])
+        l = l + 1
+    }
+    var total_pred = acc
+    l = 0
+    while l < total_pred {
+        table_push(d_pred_flat, 0 - 1)
+        l = l + 1
+    }
+    l = 0
+    while l < d_nblk {
+        var so = succ_off[l]
+        var sc = succ_cnt[l]
+        var t: i64 = 0
+        while t < sc {
+            var s = succ_flat[so + t]
+            var at = fill[s]
+            d_pred_flat[at] = l
+            fill[s] = at + 1
+            t = t + 1
+        }
+        l = l + 1
+    }
+
+    // 5) 逆后序：从入口深搜（显式栈，避免深递归）
+    var st = table_new_i64()
+    var sti = table_new_i64()
+    var seen = table_new_bool()
+    l = 0
+    while l < d_nblk {
+        table_push(seen, false)
+        l = l + 1
+    }
+    var post = table_new_i64()      // 后序序列
+    table_push(st, 0)
+    table_push(sti, 0)
+    seen[0] = true
+    while len(st) > 0 {
+        var top = len(st) - 1
+        var cur = st[top]
+        var k = sti[top]
+        var sc = succ_cnt[cur]
+        if k < sc {
+            sti[top] = k + 1
+            var nx = succ_flat[succ_off[cur] + k]
+            if !seen[nx] {
+                seen[nx] = true
+                table_push(st, nx)
+                table_push(sti, 0)
+            }
+        } else {
+            table_push(post, cur)
+            table_trunc(st, len(st) - 1)
+            table_trunc(sti, len(sti) - 1)
+        }
+    }
+    // RPO 序：后序的逆序，编号 0.. 递增（入口最先）
+    var rpo_i: i64 = 0
+    var pi = len(post) - 1
+    while pi >= 0 {
+        d_rpo[post[pi]] = rpo_i
+        rpo_i = rpo_i + 1
+        pi = pi - 1
+    }
+
+    // 6) idom 迭代到不动点（只对可达块）
+    d_idom[0] = 0
+    var changed = true
+    var guard: i64 = 0
+    while changed && guard < 1000 {
+        changed = false
+        guard = guard + 1
+        var ord: i64 = 1
+        while ord < rpo_i {
+            // 找 RPO 序为 ord 的块
+            var cur: i64 = 0 - 1
+            l = 0
+            while l < d_nblk {
+                if d_rpo[l] == ord {
+                    cur = l
+                    break
+                }
+                l = l + 1
+            }
+            if cur < 0 {
+                ord = ord + 1
+                continue
+            }
+            // 新 idom = 所有「已有 idom 的前驱」的交
+            var nid: i64 = 0 - 1
+            var po = d_pred_off[cur]
+            var pc = d_pred_cnt[cur]
+            var t: i64 = 0
+            while t < pc {
+                var p = d_pred_flat[po + t]
+                if d_idom[p] >= 0 {
+                    if nid < 0 {
+                        nid = p
+                    } else {
+                        nid = intersect(nid, p)
+                    }
+                }
+                t = t + 1
+            }
+            if nid >= 0 && d_idom[cur] != nid {
+                d_idom[cur] = nid
+                changed = true
+            }
+            ord = ord + 1
+        }
+    }
+    return 0
+}
+
+// ---------- 循环识别（回边与自然循环） ----------
+
+// 前驱局部列表的条数。
+pub func pred_num(local: i64) -> i64 {
+    if local < 0 || local >= d_nblk {
+        return 0
+    }
+    return d_pred_cnt[local]
+}
+
+// 前驱局部编号（越界返回 -1）。
+pub func pred_at(local: i64, k: i64) -> i64 {
+    if local < 0 || local >= d_nblk || k < 0 || k >= d_pred_cnt[local] {
+        return 0 - 1
+    }
+    return d_pred_flat[d_pred_off[local] + k]
+}
+
+// 回边判定：from→to 这条边是否是回边（to 支配 from）。
+// 语义取「边的方向」而非「头/尾」，避免调用方把参数顺序写反：
+// is_back_edge(body, header) 问的是「body→header 是不是回边」。
+pub func is_back_edge(from: i64, to: i64) -> bool {
+    var lf = local_of(from)
+    var lt = local_of(to)
+    if lf < 0 || lt < 0 {
+        return false
+    }
+    // 先确认这条边真的存在：to 的前驱里必须有 from
+    var po = d_pred_off[lt]
+    var pc = d_pred_cnt[lt]
+    var t: i64 = 0
+    var found = false
+    while t < pc {
+        if d_pred_flat[po + t] == lf {
+            found = true
+            break
+        }
+        t = t + 1
+    }
+    if !found {
+        return false        // 没有这条边
+    }
+    // 回边：目标块（to）支配源块（from）
+    return dominates(to, from)
+}
+
+// 自然循环体（块 id 表）：from→to 是回边时，to 为循环头，循环体 =
+// 从 from 沿前驱上溯直到 to 的全部块（含 to）。非回边返回空表。
+pub func loop_body(from: i64, to: i64) -> table<i64> {
+    var out = table_new_i64()
+    if !is_back_edge(from, to) {
+        return out
+    }
+    var head = to
+    var tail = from
+    var lh = local_of(head)
+    var lt = local_of(tail)
+    var inloop = table_new_bool()
+    var l: i64 = 0
+    while l < d_nblk {
+        table_push(inloop, false)
+        l = l + 1
+    }
+    inloop[lh] = true
+    table_push(out, head)
+    if lt == lh {
+        return out
+    }
+    inloop[lt] = true
+    table_push(out, tail)
+    // 反向工作队列
+    var work = table_new_i64()
+    table_push(work, lt)
+    while len(work) > 0 {
+        var cur = work[len(work) - 1]
+        table_trunc(work, len(work) - 1)
+        var po = d_pred_off[cur]
+        var pc = d_pred_cnt[cur]
+        var t: i64 = 0
+        while t < pc {
+            var p = d_pred_flat[po + t]
+            if !inloop[p] {
+                inloop[p] = true
+                table_push(out, d_blk[p])
+                table_push(work, p)
+            }
+            t = t + 1
+        }
+    }
+    return out
+}
+
+// 当前函数内全部回边的环头块 id 表（去重）。
+pub func back_edge_heads() -> table<i64> {
+    var out = table_new_i64()
+    var l: i64 = 0
+    while l < d_nblk {
+        var po = d_pred_off[l]
+        var pc = d_pred_cnt[l]
+        var t: i64 = 0
+        while t < pc {
+            var p = d_pred_flat[po + t]
+            if d_rpo[p] >= 0 && d_rpo[l] >= 0 && d_idom[l] >= 0 {
+                // 候选回边：p→l 且 l 支配 p（即 l 是环头）
+                if dominates(d_blk[l], d_blk[p]) {
+                    var dup = false
+                    var q: i64 = 0
+                    while q < len(out) {
+                        if out[q] == d_blk[l] {
+                            dup = true
+                            break
+                        }
+                        q = q + 1
+                    }
+                    if !dup {
+                        table_push(out, d_blk[l])
+                    }
+                }
+            }
+            t = t + 1
+        }
+        l = l + 1
+    }
+    return out
+}
+
+// 当前函数内全部回边的环头 id 表（平行表见 back_edge_tails，一一对应）。
+// LICM 需要成对的 (头, 尾) 才能取到 loop_body。
+pub func back_edge_heads_paired() -> table<i64> {
+    var out = table_new_i64()
+    var l: i64 = 0
+    while l < d_nblk {
+        var po = d_pred_off[l]
+        var pc = d_pred_cnt[l]
+        var t: i64 = 0
+        while t < pc {
+            var p = d_pred_flat[po + t]
+            if d_rpo[p] >= 0 && d_rpo[l] >= 0 && d_idom[l] >= 0 {
+                if dominates(d_blk[l], d_blk[p]) {
+                    table_push(out, d_blk[l])
+                }
+            }
+            t = t + 1
+        }
+        l = l + 1
+    }
+    return out
+}
+
+// 与 back_edge_heads_paired 一一对应的环尾表。
+pub func back_edge_tails_paired() -> table<i64> {
+    var out = table_new_i64()
+    var l: i64 = 0
+    while l < d_nblk {
+        var po = d_pred_off[l]
+        var pc = d_pred_cnt[l]
+        var t: i64 = 0
+        while t < pc {
+            var p = d_pred_flat[po + t]
+            if d_rpo[p] >= 0 && d_rpo[l] >= 0 && d_idom[l] >= 0 {
+                if dominates(d_blk[l], d_blk[p]) {
+                    table_push(out, d_blk[p])
+                }
+            }
+            t = t + 1
+        }
+        l = l + 1
+    }
+    return out
+}
+
+// 定义级支配复核（诊断用）：屏蔽 blocked 块后，target 是否仍能从入口到达。
+// 返回 true 表示「屏蔽后仍可达」⇒ blocked 不支配 target（与 dominates 应一致）。
+// 这个函数不走 idom，直接在 CFG 上做深搜，用于把「支配树算错」与
+// 「IR 真的非法」区分开。
+pub func reach_without_blk(blocked: i64, target: i64) -> bool {
+    var lb = local_of(blocked)
+    var lt = local_of(target)
+    if lb < 0 || lt < 0 {
+        return true         // 不在分析范围：不下判断，按「可达」保守返回
+    }
+    if lb == lt {
+        return false        // 屏蔽自己后自己不可达
+    }
+    var seen = table_new_bool()
+    var l: i64 = 0
+    while l < d_nblk {
+        table_push(seen, false)
+        l = l + 1
+    }
+    var st = table_new_i64()
+    table_push(st, 0)
+    seen[0] = true
+    while len(st) > 0 {
+        var cur = st[len(st) - 1]
+        table_trunc(st, len(st) - 1)
+        // 用前驱段反查后继不可行，故重算后继
+        var sc = block_succs(cur)
+        var k: i64 = 0
+        while k < len(sc) {
+            var nx = sc[k]
+            if nx != lb && !seen[nx] {
+                seen[nx] = true
+                table_push(st, nx)
+            }
+            k = k + 1
+        }
+    }
+    return seen[lt]
+}
+
+// 局部编号的后继局部编号表（诊断与复核用；独立于 build 内部的临时表）。
+pub func block_succs(local: i64) -> table<i64> {
+    var out = table_new_i64()
+    if local < 0 || local >= d_nblk {
+        return out
+    }
+    var blk = d_blk[local]
+    // 找块尾终结符
+    var n = ir.inst_count()
+    var last: i64 = 0 - 1
+    var i: i64 = 0
+    while i < n {
+        if ir.inst_block(i) == blk {
+            last = i
+        }
+        i = i + 1
+    }
+    if last < 0 {
+        return out
+    }
+    var op = ir.ins_op(last)
+    if op != D_BR && op != D_COND_BR {
+        return out
+    }
+    var cnt = ir.ins_ops_cnt(last)
+    var k: i64 = 0
+    while k < cnt {
+        if ir.ins_opnd_kind(last, k) == D_K_BLOCK {
+            var tl = local_of(ir.ins_opnd(last, k))
+            if tl >= 0 {
+                table_push(out, tl)
+            }
+        }
+        k = k + 1
+    }
+    return out
+}
+
+// 块可达性的短标签（诊断用）：R=可达 U=不可达 X=不属于当前分析。
+pub func reach_tag(blk: i64) -> string {
+    var l = local_of(blk)
+    if l < 0 {
+        return "X"
+    }
+    if l == 0 {
+        return "R0"
+    }
+    if d_idom[l] < 0 {
+        return "U"
+    }
+    return "R"
+}
+
+// 块内指令 id 表（按 inst_block 归集，升序）。
+pub func block_insts(blk: i64) -> table<i64> {
+    var r = table_new_i64()
+    var n = ir.inst_count()
+    var i: i64 = 0
+    while i < n {
+        if ir.inst_block(i) == blk {
+            table_push(r, i)
+        }
+        i = i + 1
+    }
+    return r
+}
+
+}   // namespace dom

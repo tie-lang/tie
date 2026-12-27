@@ -46,7 +46,7 @@ import "./ir.tie"
 import "./context.tie"
 import "../support/interner.tie"
 
-var g_pass_pipeline_ver: i64 = 12;   // pass 集合版本（新增/改动 pass 必须 +1；12 = t2 接入循环展开，11 = t2 恢复物理 DCE）
+var g_pass_pipeline_ver: i64 = 13;   // pass 集合版本（新增/改动 pass 必须 +1；13 = t2 接入 LICM（循环不变量外提）+ dom/ir_edit 基础设施，12 = t2 接入循环展开，11 = t2 恢复物理 DCE）
 
 // 折叠涉及 opcode（实现权威字面量）
 pub const P_ADD: i64 = 0;
@@ -98,12 +98,15 @@ pub func run(level: i64) -> i64 {
         if r3 < 0 {
             return r3
         }
+    }
     // 重建式 pass 会把指令表换成新对象、块区间按新布局原地改写；上下文快照
     // 若停留在 irgen 结束时的那份，render 前的 ctx_bind(当前) 就会把指令表换回
     // 旧长度而块区间仍是新的（实测 idx 8769 len 8766），故在此把当前上下文
     // 的快照刷成本次 pass 之后的真实状态。
+    // 必须在 level>=2 也执行：dce/compact_dead 与 LICM 的指令表重建都发生在
+    // t2，不止 t3 会换表（若留在 level>=3 分支里，t2 重建后 render 会读到
+    // 旧长度的快照而越界）。
     ir.ctx_store(ir.ctx_current())
-    }
     return 0
 }
 
@@ -142,3 +145,6 @@ import "./passes_p1.tie"
 import "./passes_p2.tie"
 import "./passes_p3.tie"
 import "./passes_unroll.tie"
+// LICM 依赖 dom（支配/循环识别）与 ir_edit（指令表重建）；放在最后 import，
+// 保证前面各 pass 的符号已就位（单遍解析不允许向前引用）。
+import "./passes_licm.tie";

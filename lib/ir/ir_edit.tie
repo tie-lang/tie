@@ -1,0 +1,277 @@
+type tie<class>
+// lib/ir/ir_edit.tie —— 指令表重建：任意位置插入 / 移动指令
+// ============================================================
+// 背景：ir.new_inst 只能把指令**追加**到指令表尾部，块的 [start,end) 只是
+// 提示区间且会重叠（见 ir.tie 的 inst_block 注释）。因此「在某个块的开头
+// 插一条指令」在现有 API 下无法表达——这正是 LICM 之类需要「把指令挪到
+// 循环前置块」的 pass 一直做不了的原因（passes.tie 自述顺延）。
+//
+// 本模块补上这块基础设施：
+//   - rebuild(grouped)：给定「块顺序 + 每块的指令序列」，整体重建指令表、
+//     操作数段、块区间。值 id **原样保留**（不重编号）——llvmgen 依赖值 id
+//     的单调性（见 llvmgen.tie 的 renumber 说明），重编号属另一层工作。
+//   - 之所以按块分组重建而不是「插入后整体排序」：块内指令顺序必须由调用
+//     方完全掌控（LICM 要把指令放到前置块末尾），任何基于旧位置的推断都会
+//     在块区间重叠时失真。
+//
+// # 与 compact_dead 的关系
+//   compact_dead 解决的是「删除死指令」：它按旧指令 id 线性保序压缩，块区间
+//   靠「首末存活指令」重算。本模块解决的是「改变指令归属与块内位置」：
+//   顺序由调用方给定，不能靠旧 id 推断。两者都保持值 id 不变、都重建
+//   操作数段与参数段，但排序语义相反，故独立实现而不去改 compact_dead
+//   （改它会把 t1/t2 现有 DCE 路径一起动，风险不必要）。
+//
+// # 参数段
+//   ir_ops 内「函数参数段」与「指令操作数段」交错分布，ir_funcs_params_off
+//   指向绝对下标。重建时必须按「函数首次出现 → 先搬它的参数段」重写，
+//   否则 param_val 错位（2026-09-21 RCA：漏搬参数段导致 t1 自举失败）。
+//   本模块沿用与 compact_dead 相同的搬移纪律。
+//
+// # 安全约束
+//   1. 重建后必须校验：块区间单调不重叠、铺满新指令表、每条指令的归属块
+//      包含它。任一不满足 → 返回负值且**不提交**（原表保持不变）。
+//   2. 调用方负责保证「块的指令序列里没有跨块重复的指令」（同一条指令
+//      不得出现在两个块的列表里），否则会复制出两条指令、值 id 冲突。
+//      本模块尽力检测：值 id 重复即拒绝提交。
+
+import "./ir.tie"
+
+namespace iredit {
+
+// 重建指令表：orders 为「块顺序」的块 id 表，per_blk_off/per_blk_cnt/per_blk_flat
+// 是每块要包含的指令 id 序列（嵌套段布局，与 ir.tie 同款）。
+//
+// 成功返回 0；失败返回负值且不改动任何 IR 表：
+//   -1 参数不合法（块顺序缺块/多块）
+//   -2 有指令在分组里出现两次（值 id 冲突风险）
+//   -3 有指令未被任何块认领（会丢失）
+//   -4 重建后区间校验失败
+pub func rebuild(orders: table<i64>, per_blk_off: table<i64>,
+                 per_blk_cnt: table<i64>, per_blk_flat: table<i64>) -> i64 {
+    var nb = ir.block_count()
+    var total = ir.inst_count()
+    if len(orders) != nb || len(per_blk_off) != nb || len(per_blk_cnt) != nb {
+        return 0 - 1
+    }
+
+    // ---- 1) 校验：每条旧指令恰好被认领一次 ----
+    var claim = table_new_i64()
+    var z: i64 = 0
+    while z < total {
+        table_push(claim, 0 - 1)
+        z = z + 1
+    }
+    var bi: i64 = 0
+    while bi < nb {
+        var off = per_blk_off[bi]
+        var cnt = per_blk_cnt[bi]
+        var k: i64 = 0
+        while k < cnt {
+            var ii = per_blk_flat[off + k]
+            if ii < 0 || ii >= total {
+                return 0 - 1
+            }
+            if claim[ii] >= 0 {
+                return 0 - 2        // 同一指令被认领两次
+            }
+            claim[ii] = bi
+            k = k + 1
+        }
+        bi = bi + 1
+    }
+    var missing: i64 = 0
+    z = 0
+    while z < total {
+        if claim[z] < 0 {
+            missing = missing + 1
+        }
+        z = z + 1
+    }
+    if missing > 0 {
+        return 0 - 3                // 有指令没被任何块认领（会被静默丢掉）
+    }
+
+    // ---- 2) 值 id 唯一性校验（重建后不得出现两条指令产出同一个值）----
+    var vc = ir.value_count()
+    var seen_val = table_new_bool()
+    z = 0
+    while z <= vc + 1 {
+        table_push(seen_val, false)
+        z = z + 1
+    }
+    z = 0
+    while z < total {
+        var v = ir.ins_val(z)
+        if v > 0 && v <= vc {
+            if seen_val[v] {
+                return 0 - 2
+            }
+            seen_val[v] = true
+        }
+        z = z + 1
+    }
+
+    // ---- 3) 按新顺序搬指令 ----
+    var n_op = table_new_i64()
+    var n_ty = table_new_i64()
+    var n_blk = table_new_i64()
+    var n_val = table_new_i64()
+    var n_off = table_new_i64()
+    var n_cnt = table_new_i64()
+    var n_ops = table_new_i64()
+    var n_opsk = table_new_i64()
+    var new_start = table_new_i64()
+    var new_end = table_new_i64()
+    // 这两个表按块 id 索引写入（orders 不保证按块 id 升序），必须先铺满 -1。
+    var zz: i64 = 0
+    while zz < nb {
+        table_push(new_start, 0 - 1)
+        table_push(new_end, 0 - 1)
+        zz = zz + 1
+    }
+
+    // 参数段：按函数首次出现搬移（沿用 compact_dead 的纪律）
+    var nf = ir.func_count()
+    var pnewoff = table_new_i64()
+    var pf: i64 = 0
+    while pf < nf {
+        table_push(pnewoff, 0 - 1)
+        pf = pf + 1
+    }
+    var fhandled = table_new_bool()
+    pf = 0
+    while pf < nf {
+        table_push(fhandled, false)
+        pf = pf + 1
+    }
+
+    bi = 0
+    while bi < nb {
+        var b = orders[bi]
+        if b < 0 || b >= nb {
+            return 0 - 1
+        }
+        new_start[b] = len(n_op)
+        var off2 = per_blk_off[bi]
+        var cnt2 = per_blk_cnt[bi]
+        var k2: i64 = 0
+        while k2 < cnt2 {
+            var ii = per_blk_flat[off2 + k2]
+            var fid = ir.block_func(b)
+            // 首次进入该函数：先把参数段搬进去
+            if fid >= 0 && fid < nf && !fhandled[fid] {
+                var poff = ir.func_params_off(fid)
+                var pcnt = ir.func_params_cnt(fid)
+                pnewoff[fid] = len(n_ops)
+                fhandled[fid] = true
+                var pk: i64 = 0
+                while pk < pcnt {
+                    table_push(n_ops, ir.raw_ops_at(poff + pk))
+                    table_push(n_opsk, 0)
+                    pk = pk + 1
+                }
+            }
+            table_push(n_op, ir.ins_op(ii))
+            table_push(n_ty, ir.ins_ty(ii))
+            table_push(n_blk, b)
+            table_push(n_val, ir.ins_val(ii))
+            table_push(n_off, len(n_ops))
+            var ooff = ir.ins_ops_off(ii)
+            var ocnt = ir.ins_ops_cnt(ii)
+            table_push(n_cnt, ocnt)
+            var ok: i64 = 0
+            while ok < ocnt {
+                table_push(n_ops, ir.raw_ops_at(ooff + ok))
+                table_push(n_opsk, ir.raw_ops_kind_at(ooff + ok))
+                ok = ok + 1
+            }
+            k2 = k2 + 1
+        }
+        new_end[b] = len(n_op)
+        bi = bi + 1
+    }
+
+    // 未被指令触及的函数（无指令）也要搬参数段
+    pf = 0
+    while pf < nf {
+        if !fhandled[pf] {
+            var poff2 = ir.func_params_off(pf)
+            var pcnt2 = ir.func_params_cnt(pf)
+            pnewoff[pf] = len(n_ops)
+            var pk2: i64 = 0
+            while pk2 < pcnt2 {
+                table_push(n_ops, ir.raw_ops_at(poff2 + pk2))
+                table_push(n_opsk, ir.raw_ops_kind_at(poff2 + pk2))
+                pk2 = pk2 + 1
+            }
+        }
+        pf = pf + 1
+    }
+
+    // ---- 4) 提交前校验 ----
+    // 按 orders 给定的顺序（而不是块 id 升序）校验：每块的区间从当前位置起
+    // 连续铺开，全部块恰好覆盖 [0, len(n_op))。块 id 顺序与指令落位顺序
+    // 无关（llvmgen 按指令线性序发射块标签），校验不能假设两者一致。
+    // 同时校验 orders 恰好是 0..nb-1 的一个排列（不重不漏）。
+    var seen_ord = table_new_bool()
+    z = 0
+    while z < nb {
+        table_push(seen_ord, false)
+        z = z + 1
+    }
+    var pv_end2: i64 = 0
+    var oi: i64 = 0
+    while oi < nb {
+        var ob = orders[oi]
+        if ob < 0 || ob >= nb || seen_ord[ob] {
+            return 0 - 4
+        }
+        seen_ord[ob] = true
+        if new_start[ob] < 0 || new_start[ob] != pv_end2 || new_end[ob] < new_start[ob] {
+            return 0 - 4
+        }
+        pv_end2 = new_end[ob]
+        oi = oi + 1
+    }
+    if pv_end2 != len(n_op) {
+        return 0 - 4
+    }
+
+    // ---- 5) 提交 ----
+    return ir.commit_tables(n_op, n_ty, n_blk, n_val, n_off, n_cnt,
+                            n_ops, n_opsk, new_start, new_end, pnewoff)
+}
+
+// 便捷入口：把全模块按「当前块 id 升序 + 块内按旧指令 id 升序」的分组重建。
+// 等价于「不动顺序的规范化重建」，用于测试 rebuild 本身是否无损。
+pub func rebuild_identity() -> i64 {
+    var nb = ir.block_count()
+    var total = ir.inst_count()
+    var orders = table_new_i64()
+    var offs = table_new_i64()
+    var cnts = table_new_i64()
+    var flat = table_new_i64()
+    var b: i64 = 0
+    while b < nb {
+        table_push(orders, b)
+        b = b + 1
+    }
+    b = 0
+    while b < nb {
+        table_push(offs, len(flat))
+        var c: i64 = 0
+        var i: i64 = 0
+        while i < total {
+            if ir.inst_block(i) == b {
+                table_push(flat, i)
+                c = c + 1
+            }
+            i = i + 1
+        }
+        table_push(cnts, c)
+        b = b + 1
+    }
+    return rebuild(orders, offs, cnts, flat)
+}
+
+}   // namespace iredit

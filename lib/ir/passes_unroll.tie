@@ -48,6 +48,7 @@ const U_SUB: i64 = 1;
 const U_AND: i64 = 6;
 const U_SELECT: i64 = 34;
 const U_ICMP: i64 = 12;
+const U_BOOL: i64 = 10;     // TK_BOOL（types.tie）；icmp/and 的结果类型恒为 i1
 const U_ALLOCA: i64 = 20;
 const U_LOAD: i64 = 21;
 const U_STORE: i64 = 22;
@@ -319,7 +320,13 @@ func unroll_one(h: i64, def: table<i64>, refs: table<i64>, nv: i64) -> i64 {
     var g = ir.new_block(hid, interner.intern("unroll.guard"))
     var u = ir.new_block(hid, interner.intern("unroll.body"))
     var tyv = ir.ins_ty(ld)     // 归纳变量的元素类型
-    var xty = ir.ins_ty(ci)     // icmp 结果类型（i1）
+    // 新守卫指令的结果类型固定 BOOL（TK_BOOL=10），不能沿用 `ir.ins_ty(ci)`：
+    // 一般整数比较走 tig_narrow_bin，那个 icmp 的 ins_ty 被置成操作数公共宽度
+    // （如 i64=3），而 LLVM 的 icmp 结果恒为 i1。用它当 and 的类型会产出
+    // `and i64 %a, %b`（%a/%b 是 i1 的 icmp）——LLVM 报 defined with type 'i1'
+    // but expected 'i64'。旧路径下这种循环因上界在头块内而不会被展开，是 LICM
+    // 把上界提到头块外后首次触发（实测 hmap$hash_key 等）。
+    var xty = U_BOOL
     // 守卫块 G：只有「剩余迭代 >= U_FACTOR」时才走 4 连体，否则交给原单步循环。
     // 判定用 kend - k 的无符号比较，而不是 k < kend - 4：
     //   * 归纳变量可以从任意值（含负数）起步，`kend >= 4` 这类「上界绝对值」前提不成立
