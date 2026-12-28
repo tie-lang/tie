@@ -229,49 +229,53 @@ func tig_tbl_oob_report(iv: i64, lenv: i64, idx_node: i64, base: i64) {
 
 // 模块级冷 OOB 读诊断入口（按 fmt 字符串池 id 复用）：参数 (line, iv, len)。
 // 内部执行与原内联路径完全相同的 printf 诊断文本 + panic 收尾。
-func tig_tbl_oob_cold_fid(fmt_nid: i64, linev: i64) -> i64 {
-    var k: i64 = 0
-    while k < len(g_tbl_oob_fmt_ids) {
-        if g_tbl_oob_fmt_ids[k] == fmt_nid {
-            return g_tbl_oob_fids[k]
-        }
-        k = k + 1
+// 模块级统一冷 OOB 读诊断入口（全模块仅一份，格式串经参数传入）：
+// 参数 (fmt ptr, line i64, iv i64, len i64)。诊断文本与 panic 收尾与原实现完全相同。
+func tig_tbl_oob_fmt_ensure() -> i64 {
+    if g_tbl_oob_fmt_fid != 0 {
+        return g_tbl_oob_fmt_fid
     }
     var saved_func = g_cur_func
     var saved_fn = g_cur_fn_name
     var saved_block = g_cur_block
-    var seq = len(g_tbl_oob_fmt_ids) + 1
-    var fnm = interner.intern("tie_tbl_oob_fail_" + to_string(seq))
+    var fnm = interner.intern("tie_tbl_oob_fail_shared")
     var params = table_new_i64()
+    table_push(params, types.named(TK_STR))
     table_push(params, types.named(TK_I64))
     table_push(params, types.named(TK_I64))
     table_push(params, types.named(TK_I64))
     var fid = ir.new_func(fnm, types.named(TK_VOID), params)
-    g_tbl_oob_fmt_ids = copy_append_i64(g_tbl_oob_fmt_ids, fmt_nid)
-    g_tbl_oob_fids = copy_append_i64(g_tbl_oob_fids, fid)
-    g_tbl_oob_nm_ids = copy_append_i64(g_tbl_oob_nm_ids, fnm)
+    g_tbl_oob_fmt_fid = fid
 
     g_cur_func = fid
-    g_cur_fn_name = "tie_tbl_oob_fail_" + to_string(seq)
+    g_cur_fn_name = "tie_tbl_oob_fail_shared"
     g_cur_block = ir.new_block(fid, interner.intern("tbo.e"))
-    var lv = ir.param_val(fid, 0)
-    var ivv = ir.param_val(fid, 1)
-    var lnv = ir.param_val(fid, 2)
-    var pinst = ir.new_inst(g_cur_block, 41, types.named(TK_I32))  // call_vararg printf
-    ir.add_operand(pinst, fmt_nid, 0)
-    ir.add_operand(pinst, lv, 0)
-    ir.add_operand(pinst, ivv, 0)
-    ir.add_operand(pinst, lnv, 0)
+    var fmtv = ir.param_val(fid, 0)
+    var lv = ir.param_val(fid, 1)
+    var ivv = ir.param_val(fid, 2)
+    var lnv = ir.param_val(fid, 3)
+    var pi = ir.new_inst(g_cur_block, 36, types.named(TK_I32))   // extern_call printf
+    ir.add_operand(pi, interner.intern("printf"), 0)
+    ir.add_operand(pi, types.named(TK_I32), 2)
+    ir.add_operand(pi, types.named(TK_STR), 2)
+    ir.add_operand(pi, fmtv, 0)
+    ir.add_operand(pi, types.named(TK_I64), 2)
+    ir.add_operand(pi, lv, 0)
+    ir.add_operand(pi, types.named(TK_I64), 2)
+    ir.add_operand(pi, ivv, 0)
+    ir.add_operand(pi, types.named(TK_I64), 2)
+    ir.add_operand(pi, lnv, 0)
+
     var dead = ir.new_block(fid, interner.intern("tbo.d"))
     tig_panic_tail(dead)
-    ir.new_inst(g_cur_block, 32, -1)   // ret void（与 tie_oob_fail 完全同收尾）
+    ir.new_inst(g_cur_block, 32, -1)   // ret void（与 tie_oob_fail 同收尾）
+
     g_cur_fn_name = saved_fn
     g_cur_func = saved_func
     g_cur_block = saved_block
     return fid
 }
 
-// 辅助：拷贝 i64 表并追加一个元素（不原地改共享表）。
 func copy_append_i64(t: table<i64>, v: i64) -> table<i64> {
     var out = table_new_i64()
     var i: i64 = 0
@@ -284,18 +288,14 @@ func copy_append_i64(t: table<i64>, v: i64) -> table<i64> {
 }
 
 func tig_tbl_oob_cold_at(iv: i64, lenv: i64, linev: i64, fmt_nid: i64) {
-    var fid = tig_tbl_oob_cold_fid(fmt_nid, linev)
-    var fnm = g_tbl_oob_nm_ids[len(g_tbl_oob_nm_ids) - 1]
-    var k: i64 = 0
-    while k < len(g_tbl_oob_fids) {
-        if g_tbl_oob_fids[k] == fid {
-            fnm = g_tbl_oob_nm_ids[k]
-        }
-        k = k + 1
-    }
+    tig_tbl_oob_fmt_ensure()
+    // fmt_nid 为未加引号的格式文本池 id；tig_str_lit 期望带引号字面量池 id。
+    var fmtp = tig_str_lit(interner.intern("\"" + interner.lookup(fmt_nid) + "\""))
     var ci = ir.new_inst(g_cur_block, 35, -1)
-    ir.add_operand(ci, fnm, 0)
+    ir.add_operand(ci, interner.intern("tie_tbl_oob_fail_shared"), 0)
     ir.add_operand(ci, types.named(TK_VOID), 2)
+    ir.add_operand(ci, types.named(TK_STR), 2)
+    ir.add_operand(ci, fmtp, 0)
     ir.add_operand(ci, types.named(TK_I64), 2)
     ir.add_operand(ci, linev, 0)
     ir.add_operand(ci, types.named(TK_I64), 2)
