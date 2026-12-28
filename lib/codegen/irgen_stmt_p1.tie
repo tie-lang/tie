@@ -524,6 +524,12 @@ func tig_index_read(id: i64) -> i64 {
             return rp_read(rpn, iv0)
         }
     }
+    // slice<T> 下标读（规范 §11.8：视图共享底层连续缓冲，边界由一次无符号比较
+    // 保证；负下标在 u64 域同样 >= len，越界与负下标走同一可捕获失败入口）。
+    var bty_r = ast.node_type(base)
+    if bty_r >= 0 && types.is_slice(bty_r) {
+        return tig_slice_read_at(base, idx, bty_r)
+    }
     var t = tig_expr(base)
     if t < 0 {
         return -1
@@ -930,6 +936,97 @@ func tig_loopvar_crelease(av: i64, fv_ty: i64) {
 
 // 表下标赋值 t[i] = v → tie_table_set_<suffix> 桥（void）。
 // AST：IndexAssign[val=op, children=[目标(Index), 值]]。
+// slice 元素槽地址（GEP 元素步长按元素类型 et 算，与 slice_index 同一形态）。
+func tig_slice_elem_addr(sp: i64, iv: i64, et: i64) -> i64 {
+    var gp = ir.new_inst(g_cur_block, 23, et)
+    ir.add_operand(gp, sp, 0)
+    ir.add_operand(gp, iv, 0)
+    return ir.get_value(gp)
+}
+
+func tig_slice_read_at(base: i64, idx: i64, s_ty: i64) -> i64 {
+    var sv = tig_expr(base)
+    if sv < 0 {
+        return -1
+    }
+    var sp = slice_field(sv, 0)      // 字段 0：元素数据指针 ptr
+    var slen = slice_field(sv, 1)    // 字段 1：切片长度 i64
+    var iv = tig_index_iv(idx)
+    if iv < 0 {
+        return -1
+    }
+    if tig_slice_guard(iv, slen) < 0 {
+        return -1
+    }
+    var et = types.table_elem(s_ty)
+    if et < 0 {
+        et = types.named(TK_I64)
+    }
+    var addr = tig_slice_elem_addr(sp, iv, et)
+    var ld = ir.new_inst(g_cur_block, 21, et)
+    ir.add_operand(ld, addr, 0)
+    return ir.get_value(ld)
+}
+
+func tig_slice_write_at(base: i64, idx: i64, val: i64, op: i64, s_ty: i64) -> i64 {
+    var et = types.table_elem(s_ty)
+    if et < 0 {
+        et = types.named(TK_I64)
+    }
+    if types.is_table(et) || types.is_map(et) || types.is_slice(et) || types.kind(et) == K_PORT {
+        sm_err_msg = "slice 嵌套容器元素写入暂未开放（请改用 table 视图或标量/string 元素 slice）"
+        return -1
+    }
+    var sv = tig_expr(base)
+    if sv < 0 {
+        return -1
+    }
+    var sp = slice_field(sv, 0)
+    var slen = slice_field(sv, 1)
+    var iv = tig_index_iv(idx)
+    if iv < 0 {
+        return -1
+    }
+    if tig_slice_guard(iv, slen) < 0 {
+        return -1
+    }
+    var addr = tig_slice_elem_addr(sp, iv, et)
+    var v: i64 = -1
+    if op >= 0 {
+        var old_ld = ir.new_inst(g_cur_block, 21, et)
+        ir.add_operand(old_ld, addr, 0)
+        var rv = tig_expr(val)
+        if rv < 0 {
+            return -1
+        }
+        var rv2 = rv
+        var vty_c = ast.node_type(val)
+        if vty_c > 0 && vty_c != et && types.is_int(vty_c) && types.is_int(et) {
+            rv2 = tig_coerce(rv, vty_c, et)
+        }
+        v = tig_compound_assign(op, ir.get_value(old_ld), rv2, et)
+        if v < 0 {
+            sm_err_msg = "切片下标复合赋值运算失败（函数 " + g_cur_fn_name + "）"
+            return -1
+        }
+    } else {
+        var vr = tig_expr(val)
+        if vr < 0 {
+            return -1
+        }
+        v = vr
+        var vty0 = ast.node_type(val)
+        if vty0 > 0 && vty0 != et && types.is_int(vty0) && types.is_int(et) {
+            v = tig_coerce(v, vty0, et)
+        }
+    }
+    var st = ir.new_inst(g_cur_block, 22, -1)
+    ir.add_operand(st, et, 2)
+    ir.add_operand(st, v, 0)
+    ir.add_operand(st, addr, 0)
+    return 0
+}
+
 func tig_index_assign(id: i64) -> i64 {
     var target = sstate.child(id, 0)
     var val = sstate.child(id, 1)
@@ -972,6 +1069,11 @@ func tig_index_assign(id: i64) -> i64 {
             }
             return rp_write(rpn2, iv1, vv1)
         }
+    }
+    // slice<T> 下标写：写穿连续视图槽（源表同步可见），越界/负下标响亮失败。
+    var opw_sty = ast.node_type(base)
+    if opw_sty >= 0 && types.is_slice(opw_sty) {
+        return tig_slice_write_at(base, idx, val, op, opw_sty)
     }
     // L1 定长数组写：a[i] = v → GEP + store（复合赋值先读旧值运算再写回）。
     // 值类型无 retain（无引用计数），无越界检查（常量越界语义层已拒绝）。

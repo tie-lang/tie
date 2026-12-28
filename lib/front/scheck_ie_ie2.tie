@@ -353,7 +353,7 @@ pub func check_stmt_index_assign(s: i64) -> i64 {
             return -1
         }
         var op = ast.s_val(s)  // 复合赋值码（-1 普通）
-        if !types.is_table(base) && base != TK_STR && !types.is_array(base) {
+        if !types.is_table(base) && base != TK_STR && !types.is_array(base) && !types.is_slice(base) {
             // 下标写约定（规范 §6.8）：struct 声明了 op_index_set(ref self, i, v)
             // 时，s[i] = v 走该函数。契约是「给我新值」，无法取回旧值，故复合赋值
             // （t[i] += v）不适用——它需要读旧值再写；这种形态在此拒绝，而不是
@@ -393,6 +393,18 @@ pub func check_stmt_index_assign(s: i64) -> i64 {
                 sm_err_col = s_cols[s]
                 sm_err_msg = "下标必须是整数，实际是 " + types.type_name(idx)
                 return -1
+            }
+        }
+        // slice<T> 写：元素类型与值类型须兼容（后端发射类型化 store，不匹配须编译期拦下）
+        if types.is_slice(base) {
+            var elem_s = types.table_elem(base)
+            if elem_s >= 0 {
+                if !stype.types_match(elem_s, vt, sstate.child(s, 1)) && !stype.types_compatible(elem_s, vt) {
+                    sm_err_line = s_lines[s]
+                    sm_err_col = s_cols[s]
+                    sm_err_msg = "切片元素赋值类型不匹配：期望 " + types.type_name(elem_s) + "，实际 " + types.type_name(vt)
+                    return -1
+                }
             }
         }
         // L1 定长数组写：编译期常量越界检查 + 值类型须与元素类型匹配
