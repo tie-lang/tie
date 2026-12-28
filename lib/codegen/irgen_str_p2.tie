@@ -1267,12 +1267,38 @@ func s21_map_arr_grow_exact(m: i64, cap: i64, len: i64, data: i64, need: i64) {
 // exit(1)（对齐 interp g_err 文本；不可捕获、打印即终止）。next_blk 供死 br
 // 收尾（LLVM 要求块有 terminator；opt 会 DCE 死 br）。
 func s21_map_missing_raise(key: i64, next_blk: i64) {
-    var p1 = tig_binary_str(0, tig_str_lit(interner.intern("\"运行时错误: map_get 键不存在：'\"")), key)
-    var msg = tig_binary_str(0, p1, tig_str_lit(interner.intern("\"'\"")))
-    tig_print_str_line(msg, true)  // 控制台编码契约：宽写 / 原 printf 分派
-    tig_ext_call1("exit", tig_int_lit_ty(1, types.named(TK_I32)), types.named(TK_I32), -1)
-    var db = ir.new_inst(g_cur_block, 30, -1)  // 死 br（exit noreturn）
-    ir.add_operand(db, next_blk, 1)
+    // 缺失键诊断外提为模块级共享冷函数（noinline cold noreturn）：每个查找点只留
+    // 一次 call + unreachable，不再把键拼接、控制台宽写、exit 整段内联进每次查找。
+    var fid = g_map_miss_fid
+    if fid == 0 {
+        var saved_func = g_cur_func
+        var saved_fn = g_cur_fn_name
+        var saved_block = g_cur_block
+        var nm = interner.intern("tie_map_missing_raise")
+        var ps = table_new_i64()
+        table_push(ps, types.named(TK_STR))
+        fid = ir.new_func(nm, types.named(TK_VOID), ps)
+        g_map_miss_fid = fid
+        g_cur_func = fid
+        g_cur_fn_name = "tie_map_missing_raise"
+        g_cur_block = ir.new_block(fid, interner.intern("mmr.e"))
+        var karg = ir.param_val(fid, 0)
+        var p1 = tig_binary_str(0, tig_str_lit(interner.intern("\"运行时错误: map_get 键不存在：'\"")), karg)
+        var msg = tig_binary_str(0, p1, tig_str_lit(interner.intern("\"'\"")))
+        tig_print_str_line(msg, true)
+        tig_ext_call1("exit", tig_int_lit_ty(1, types.named(TK_I32)), types.named(TK_I32), -1)
+        ir.new_inst(g_cur_block, 74, -1)   // unreachable（exit 后不返回）
+        g_cur_fn_name = saved_fn
+        g_cur_func = saved_func
+        g_cur_block = saved_block
+    }
+    var ci = ir.new_inst(g_cur_block, 35, -1)
+    ir.add_operand(ci, interner.intern("tie_map_missing_raise"), 0)
+    ir.add_operand(ci, types.named(TK_VOID), 2)
+    ir.add_operand(ci, types.named(TK_STR), 2)
+    ir.add_operand(ci, key, 0)
+    ir.new_inst(g_cur_block, 74, -1)   // unreachable（替代原死 br，消除冷路径汇入块）
+    return
 }
 
 // 数组模式读：二分 → 命中返回 / 缺失 raise。返回 value（vty）。g_cur_block 在汇合。

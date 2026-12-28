@@ -123,7 +123,10 @@ foreach ($m in $members) {
     if ($m.Opt) { $optLevel = $m.Opt }
     $marchArgs = @()
     if ($m.March) { $marchArgs = @("-march=$($m.March)") }
-    & $Clang "-$optLevel" @marchArgs -c $ll -o $obj
+    # 按函数/数据独立成段（COMDAT）：链接器 /OPT:REF 才能按符号回收归档成员内部
+    # 未被引用的函数（如 tbl 成员里几十个未用到的扫描变体），避免拉入一个 tl_tbl$* 符号
+    # 就把整份 tbl.obj 的全族函数全带进最终可执行文件。
+    & $Clang "-$optLevel" @marchArgs -ffunction-sections -fdata-sections -c $ll -o $obj
     if ($LASTEXITCODE -ne 0) { throw "clang 编译 $name.obj 失败" }
     $objs += $obj
     $objNames += "$name.obj"
