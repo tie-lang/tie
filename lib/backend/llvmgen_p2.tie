@@ -172,6 +172,11 @@ func is_export_root(fid: i64, sym: string) -> bool {
 
 // #[used]：把标注函数登记到 @llvm.used，阻止链接期 --gc-sections 丢弃。
 // 必须在全部函数定义之后调用（符号表已就绪，且 LLVM 要求模块级追加）。
+func llvm_fn_pfx(s: string, p: string) -> bool {
+    var np = str_len(p)
+    return str_len(s) >= np && str.slice(s, 0, np) == p
+}
+
 pub func emit_llvm_used() {
     // UEFI：EDK2 的 LoadImage 要求镜像带基址重定位表（.reloc），否则返回
     // EFI_NOT_FOUND（shell 报 “Not Found”）。tie 程序若没有任何绝对地址引用，
@@ -300,6 +305,11 @@ func gen_func(fid: i64) {
     // 它排到函数末尾、并把调用点按「几乎不跳」处理。
     if sym == "tie_oob_fail" {
         inl_kw = " noinline cold noreturn"
+    }
+    if llvm_fn_pfx(sym, "tie_tbl_raise_") || llvm_fn_pfx(sym, "tie_tbl_oob_fail_") {
+        inl_kw = " noinline cold noreturn"
+    } else if llvm_fn_pfx(sym, "tie_tbl_set_slow_") {
+        inl_kw = " noinline cold"
     }
     if g_uefi_mode {
         line("$" + sym + " = comdat any")

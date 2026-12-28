@@ -194,11 +194,7 @@ func s21_table_push_fast(t: i64, elem_llvm_ty: i64, v: i64, bs: i64) {
 // 数据，现统一报错，不得静默也不得越界读/写）。noreturn；next_blk 供死 br 收尾
 //（LLVM 要求块有 terminator；opt 会 DCE 死 br）。
 func s21_index_raise(next_blk: i64) {
-    var msg = tig_str_lit(interner.intern("\"运行时错误: 表下标越界（负索引）\""))
-    tig_print_str_line(msg, true)  // 控制台编码契约：宽写 / 原 printf 分派
-    tig_ext_call1("exit", tig_int_lit_ty(1, types.named(TK_I32)), types.named(TK_I32), -1)
-    var db = ir.new_inst(g_cur_block, 30, -1)  // 死 br（exit noreturn）
-    ir.add_operand(db, next_blk, 1)
+    s21_raise_cold_call(0, next_blk)
 }
 
 // 共享表越界写诊断：i >= len 且该表**被别名共享**（rc>1）→ 运行时诊断，
@@ -207,19 +203,82 @@ func s21_index_raise(next_blk: i64) {
 // 规则 C 的越界写诊断：i > len（中间留洞）一律拒绝，i == len 才允许追加。
 // 空洞补零会把 len 推到 i+1，等于用户只写一个元素就改了表的长度。
 func s21_oob_gap_raise(next_blk: i64) {
-    var msg = tig_str_lit(interner.intern("\"运行时错误: 表下标越界——只能在末尾追加（i == len）；中间留洞请先 table_resize\""))
-    tig_print_str_line(msg, true)
-    tig_ext_call1("exit", tig_int_lit_ty(1, types.named(TK_I32)), types.named(TK_I32), -1)
-    var db = ir.new_inst(g_cur_block, 30, -1)
-    ir.add_operand(db, next_blk, 1)
+    s21_raise_cold_call(1, next_blk)
 }
 
 func s21_oob_raise(next_blk: i64) {
-    var msg = tig_str_lit(interner.intern("\"运行时错误: 表下标越界——该表被别名共享，写越界会改变所有别名看到的长度；如需扩容请先 clone 出独立副本\""))
-    tig_print_str_line(msg, true)  // 控制台编码契约：宽写 / 原 printf 分派
+    s21_raise_cold_call(2, next_blk)
+}
+
+// 三类表写越界诊断的模块级冷函数（noinline cold noreturn）：不在每个检查点内联
+// 控制台宽写与 exit 的整块代码，热循环里只留一次 call。
+func s21_raise_cold_fid(kind: i64) -> i64 {
+    var k: i64 = 0
+    while k < len(g_tbl_raise_fids) {
+        if g_tbl_raise_fids[k] != 0 && k == kind {
+            return g_tbl_raise_fids[k]
+        }
+        k = k + 1
+    }
+    // 扩展到 kind+1 长度，未建槽填 0
+    var nfids = table_new_i64()
+    var z: i64 = 0
+    while z < len(g_tbl_raise_fids) {
+        table_push(nfids, g_tbl_raise_fids[z])
+        z = z + 1
+    }
+    while len(nfids) <= kind {
+        table_push(nfids, 0)
+    }
+    g_tbl_raise_fids = nfids
+
+    var saved_func = g_cur_func
+    var saved_fn = g_cur_fn_name
+    var saved_block = g_cur_block
+    var nmstr = "tie_tbl_raise_neg"
+    if kind == 1 {
+        nmstr = "tie_tbl_raise_gap"
+    } else if kind == 2 {
+        nmstr = "tie_tbl_raise_shared"
+    }
+    var nm = interner.intern(nmstr)
+    var fid = ir.new_func(nm, types.named(TK_VOID), table_new_i64())
+    g_tbl_raise_fids[kind] = fid
+
+    g_cur_func = fid
+    g_cur_fn_name = nmstr
+    g_cur_block = ir.new_block(fid, interner.intern("r.c"))
+    var msg_txt = "\"运行时错误: 表下标越界（负索引）\""
+    if kind == 1 {
+        msg_txt = "\"运行时错误: 表下标越界——只能在末尾追加（i == len）；中间留洞请先 table_resize\""
+    } else if kind == 2 {
+        msg_txt = "\"运行时错误: 表下标越界——该表被别名共享，写越界会改变所有别名看到的长度；如需扩容请先 clone 出独立副本\""
+    }
+    var msg = tig_str_lit(interner.intern(msg_txt))
+    tig_print_str_line(msg, true)
     tig_ext_call1("exit", tig_int_lit_ty(1, types.named(TK_I32)), types.named(TK_I32), -1)
-    var db = ir.new_inst(g_cur_block, 30, -1)
-    ir.add_operand(db, next_blk, 1)
+    ir.new_inst(g_cur_block, 74, -1)   // unreachable（exit 后不返回）
+
+    g_cur_fn_name = saved_fn
+    g_cur_func = saved_func
+    g_cur_block = saved_block
+    return fid
+}
+
+func s21_raise_cold_call(kind: i64, next_blk: i64) {
+    var fid = s21_raise_cold_fid(kind)
+    var fnm = interner.intern("tie_tbl_raise_neg")
+    if kind == 1 {
+        fnm = interner.intern("tie_tbl_raise_gap")
+    } else if kind == 2 {
+        fnm = interner.intern("tie_tbl_raise_shared")
+    }
+    var ci = ir.new_inst(g_cur_block, 35, -1)
+    ir.add_operand(ci, fnm, 0)
+    ir.add_operand(ci, types.named(TK_VOID), 2)
+    // noreturn 冷函数：直接 unreachable；next_blk 保留给签名兼容（调用方慢路径块已无后继）
+    ir.new_inst(g_cur_block, 74, -1)
+    return
 }
 
 // 元素零值（扩容新槽填充）：string → 有效空串指针 ""（null 指针不是合法字符串，
@@ -559,6 +618,100 @@ func s21_table_set(t: i64, i: i64, elem_llvm_ty: i64, v: i64) {
 
 // excl = 静态证得独占 → 扩容路径末尾改走 `tbl_set_nl`（扩容时表仍独占）。
 func s21_table_set_ex(t: i64, i: i64, elem_llvm_ty: i64, v: i64, excl: bool) {
+    g_used_trmlite = true
+    var lenv = s21_table_len(t)
+    var oo = tig_icmp_c(i, lenv, 9)   // uge：(u64)i >= (u64)len（含负下标与越界/追加）
+    var sl = ir.new_block(g_cur_func, interner.intern("ts.sl"))
+    var fg = ir.new_block(g_cur_func, interner.intern("ts.fg"))
+    var dn = ir.new_block(g_cur_func, interner.intern("ts.dn"))
+    var cbf = ir.new_inst(g_cur_block, 31, -1)
+    ir.add_operand(cbf, oo, 0)
+    ir.add_operand(cbf, sl, 1)
+    ir.add_operand(cbf, fg, 1)
+    // 慢路径：一次 call 到共享冷函数，热循环体内不含 grow 循环与诊断打印块
+    g_cur_block = sl
+    var wkey = elem_llvm_ty * 2
+    if excl {
+        wkey = wkey + 1
+    }
+    var wnm: i64 = -1
+    var wk: i64 = 0
+    while wk < len(g_tbl_slow_wkeys) {
+        if g_tbl_slow_wkeys[wk] == wkey {
+            wnm = g_tbl_slow_wnms[wk]
+        }
+        wk = wk + 1
+    }
+    if wnm < 0 {
+        var saved_func = g_cur_func
+        var saved_fn = g_cur_fn_name
+        var saved_block = g_cur_block
+        var seq = len(g_tbl_slow_wkeys) + 1
+        var nmstr = "tie_tbl_set_slow_" + to_string(seq)
+        var nm = interner.intern(nmstr)
+        var ps = table_new_i64()
+        table_push(ps, types.named(TK_STR))
+        table_push(ps, types.named(TK_I64))
+        table_push(ps, elem_llvm_ty)
+        var nfid = ir.new_func(nm, types.named(TK_VOID), ps)
+        table_push(g_tbl_slow_wkeys, wkey)
+        table_push(g_tbl_slow_wfids, nfid)
+        table_push(g_tbl_slow_wnms, nm)
+        g_cur_func = nfid
+        g_cur_fn_name = nmstr
+        g_cur_block = ir.new_block(nfid, interner.intern("tsw.b"))
+        var pv_t = ir.param_val(nfid, 0)
+        var pv_i = ir.param_val(nfid, 1)
+        var pv_v = ir.param_val(nfid, 2)
+        tig_table_set_slow_impl(pv_t, pv_i, elem_llvm_ty, pv_v, excl)
+        if !block_terminated() {
+            ir.new_inst(g_cur_block, 32, -1)   // ret void
+        }
+        g_cur_fn_name = saved_fn
+        g_cur_func = saved_func
+        g_cur_block = saved_block
+        wnm = nm
+    }
+    var ci = ir.new_inst(g_cur_block, 35, -1)
+    ir.add_operand(ci, wnm, 0)
+    ir.add_operand(ci, types.named(TK_VOID), 2)
+    ir.add_operand(ci, types.named(TK_STR), 2)
+    ir.add_operand(ci, t, 0)
+    ir.add_operand(ci, types.named(TK_I64), 2)
+    ir.add_operand(ci, i, 0)
+    ir.add_operand(ci, elem_llvm_ty, 2)
+    ir.add_operand(ci, v, 0)
+    var brs = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(brs, dn, 1)
+    // 快路径：i 非负且 i < len（无符号比较已证），直接内联存储
+    g_cur_block = fg
+    var fast_w = excl || g_noconc
+    var bs_w = rt_elem_inline_bytes(elem_llvm_ty)
+    if fast_w && bs_w > 0 {
+        var data_w = s21_load(s21_gep(t, RT_TBL_OFF_DATA, true), types.named(TK_STR))
+        var ioff_w = s21_bin(2, i, tig_int_lit(bs_w))
+        s21_store(s21_gep(data_w, ioff_w, false), v, elem_llvm_ty)
+    } else if fast_w {
+        var slot2 = ir.new_inst(g_cur_block, 20, elem_llvm_ty)
+        ir.add_operand(slot2, elem_llvm_ty, 2)
+        var sv2 = ir.get_value(slot2)
+        s21_store(sv2, v, elem_llvm_ty)
+        tl_void_3("tl_tbl$tbl_set_nl", t21_ptri(t), i, t21_ptri(sv2))
+    } else {
+        var slot3 = ir.new_inst(g_cur_block, 20, elem_llvm_ty)
+        ir.add_operand(slot3, elem_llvm_ty, 2)
+        var sv3 = ir.get_value(slot3)
+        s21_store(sv3, v, elem_llvm_ty)
+        tl_void_3("tl_tbl$tbl_set", t21_ptri(t), i, t21_ptri(sv3))
+    }
+    var brf = ir.new_inst(g_cur_block, 30, -1)
+    ir.add_operand(brf, dn, 1)
+    g_cur_block = dn
+}
+
+// 模块级慢路径函数体（noinline cold）：原 s21_table_set_ex 的负下标 / 留洞 /
+// 扩容 / 共享报错与最终存储逻辑原封不动，只被冷分支调用。
+func tig_table_set_slow_impl(t: i64, i: i64, elem_llvm_ty: i64, v: i64, excl: bool) {
     g_used_trmlite = true
     var T64 = types.named(TK_I64)
     var t_i = t21_ptri(t)
