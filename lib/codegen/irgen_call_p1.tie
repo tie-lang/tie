@@ -376,6 +376,21 @@ func tig_method_call(id: i64) -> i64 {
     // 表达式接收者（list[0] / 函数返回值 / 字段访问）——port 对象
     // 动态分发（vtable 间接调用）。ast.node_type(recv) 由语义层登记。
     var rt4 = ast.node_type(recv)
+    // 字段链等可寻址非变量接收者（g_a.inner.bump()）：语义层 infer_struct_method
+    // 已校验签名与参数；此处按接收者类型转发到 <Struct/Enum>::<method>。
+    if ast.s_tag(recv) != 6 && rt4 >= 0 && sstate.is_addressable(recv) &&
+        (types.kind(rt4) == K_STRUCT || types.kind(rt4) == K_ENUM) {
+        var sname4 = ""
+        if types.kind(rt4) == K_STRUCT {
+            sname4 = types.struct_name_of(types.low(rt4))
+        } else {
+            sname4 = types.enum_name_of(types.low(rt4))
+        }
+        var full4 = sname4 + "::" + mname
+        if sstate.fn_sig(full4) >= 0 {
+            return tig_struct_method_call(full4, id, recv, rt4)
+        }
+    }
     if rt4 >= 0 && types.kind(rt4) == K_PORT {
         return tig_port_method_call(id, recv, rt4, mname)
     }
@@ -621,6 +636,21 @@ func tig_struct_method_call(full: string, id: i64, recv: i64, rty: i64) -> i64 {
         if has_var && arg_idx >= fixed_m {
             // 变参多余实参：收集打包（不单独求值/压参）
             table_push(extra_nodes, arg_node)
+            k = k + 1
+            continue
+        }
+        // 非首参的 ref 形参（如 ref 辅助 struct 参数）：传实参槽地址（含全局 kind 3），
+        // 形参槽在 LLVM 是 ptr，按值传聚合会产生类型错位或写进副本。
+        if k - soff2 < nparams && sgo >= 0 && sgo + (k - soff2) < len(sp_refs) &&
+            sp_refs[sgo + (k - soff2)] == 1 {
+            var (mra, mrk) = tig_lvalue_addr(arg_node)
+            if mra < 0 {
+                sm_err_msg = "方法 '" + full + "' 的 ref 参数实参需要可寻址左值（函数 " + g_cur_fn_name + "）"
+                return -1
+            }
+            table_push(argvals, mra)
+            table_push(argtys, types.named(TK_STR))  // ref → ptr
+            table_push(argkinds, mrk)
             k = k + 1
             continue
         }

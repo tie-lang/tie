@@ -148,6 +148,15 @@ pub func infer_generic_fn_call(full_name: string, gti: i64, id: i64, args: table
                 sm_err_msg = "调用 '" + full_name + "' 的 ref 参数需要可寻址的变量实参（不能是字面量/下标/调用结果等不可取地址）"
                 return -1
             }
+            if types.kind(want) == K_STRUCT {
+                var rrk = ref_root_readonly_kind(rargs[j2])
+                if rrk > 0 {
+                    sm_err_line = s_lines[id]
+                    sm_err_col = s_cols[id]
+                    sm_err_msg = "调用 '" + full_name + "' 的 struct ref 参数不能接收只读实参（immut 形参或 const 变量）"
+                    return -1
+                }
+            }
         }
         j2 = j2 + 1
     }
@@ -340,6 +349,14 @@ pub func infer_method_call(id: i64) -> i64 {
                 }
                 ffi3 = ffi3 + 1
             }
+        }
+        // 字段链等可寻址接收者（如 g_a.inner.bump()）：类型为 struct/enum 时按
+        // 类型所属命名空间解析方法，不能把字段路径拼成命名空间路径（旧写法
+        // recv_path_name(recv) 会误查 `g_a::inner::bump`）。仅对可寻址链放行，
+        // 避免表元素/临时值接收者把 ref 修改写进临时副本而静默丢失。
+        if rt3 >= 0 && (types.kind(rt3) == K_STRUCT || types.kind(rt3) == K_ENUM) &&
+            sstate.is_addressable(recv) {
+            return infer_struct_method(recv, rt3, mname, args, id)
         }
         // Path 接收者 → ns 调用
         full = recv_path_name(recv) + "::" + mname
@@ -869,6 +886,15 @@ pub func infer_struct_method(recv: i64, recv_ty: i64, mname: string, ref args: t
             sm_err_col = s_cols[id]
             sm_err_msg = "方法 '" + full + "' 参数类型不匹配：期望 " + types.type_name(want2) + "，实际 " + types.type_name(at)
             return -1
+        }
+        if sp_refs[off + 1 + j] == 1 && types.kind(want2) == K_STRUCT {
+            var mrk = ref_root_readonly_kind(args[j])
+            if mrk > 0 {
+                sm_err_line = s_lines[id]
+                sm_err_col = s_cols[id]
+                sm_err_msg = "方法 '" + full + "' 的 struct ref 参数不能接收只读实参（immut 形参或 const 变量）"
+                return -1
+            }
         }
         j = j + 1
     }

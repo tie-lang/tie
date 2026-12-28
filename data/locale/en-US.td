@@ -62,7 +62,7 @@ type tie<data>
     "E00691.msg": "parameter '<nm>' cannot be move together with ref/immut (ownership is transferred, so nothing is left to borrow)",
     "E00905.msg": "parameter '<nm>' cannot be both shared and deep (sharing the same copy and copying on entry are exclusive)",
     "E00357.msg": "parameter '<nm>' is ref, so it cannot have a default value (pass the argument at every call)",
-    "E00692.msg": "parameter '<nm>' uses ref, which only applies to table parameters (table/table<T>) or fixed arrays (array<T, N>); it is <got>",
+    "E00692.msg": "parameter '<nm>' uses ref, which only applies to table parameters (table/table<T>), fixed arrays (array<T, N>) or struct parameters; it is <got>",
     "E00360.msg": "parameter '<nm>' lacks a default value; optional parameters (with defaults) must come after every required one",
     "E00914.msg": "parameter '<nm>' needs a literal or compile-time constant default (a const reference or constant arithmetic; no calls and no runtime input)",
     "E00361.msg": "parameter '<nm>' default type mismatch: expected <want>, got <got>",

@@ -1139,9 +1139,8 @@ pub func infer_call(id: i64) -> i64 {
                 }
             }
         }
-        // ref 参数实参校验（对齐 Rust by_ref）：实参必须是可寻址变量（变量/字段链），
-        // 且必须是动态表（table_new_* 创建）——IR 需取地址写回。L1：**定长数组**
-        // ref 实参不作动表要求（数组变量槽地址天然可写回，零拷贝传参）。
+        // ref 参数实参校验（对齐 Rust by_ref）：实参必须是可寻址变量（变量/字段链）。
+        // 表 ref 实参须为动态表；定长数组与 struct 实参槽地址天然可写回，无此要求。
         if want_fixed && sp_refs[off + j2] == 1 {
             if !sstate.is_addressable(args[j2]) {
                 sm_err_line = s_lines[id]
@@ -1149,7 +1148,16 @@ pub func infer_call(id: i64) -> i64 {
                 sm_err_msg = "调用 '" + fnm + "' 的 ref 参数需要可寻址的变量实参（不能是字面量/下标/调用结果等不可取地址）"
                 return -1
             }
-            if s_tags[args[j2]] == S_N_VAR && !types.is_array(want) {
+            if types.kind(want) == K_STRUCT {
+                var nrk = ref_root_readonly_kind(args[j2])
+                if nrk > 0 {
+                    sm_err_line = s_lines[id]
+                    sm_err_col = s_cols[id]
+                    sm_err_msg = "调用 '" + fnm + "' 的 struct ref 参数不能接收只读实参（immut 形参或 const 变量）"
+                    return -1
+                }
+            }
+            if s_tags[args[j2]] == S_N_VAR && types.is_table(want) {
                 var vname = sstate.name_str(args[j2])
                 var vnid = intern.intern(vname)
                 if var_dyn(vnid) != 1 {
