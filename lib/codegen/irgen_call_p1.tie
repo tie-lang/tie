@@ -582,9 +582,19 @@ func tig_struct_method_call(full: string, id: i64, recv: i64, rty: i64) -> i64 {
     // 首参 = receiver（struct 接收者按引用：传槽地址；否则按值传聚合）
     var argvals: table<i64> = table_new_i64()
     var argtys: table<i64> = table_new_i64()  // 并行实参类型（ref 首参 → ptr）
+    var argkinds: table<i64> = table_new_i64()  // 并行实参操作数 kind（全局接收者 kind 3）
     var rv: i64 = -1
+    var rv_kind: i64 = 0
     if first_ref == 1 {
-        rv = tig_agg_addr(recv, rty)  // 接收者槽地址（Var → alloca；表达式落内存）
+        // 可寻址接收者（变量/字段链/数组下标）取真左值地址——全局接收者必须 kind 3，
+        // 否则写进临时 alloca 副本导致方法内字段写静默丢失。
+        var (ra_m, rk_m) = tig_lvalue_addr(recv)
+        if ra_m >= 0 {
+            rv = ra_m
+            rv_kind = rk_m
+        } else {
+            rv = tig_agg_addr(recv, rty)
+        }
     } else {
         rv = tig_expr(recv)
     }
@@ -592,6 +602,7 @@ func tig_struct_method_call(full: string, id: i64, recv: i64, rty: i64) -> i64 {
         return -1
     }
     table_push(argvals, rv)
+    table_push(argkinds, rv_kind)
     if first_ref == 1 {
         table_push(argtys, types.named(TK_STR))  // 引用 → ptr
     } else {
@@ -626,6 +637,7 @@ func tig_struct_method_call(full: string, id: i64, recv: i64, rty: i64) -> i64 {
             apty = ptys[k - soff2]
         }
         table_push(argtys, apty)
+        table_push(argkinds, 0)
         k = k + 1
     }
     // 变参打包：多余实参 → 动态表（无多余也要传空表）
@@ -637,6 +649,7 @@ func tig_struct_method_call(full: string, id: i64, recv: i64, rty: i64) -> i64 {
         }
         table_push(argvals, tbl2)
         table_push(argtys, ptys[nparams - 1])   // table<T> → ptr
+        table_push(argkinds, 0)
     }
     // 默认值参数补齐：argvals 已含接收者（形参 0），缺失的其余
     // 可选形参用函数定义参数节点的默认值字面量生成。补齐到固定形参数
@@ -676,6 +689,7 @@ func tig_struct_method_call(full: string, id: i64, recv: i64, rty: i64) -> i64 {
             }
             table_push(argvals, dv)
             table_push(argtys, ptys[pad])
+            table_push(argkinds, 0)
         }
     }
     // 生成 call（同 tig_user_call_from 尾部；实参类型用 argtys 并行表）
@@ -689,7 +703,7 @@ func tig_struct_method_call(full: string, id: i64, recv: i64, rty: i64) -> i64 {
     k = 0
     while k < len(argvals) {
         ir.add_operand(inst, argtys[k], 2)
-        ir.add_operand(inst, argvals[k], 0)
+        ir.add_operand(inst, argvals[k], argkinds[k])
         k = k + 1
     }
     if ret_ty == types.named(TK_VOID) {

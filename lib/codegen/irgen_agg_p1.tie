@@ -248,15 +248,28 @@ func tig_agg_addr(base: i64, agg: i64) -> i64 {
     return ap
 }
 
-// 左值槽地址（ref 实参专用）：可寻址路径 = 变量 / 结构体字段链（含元组 .0）。
-// 返回 (槽地址, 操作数 kind)：kind 3 = 全局地址（llvmgen 按 @sym 直引），
-// 0 = 局部 alloca 或 GEP 结果（普通 SSA 值）。
+// lazy 全局左值取址前的初始化确保：llvmgen 的 lazy 钩子只挂在「直接 load @g」
+// 上，经 GEP/字段链的读写会绕过它（既不触发初值，也不会把 $lz 置 2）。先调用
+// 幂等的 tie_lazy_<name>()（内部 $lz==2 直接返回）保证槽已物化、状态已完成。
+func tig_lazy_ensure_global(gname: string, ty: i64) {
+    if str_len(gname) <= 1 || str_byte(gname, 0) != 64 {
+        return
+    }
+    var bare = str.slice(gname, 1, str_len(gname))
+    var sym = interner.intern("tie_lazy_" + bare)
+    var inst = ir.new_inst(g_cur_block, 35, ty)  // call tie_lazy_<bare>()
+    ir.add_operand(inst, sym, 0)
+    ir.add_operand(inst, ty, 2)
+}
+
+// 左值槽地址：可寻址路径 = 变量（局部 alloca / 全局 @g）/ 结构体字段链（含元组 .0）/
+// 定长数组元素下标链 arr[i]。返回 (槽地址, 操作数 kind)：kind 3 = 全局地址
+// （llvmgen 按 @sym 直引），0 = 局部 alloca 或 GEP 结果（普通 SSA 值）。
 // **为什么必须逐级算地址**：ref 形参在 LLVM 里是 ptr，callee 透过它 load/store
 // 才能把重绑定写回调用方。字段值经 tig_expr 读出的是**值**（表＝句柄指针、
 // struct＝聚合副本）——把值当槽地址交给 callee，callee 会先 load 一次，
 // 把表句柄的前 8 字节（len）当指针用 → 段错误；即便侥幸不崩，写入也落在
-// 副本/句柄本体上而丢失。此前只处理裸变量（tag 6），字段实参 `f(s.t)`
-// 实测崩在 callee 的第一条 load。
+// 副本/句柄本体上而丢失。字段赋值同样如此：写进临时副本等于静默丢写。
 func tig_lvalue_addr(n: i64) -> (addr: i64, kind: i64) {
     var tg = ast.s_tag(n)
     if tg == 6 {
@@ -266,7 +279,12 @@ func tig_lvalue_addr(n: i64) -> (addr: i64, kind: i64) {
             if g_lookup_is_global >= 1 {
                 k = 3
             }
-            return (g_lookup_alloca, k)
+            var la = g_lookup_alloca
+            var lty = g_lookup_ty
+            if k == 3 && ir.lazy_has(la) {
+                tig_lazy_ensure_global(interner.lookup(la), lty)
+            }
+            return (la, k)
         }
         return (-1, 0)
     }
@@ -291,6 +309,41 @@ func tig_lvalue_addr(n: i64) -> (addr: i64, kind: i64) {
         ir.add_operand(gp, ba, bkind)
         ir.add_operand(gp, fidx, 2)
         return (ir.get_value(gp), 0)
+    }
+    if tg == 13 {
+        // 定长数组元素下标（arr[i] 或链中的 arr[i]）：取真元素地址，越界检查
+        // 与数组下标写完全一致。表元素不写死地址（表 COW 需读-改-写回），返回 -1。
+        var ab = sstate.child(n, 0)
+        var aty = ast.node_type(ab)
+        if aty < 0 || !types.is_array(aty) {
+            return (-1, 0)
+        }
+        var aba: i64 = -1
+        var abk: i64 = 0
+        if ast.s_tag(ab) == 6 || ast.s_tag(ab) == 15 || ast.s_tag(ab) == 13 {
+            var (ra2, rk2) = tig_lvalue_addr(ab)
+            aba = ra2
+            abk = rk2
+        } else {
+            var (ra3, raty3) = tig_array_root(ab)
+            aba = ra3
+        }
+        if aba < 0 {
+            return (-1, 0)
+        }
+        var ixn = sstate.child(n, 1)
+        var iv = tig_index_iv(ixn)
+        if iv < 0 {
+            return (-1, 0)
+        }
+        if tig_array_bounds_check(ixn, iv, types.array_len(aty)) < 0 {
+            return (-1, 0)
+        }
+        var elem = types.array_elem(aty)
+        var gp2 = ir.new_inst(g_cur_block, 23, elem)  // gep 元素步长
+        ir.add_operand(gp2, aba, abk)
+        ir.add_operand(gp2, iv, 0)
+        return (ir.get_value(gp2), 0)
     }
     return (-1, 0)
 }
@@ -424,12 +477,17 @@ func tig_field_access(id: i64) -> i64 {
         return -1
     }
     var fty = agg_field_ty(base_ty, fidx)
-    var addr = tig_agg_addr(base, base_ty)
+    var (lva, lvk) = tig_lvalue_addr(base)
+    var addr = lva
+    if addr < 0 {
+        addr = tig_agg_addr(base, base_ty)
+        lvk = 0
+    }
     if addr < 0 {
         return -1
     }
     var gp = ir.new_inst(g_cur_block, 27, base_ty)  // agg_gep
-    ir.add_operand(gp, addr, 0)
+    ir.add_operand(gp, addr, lvk)
     ir.add_operand(gp, fidx, 2)
     var gpp = ir.get_value(gp)
     var ld = ir.new_inst(g_cur_block, 21, fty)  // load
@@ -501,11 +559,20 @@ func tig_field_assign(id: i64) -> i64 {
             }
         }
     }
+    // 定长数组元素字段写 arr[i].f 走真元素左值地址；表元素 t[i].f 仍是读副本+写回。
+    var arr_idx: bool = false
+    if is_idx {
+        var ibty0 = ast.node_type(sstate.child(base, 0))
+        if ibty0 >= 0 && types.is_array(ibty0) {
+            arr_idx = true
+        }
+    }
     var tbl_v: i64 = -1
     var idx_v: i64 = -1
     var copy_slot: i64 = -1
     var addr: i64 = -1
-    if is_idx {
+    var addr_kind: i64 = 0
+    if is_idx && !arr_idx {
         // 表下标字段赋值：读元素（OOB→零值）→ 副本改字段 → 末尾写回槽
         var tnode = sstate.child(base, 0)
         var inode = sstate.child(base, 1)
@@ -529,13 +596,16 @@ func tig_field_assign(id: i64) -> i64 {
         s21_store(copy_slot, elem, base_ty)
         addr = copy_slot
     } else {
-        addr = tig_agg_addr(base, base_ty)
+        var (lva, lvk) = tig_lvalue_addr(base)
+        addr = lva
+        addr_kind = lvk
         if addr < 0 {
+            sm_err_msg = "字段赋值的基对象不可寻址（字段 " + fname + "，函数 " + g_cur_fn_name + "）"
             return -1
         }
     }
     var gp = ir.new_inst(g_cur_block, 27, base_ty)  // agg_gep
-    ir.add_operand(gp, addr, 0)
+    ir.add_operand(gp, addr, addr_kind)
     ir.add_operand(gp, fidx, 2)
     var gpp = ir.get_value(gp)
     if op >= 0 {
@@ -628,7 +698,7 @@ func tig_field_assign(id: i64) -> i64 {
         ir.add_operand(st2, vv, 0)
         ir.add_operand(st2, gpp, 0)
     }
-    if is_idx {
+    if is_idx && !arr_idx {
         // 写回表槽：读副本完整元素 → s21_table_set（越界静默）
         var ne = s21_load(copy_slot, base_ty)
         s21_table_set(tbl_v, idx_v, base_ty, ne)

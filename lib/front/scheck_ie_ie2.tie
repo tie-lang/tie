@@ -231,6 +231,23 @@ pub func check_stmt_field_assign(s: i64) -> i64 {
             sm_err_msg = "不能修改 immut 形参 '" + sstate.im_name(froot) + "' 的字段；immut 形参只读"
             return -1
         }
+        // const 变量（局部或全局）的字段写与整变量重绑定同禁。此前只查 immut 形参，
+        // 局部 const struct 字段写可真实改值、全局 const 字段写静默丢写（均绕过 const）。
+        if froot >= 0 {
+            if sinfer.lv_find(froot) >= 0 {
+                if sinfer.lv_const_of(froot) == 1 {
+                    sm_err_line = s_lines[s]
+                    sm_err_col = s_cols[s]
+                    sm_err_msg = "不能修改 const 变量 '" + sstate.im_name(froot) + "' 的字段；const 变量只读"
+                    return -1
+                }
+            } else if (sinfer.gb_const_of(froot) & 1) == 1 {
+                sm_err_line = s_lines[s]
+                sm_err_col = s_cols[s]
+                sm_err_msg = "不能修改 const 全局变量 '" + sstate.im_name(froot) + "' 的字段；const 变量只读"
+                return -1
+            }
+        }
         var fnm = sstate.name_str(s)
         var bk = types.kind(base)
         if bk != K_STRUCT && bk != K_TUPLE {

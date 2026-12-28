@@ -24,9 +24,17 @@ func tig_op_overload(full: string, recv_node: i64, recv_ty: i64, arg_nodes: tabl
     llvmgen.call_sym_reg(sym)
     var argvals: table<i64> = table_new_i64()
     var argtys: table<i64> = table_new_i64()
+    var argkinds: table<i64> = table_new_i64()
     var rv: i64 = -1
+    var rv_kind: i64 = 0
     if first_ref == 1 {
-        rv = tig_agg_addr(recv_node, recv_ty)
+        var (ra_o, rk_o) = tig_lvalue_addr(recv_node)
+        if ra_o >= 0 {
+            rv = ra_o
+            rv_kind = rk_o
+        } else {
+            rv = tig_agg_addr(recv_node, recv_ty)
+        }
     } else {
         rv = tig_expr(recv_node)
     }
@@ -34,6 +42,7 @@ func tig_op_overload(full: string, recv_node: i64, recv_ty: i64, arg_nodes: tabl
         return -1
     }
     table_push(argvals, rv)
+    table_push(argkinds, rv_kind)
     if first_ref == 1 {
         table_push(argtys, types.named(TK_STR))  // 引用 → ptr
     } else {
@@ -51,6 +60,7 @@ func tig_op_overload(full: string, recv_node: i64, recv_ty: i64, arg_nodes: tabl
             apty = ptys[ai + 1]
         }
         table_push(argtys, apty)
+        table_push(argkinds, 0)
         ai = ai + 1
     }
     var ty35x: i64 = -1
@@ -63,7 +73,7 @@ func tig_op_overload(full: string, recv_node: i64, recv_ty: i64, arg_nodes: tabl
     var kk: i64 = 0
     while kk < len(argvals) {
         ir.add_operand(instx, argtys[kk], 2)
-        ir.add_operand(instx, argvals[kk], 0)
+        ir.add_operand(instx, argvals[kk], argkinds[kk])
         kk = kk + 1
     }
     if ret_ty == types.named(TK_VOID) {
