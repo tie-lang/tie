@@ -182,6 +182,10 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
         var sv_gform = g_clamp_guard_form
         var sv_frozen = g_clamp_shared_frozen
         var sv_step = g_clamp_step
+        // 句柄/data 驻留的状态保存：平行表在 preheader 发射点（br cond 前）统一准备。
+        var sv_pin_nids = g_pin_t_nids
+        var sv_pin_tvals = g_pin_t_vals
+        var sv_pin_dvals = g_pin_d_vals
         if kend >= 0 {
             // 白名单须在**条件发射前**激活：守卫形态的条件里就有站点
             tig_clamp_act_enter()
@@ -226,6 +230,9 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
             g_pf_len = pf_len
             g_pf_used = 0
         }
+        // 在 preheader 末尾（br cond 前）发射驻留句柄/data 的 load（此处 g_cur_block
+        // 尚未切到 cond_blk，仍是循环前置块，新 load 必支配 cond/body）。
+        tig_pin_prepare(cond, body)
         var b0 = ir.new_inst(g_cur_block, 30, -1)  // br cond
         ir.add_operand(b0, cond_blk, 1)
         // cond 块：条件 → body / exit（钳制时条件换成 iv < kend）
@@ -278,6 +285,11 @@ pub func tig_stmt_b_106_While(id: i64) -> i64 {
         // body 块（钳制期间体内只有白名单站点跳过检查，条件执行的访问照常判）
         g_cur_block = body_blk
         var bb = tig_block_stmts(body)
+        // 体发射完立即恢复外层驻留表（无条件恢复：后面即使 return -1 也不会把
+        // 内层预载值泄漏给循环外代码——它们只在内层前向支配块里定义）。
+        g_pin_t_nids = sv_pin_nids
+        g_pin_t_vals = sv_pin_tvals
+        g_pin_d_vals = sv_pin_dvals
         if kend >= 0 {
             // 恢复被嵌套 try 复位的全局（先于体后递减与 chk 填充）
             g_clamp_sites = sv_sites
@@ -1470,6 +1482,192 @@ func tig_clamp_same_aff(a: i64, b: i64) -> bool {
         return false
     }
     return tig_clamp_same_term(ac, bc) && tig_clamp_same_term(ad, bd)
+}
+
+// ==================== 表访问句柄 / data 指针循环驻留 ====================
+// 为什么驻留成 SSA 值有效：tie-IR 在循环里每次 `t[i]` 都会重新 load 变量槽里的
+// 句柄、再 load 句柄头里的 data 指针。只要循环内有对元素数据的 store，LLVM 就
+// 不能证明「写元素不会改掉句柄头」，只能每轮重读句柄和 data 指针。若我们在
+// preheader 只 load 一次（结果本身是 SSA 值），循环内所有访问直接引用同一个值 id，
+// llvmgen 只发一次 load，LLVM 把该值常驻在寄存器里。
+
+// 扫描循环子树返回标志位：
+//   1 = 指定变量 nid 被赋值（N_ASSIGN）或重声明（N_VAR_DECL）或一元自增/自减；
+//   2 = 子树内存在下标赋值（tag 116，任意目标形态）；
+//   4 = 子树内存在任何调用类节点（普通调用 7 / 方法调用 18 / 闭包 132 / 块管道 162 /
+//       箭头或管道二元符 op=18/19/1000）。
+func tig_pin_flags(node: i64, nid: i64) -> i64 {
+    if node < 0 {
+        return 0
+    }
+    var f: i64 = 0
+    var t = ast.s_tag(node)
+    // 白名单判纯：只允许字面量、变量、纯运算、下标读、字段读、局部声明/赋值、
+    // if/while/return/语句列表。goto/标签/try/defer/channel/asm/字段写/未知节点
+    // 一律置位 8（整体放弃驻留）——既防别名改绑，也防非结构化跳转绕过 preheader
+    // 支配预载指令（支配一旦被绕过，使用处就会引用未执行的 SSA 值）。
+    var ok = false
+    if t <= 6 {
+        ok = true
+    } else if t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14 ||
+              t == 15 || t == 16 || t == 17 || t == 21 {
+        ok = true
+        if t == 8 {
+            var uop = ast.s_val(node)
+            if uop >= 2 && uop <= 5 {
+                var u0 = sstate.child(node, 0)
+                if u0 >= 0 && ast.s_tag(u0) == 6 {
+                    if interner.intern(sstate.name_str(u0)) == nid {
+                        f = f | 1
+                    }
+                }
+            }
+        }
+    } else if t == 9 {
+        var op9 = ast.s_val(node)
+        if op9 == 18 || op9 == 19 || op9 == 1000 {
+            f = f | 12          // 箭头/管道：按调用处理（同时触发中止）
+        } else {
+            ok = true
+        }
+    } else if t == 100 || t == 102 || t == 103 || t == 104 || t == 105 ||
+              t == 106 || t == 122 {
+        ok = true
+        if t == 100 || t == 103 {
+            if interner.intern(sstate.name_str(node)) == nid {
+                f = f | 1
+            }
+        }
+    } else if t == 7 || t == 18 || t == 132 || t == 162 {
+        f = f | 12              // 调用/方法/闭包/块管道：可能改句柄槽，放弃
+    } else if t == 116 {
+        ok = true
+        f = f | 2               // 下标写：只禁 data 驻留（仍允许句柄驻留）
+    }
+    if !ok {
+        f = f | 8
+    }
+    var n = sstate.nchild(node)
+    var i: i64 = 0
+    while i < n {
+        f = f | tig_pin_flags(sstate.child(node, i), nid)
+        i = i + 1
+    }
+    return f
+}
+
+// 收集子树里作为下标读基址出现的动态表变量名（nid, 基址节点），自动去重。
+func tig_pin_bases(node: i64, ref nids: table<i64>, ref bnodes: table<i64>) {
+    if node < 0 {
+        return
+    }
+    if ast.s_tag(node) == 13 {
+        var bn = sstate.child(node, 0)
+        if bn >= 0 && ast.s_tag(bn) == 6 {
+            var nid = interner.intern(sstate.name_str(bn))
+            var found = false
+            var k: i64 = 0
+            while k < len(nids) {
+                if nids[k] == nid {
+                    found = true
+                    k = len(nids)
+                } else {
+                    k = k + 1
+                }
+            }
+            if !found {
+                var sv_lt = g_lookup_ty
+                var ok = tig_clamp_table_var(nid, bn)
+                g_lookup_ty = sv_lt
+                if ok {
+                    table_push(nids, nid)
+                    table_push(bnodes, bn)
+                }
+            }
+        }
+    }
+    var n = sstate.nchild(node)
+    var i: i64 = 0
+    while i < n {
+        tig_pin_bases(sstate.child(node, i), nids, bnodes)
+        i = i + 1
+    }
+}
+
+// 在 preheader（br cond 之前、尚未切到 cond_blk）为 cond/body 里可证不变的表
+// 预载句柄与 data 指针，结果写入 g_pin_* 三张平行表（继承外层仍在驻留的表项；
+// 同名旧项移除后追加新项，内层优先）。
+func tig_pin_prepare(cond: i64, body: i64) {
+    // ★ 必须全程在全新局部表里构建、末尾一次性绑定给全局：如果直接往继承来的
+    //   全局表对象上 table_push，共享同一表对象的外层快照（sv_pin_*）会被原地改大，
+    //   事后再恢复全局变量等于没恢复，内层驻留值会泄漏到循环外的代码（已实测触发）。
+    var nn = table_new_i64()
+    var nt = table_new_i64()
+    var nd = table_new_i64()
+    var o: i64 = 0
+    while o < len(g_pin_t_nids) {
+        table_push(nn, g_pin_t_nids[o])
+        table_push(nt, g_pin_t_vals[o])
+        table_push(nd, g_pin_d_vals[o])
+        o = o + 1
+    }
+
+    var cnids = table_new_i64()
+    var cbns = table_new_i64()
+    tig_pin_bases(cond, cnids, cbns)
+    tig_pin_bases(body, cnids, cbns)
+    var i: i64 = 0
+    while i < len(cnids) {
+        var nid = cnids[i]
+        var bnode = cbns[i]
+        // 从局部构建表里移除继承自外层的同名项：本层若同名遮蔽/重声明（或含调用）
+        // 不满足条件，绝不能让内层同名变量引用外层句柄 SSA 值。
+        var mn = table_new_i64()
+        var mt = table_new_i64()
+        var md = table_new_i64()
+        var k0: i64 = 0
+        while k0 < len(nn) {
+            if nn[k0] != nid {
+                table_push(mn, nn[k0])
+                table_push(mt, nt[k0])
+                table_push(md, nd[k0])
+            }
+            k0 = k0 + 1
+        }
+        nn = mn
+        nt = mt
+        nd = md
+
+        var f = tig_pin_flags(cond, nid) | tig_pin_flags(body, nid)
+        // 句柄驻留：变量名不被赋值/重声明 + 循环内无任何调用 + 循环内无任何
+        // 下标写（f & 2 == 0）。★ 为什么下标写也禁止句柄驻留：共享表的 t[i]=v
+        // 在写前会做 COW 分离（tig_cow_before_write），分离会把变量槽里的句柄
+        // 换成新句柄；若仍复用循环前预载的旧句柄 pin_t，后续读写就会写回旧表，
+        // 新表里的数据完全丢失（实测导致 tiec 自举 2 秒静默崩退）。
+        if (f & 1) == 0 && (f & 12) == 0 && (f & 2) == 0 {
+            var escnm = esc_var_id(bnode)
+            var own_ok = false
+            if escnm >= 0 && esc_is_live(escnm) {
+                own_ok = true
+            } else if g_noconc {
+                own_ok = true
+            }
+            if own_ok {
+                var hv = tig_expr(bnode)
+                if hv >= 0 {
+                    table_push(nn, nid)
+                    table_push(nt, hv)
+                    // 下标写已排除，表不会追加扩容 ⇒ data 指针在循环期间同样不变。
+                    var dv = s21_load(s21_gep(hv, RT_TBL_OFF_DATA, true), types.named(TK_STR))
+                    table_push(nd, dv)
+                }
+            }
+        }
+        i = i + 1
+    }
+    g_pin_t_nids = nn
+    g_pin_t_vals = nt
+    g_pin_d_vals = nd
 }
 
 // 共享句柄冻结 len 的纯性白名单（在 tig_clamp_scan 已通过的基础上再加一层）：

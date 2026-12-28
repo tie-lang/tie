@@ -258,9 +258,40 @@ func tig_table_read_checked(t: i64, iv: i64, elem_llvm_ty: i64, bs: i64, idx: i6
 // 这里只做 data + iv*bs 的内联取值（比融合读还少一次 len 装载与比较）。
 // 调用前提与融合读一致：独占免锁（或全局无并发）+ 元素内联宽度已知。
 func tig_table_read_raw(t: i64, iv: i64, elem_llvm_ty: i64, bs: i64) -> i64 {
-    var data = s21_load(s21_gep(t, RT_TBL_OFF_DATA, true), types.named(TK_STR))
+    // data 指针已驻留成 SSA 值的循环直接用驻留值（0 次表头重读）；
+    // 调用方传进来的 t 若恰好就是驻留句柄值，则复用对应 data。
+    var pd = g_pin_lookup_d_for_t(t)
+    var data = pd
+    if data < 0 {
+        data = s21_load(s21_gep(t, RT_TBL_OFF_DATA, true), types.named(TK_STR))
+    }
     var off = s21_bin(2, iv, tig_int_lit(bs))
     return s21_load(s21_gep(data, off, false), elem_llvm_ty)
+}
+
+// 查句柄 SSA 值 t 对应的驻留 data 指针值：只有 t 恰好等于某驻留句柄（而非同
+// 变量的其它值）才返回对应 data，否则返回 -1（保守走表头重读）。
+func g_pin_lookup_d_for_t(t: i64) -> i64 {
+    var k = len(g_pin_t_vals) - 1
+    while k >= 0 {
+        if g_pin_t_vals[k] == t {
+            return g_pin_d_vals[k]
+        }
+        k = k - 1
+    }
+    return 0 - 1
+}
+
+// 变量名 interned id 在驻留表里的句柄 SSA 值（未驻留返回 -1）。
+func tig_pin_handle_of(nid: i64) -> i64 {
+    var k = len(g_pin_t_nids) - 1
+    while k >= 0 {
+        if g_pin_t_nids[k] == nid {
+            return g_pin_t_vals[k]
+        }
+        k = k - 1
+    }
+    return 0 - 1
 }
 
 // 已被循环上界钳制覆盖的表写：同下标的读站点已在体内先过界，写这里只做
@@ -414,6 +445,13 @@ func tig_index_read(id: i64) -> i64 {
     var t = tig_expr(base)
     if t < 0 {
         return -1
+    }
+    // 循环驻留句柄复用（驻留表只登记非 map 的动态表变量）
+    if ast.s_tag(base) == 6 {
+        var pt_v = tig_pin_handle_of(interner.intern(sstate.name_str(base)))
+        if pt_v >= 0 {
+            t = pt_v
+        }
     }
     var ksave = g_stack_key_node
     g_stack_key_node = idx
@@ -911,6 +949,12 @@ func tig_index_assign(id: i64) -> i64 {
     var t = tig_expr(base)
     if t < 0 {
         return -1
+    }
+    if ast.s_tag(base) == 6 {
+        var pt_w = tig_pin_handle_of(interner.intern(sstate.name_str(base)))
+        if pt_w >= 0 {
+            t = pt_w
+        }
     }
     var iv = tig_index_iv(idx)
     if iv < 0 {
